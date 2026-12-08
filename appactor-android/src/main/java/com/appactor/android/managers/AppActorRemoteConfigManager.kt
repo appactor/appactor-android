@@ -213,7 +213,7 @@ internal class AppActorRemoteConfigManager(
                         }
                     }
                     cached ?: run {
-                        val cachedValue = cacheStore.handleNotModified(
+                        val cachedValue = (cacheStore.handleNotModified(
                             appUserId = context.appUserId,
                             appVersion = context.appVersion,
                             country = context.country,
@@ -222,14 +222,35 @@ internal class AppActorRemoteConfigManager(
                             appUserId = context.appUserId,
                             appVersion = context.appVersion,
                             country = context.country,
-                        ) ?: throw IllegalStateException("Remote config cache missing for 304 response.")
-                        decodeCached(
-                            payload = cachedValue.payload,
-                            cachedAtMillis = cachedValue.cachedAtMillis,
-                            requestId = response.requestId,
-                            requestGeneration = requestGeneration,
-                            context = context,
-                        )
+                        ))?.takeIf { it.payload.isNotBlank() }
+                        if (cachedValue != null) {
+                            decodeCached(
+                                payload = cachedValue.payload,
+                                cachedAtMillis = cachedValue.cachedAtMillis,
+                                requestId = response.requestId,
+                                requestGeneration = requestGeneration,
+                                context = context,
+                            )
+                        } else {
+                            cacheStore.clear(context.appUserId)
+                            val retry = backendClient.getRemoteConfigs(
+                                appUserId = context.appUserId,
+                                appVersion = context.appVersion,
+                                country = context.country,
+                                eTag = null,
+                            )
+                            val body = requireNotNull(retry.body) { "Remote config response body was null." }
+                            val payload = AppActorBackendJson.instance.encodeToString(body)
+                            persistDecoded(
+                                payload = payload,
+                                cachedAtMillis = dateProviderMillis(),
+                                requestId = retry.requestId ?: body.requestId,
+                                requestGeneration = requestGeneration,
+                                context = context,
+                                eTag = retry.eTag,
+                                verified = retry.signatureVerified,
+                            )
+                        }
                     }
                 }
 
@@ -428,6 +449,8 @@ internal class AppActorRemoteConfigManager(
     private fun shouldFallbackToCache(throwable: Throwable): Boolean {
         return when (throwable) {
             is AppActorBackendException.Network -> true
+            is com.appactor.android.backend.client.AppActorBackendException.Signature ->
+                throwable.result == com.appactor.android.backend.client.AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
             is AppActorBackendException.Http -> throwable.statusCode >= 500
             is IOException -> true
             is IllegalStateException -> true

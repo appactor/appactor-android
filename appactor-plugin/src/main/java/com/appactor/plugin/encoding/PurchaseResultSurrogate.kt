@@ -13,11 +13,20 @@ internal data class PurchaseResultSurrogate(
     constructor(from: AppActorPurchaseResult) : this(
         status = when (from) {
             is AppActorPurchaseResult.Success -> "success"
+            is AppActorPurchaseResult.Queued -> "queued"
             is AppActorPurchaseResult.Pending -> "pending"
             is AppActorPurchaseResult.Cancelled -> "cancelled"
         },
-        customerInfo = (from as? AppActorPurchaseResult.Success)?.customerInfo?.let { CustomerInfoSurrogate(it) },
-        purchaseInfo = (from as? AppActorPurchaseResult.Success)?.purchaseInfo?.let { PurchaseInfoSurrogate(it) },
+        customerInfo = when (from) {
+            is AppActorPurchaseResult.Success -> CustomerInfoSurrogate(from.customerInfo)
+            is AppActorPurchaseResult.Queued -> from.customerInfo?.let { CustomerInfoSurrogate(it) }
+            AppActorPurchaseResult.Pending, AppActorPurchaseResult.Cancelled -> null
+        },
+        purchaseInfo = when (from) {
+            is AppActorPurchaseResult.Success -> from.purchaseInfo?.let { PurchaseInfoSurrogate(it) }
+            is AppActorPurchaseResult.Queued -> from.purchaseInfo?.let { PurchaseInfoSurrogate(it) }
+            AppActorPurchaseResult.Pending, AppActorPurchaseResult.Cancelled -> null
+        },
     )
 }
 
@@ -29,6 +38,7 @@ internal data class PurchaseInfoSurrogate(
     @SerialName("original_transaction_id") val originalTransactionId: String? = null,
     @SerialName("purchase_date") val purchaseDate: String? = null,
     @SerialName("is_sandbox") val isSandbox: Boolean = false,
+    val quantity: Int = 1,
 ) {
     constructor(from: AppActorPurchaseInfo) : this(
         store = from.store.wireValue,
@@ -37,5 +47,6 @@ internal data class PurchaseInfoSurrogate(
         originalTransactionId = from.originalTransactionId,
         purchaseDate = from.purchaseDate,
         isSandbox = from.isSandbox,
+        quantity = from.quantity,
     )
 }

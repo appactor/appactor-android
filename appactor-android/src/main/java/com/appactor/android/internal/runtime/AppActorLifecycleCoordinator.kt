@@ -20,6 +20,8 @@ internal interface AppActorLifecycleCoordinatorHost {
 
     suspend fun flushPendingAttributes(runtimeState: AppActorRuntimeState)
 
+    suspend fun syncPurchasesOnForeground(runtimeState: AppActorRuntimeState) {}
+
     suspend fun refreshCustomerInfoIfNeeded(runtimeState: AppActorRuntimeState)
 
     fun emitDebugEvent(
@@ -100,6 +102,20 @@ internal class AppActorLifecycleCoordinator(
                     level = AppActorLogLevel.Warn,
                     name = "foreground_attribute_flush_failed",
                     message = "Foreground customer attribute flush failed.",
+                    attributes = debugAttributes("reason" to throwable.message),
+                )
+            }
+            try {
+                host.syncPurchasesOnForeground(currentRuntime)
+            } catch (throwable: Throwable) {
+                throwIfCancellation(throwable)
+                AppActorLogger.debug("Foreground purchase sync failed: ${throwable.message}")
+                host.emitDebugEvent(
+                    runtimeSessionId = currentRuntime.sessionId,
+                    category = AppActorDebugCategory.Purchase,
+                    level = AppActorLogLevel.Warn,
+                    name = "foreground_purchase_sync_failed",
+                    message = "Foreground Play purchase sync failed.",
                     attributes = debugAttributes("reason" to throwable.message),
                 )
             }

@@ -121,7 +121,7 @@ public sealed class AppActorError(
 
     public val isTransient: Boolean
         get() = when (this) {
-            is Network, is ReceiptQueuedForRetry -> true
+            is Network, is ReceiptQueuedForRetry, is SignatureTimestampOutOfRange -> true
             is Server -> statusCode?.let { it == 429 || it >= 500 } ?: false
             else -> false
         }

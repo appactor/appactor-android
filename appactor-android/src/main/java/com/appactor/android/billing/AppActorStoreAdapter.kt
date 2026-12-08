@@ -95,6 +95,7 @@ internal data class AppActorStorePurchase(
     val obfuscatedAccountId: String? = null,
     val rawPurchaseData: String? = null,
     val purchaseSignature: String? = null,
+    val quantity: Int = 1,
 )
 
 internal data class AppActorStorePurchaseHistoryRecord(
@@ -166,6 +167,7 @@ internal data class AppActorBillingPurchasePayload(
     val obfuscatedAccountId: String? = null,
     val rawPurchaseData: String? = null,
     val purchaseSignature: String? = null,
+    val quantity: Int = 1,
 )
 
 internal fun AppActorBillingPurchasePayload.toHistoryPayload(): AppActorBillingPurchaseHistoryPayload =

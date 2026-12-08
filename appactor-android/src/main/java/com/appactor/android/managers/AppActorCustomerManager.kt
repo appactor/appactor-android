@@ -5,6 +5,7 @@ import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.client.AppActorBackendJson
+import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
@@ -13,6 +14,7 @@ import com.appactor.android.backend.mappers.toModel
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.cache.AppActorCustomerCacheStore
 import com.appactor.android.cache.AppActorOfflineProductCatalogStore
+import com.appactor.android.internal.AppActorClock
 import com.appactor.android.internal.AppActorSDK
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
@@ -38,7 +40,7 @@ internal class AppActorCustomerManager(
     private val offeringsManager: AppActorOfferingsManager,
     private val offlineProductCatalogStore: AppActorOfflineProductCatalogStore,
     private val storeAdapter: AppActorStoreAdapter,
-    private val dateProviderMillis: () -> Long = { System.currentTimeMillis() },
+    private val dateProviderMillis: () -> Long = { AppActorClock.currentTimeMillis() },
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
 ) {
 
@@ -52,6 +54,7 @@ internal class AppActorCustomerManager(
         offeringsManager = offeringsManager,
         storeAdapter = storeAdapter,
         dateProviderMillis = dateProviderMillis,
+        identityStore = identityStore,
     )
 
     suspend fun identify(): AppActorCustomerInfo {
@@ -165,7 +168,7 @@ internal class AppActorCustomerManager(
                 response.isNotModified -> {
                     val cached = cacheStore.handleNotModified(appUserId = appUserId, rotatedETag = response.eTag)
                         ?: cacheStore.load(appUserId)
-                    if (cached != null) {
+                    if (cached != null && cached.payload.isNotBlank()) {
                         val decoded = decodeCachedCustomer(appUserId, cached.payload)
                         lastLoadSource = AppActorDiagnosticsDataSource.Cache
                         decoded.copy(
@@ -173,7 +176,8 @@ internal class AppActorCustomerManager(
                             verification = cached.verification,
                         )
                     } else {
-                        // 304 but cache is missing/corrupt — retry without ETag to get fresh 200.
+                        // 304 but cache is missing/empty/corrupt — clear ETag and retry fresh 200.
+                        cacheStore.clear(appUserId)
                         val retry = backendClient.getCustomer(appUserId = appUserId, eTag = null)
                         processFreshResponse(appUserId, retry)
                     }
@@ -186,7 +190,11 @@ internal class AppActorCustomerManager(
             throwIfCancellation(throwable)
             val fallback = if (!forceRefresh) {
                 cacheStore.load(appUserId)
-                    ?.takeIf { shouldFallbackToCache(throwable) }
+                    ?.takeIf {
+                        shouldFallbackToCache(throwable) &&
+                            it.payload.isNotBlank() &&
+                            isWithinOfflineGrace(it.cachedAtMillis)
+                    }
                     ?.let {
                         val decoded = decodeCachedCustomer(appUserId, it.payload)
                         decoded.copy(verification = it.verification)
@@ -203,7 +211,9 @@ internal class AppActorCustomerManager(
     }
 
     fun cachedInfo(appUserId: String): AppActorCustomerInfo? {
-        val cached = cacheStore.load(appUserId) ?: return null
+        val cached = cacheStore.load(appUserId)
+            ?.takeIf { it.payload.isNotBlank() && isWithinOfflineGrace(it.cachedAtMillis) }
+            ?: return null
         return runCatching {
             decodeCachedCustomer(appUserId, cached.payload).copy(verification = cached.verification)
         }.getOrNull()
@@ -231,7 +241,7 @@ internal class AppActorCustomerManager(
 
     fun isCustomerCacheFresh(appUserId: String): Boolean {
         val cached = cacheStore.load(appUserId) ?: return false
-        return isCacheFresh(cached.cachedAtMillis)
+        return !cached.freshnessReset && isCacheFresh(cached.cachedAtMillis)
     }
 
     suspend fun activeEntitlementKeysOffline(appUserId: String): Set<String> {
@@ -292,12 +302,21 @@ internal class AppActorCustomerManager(
     }
 
     private fun isCacheFresh(cachedAtMillis: Long): Boolean {
-        return dateProviderMillis() - cachedAtMillis < FOREGROUND_TTL_MILLIS
+        val ageMillis = dateProviderMillis() - cachedAtMillis
+        return ageMillis in -AppActorOfflineEntitlementManager.MAX_CLOCK_BACKWARD_DRIFT_MILLIS until FOREGROUND_TTL_MILLIS
+    }
+
+    private fun isWithinOfflineGrace(cachedAtMillis: Long): Boolean {
+        val ageMillis = dateProviderMillis() - cachedAtMillis
+        return ageMillis in -AppActorOfflineEntitlementManager.MAX_CLOCK_BACKWARD_DRIFT_MILLIS..
+            AppActorOfflineEntitlementManager.CUSTOMER_CACHE_TTL_MILLIS
     }
 
     private fun shouldFallbackToCache(throwable: Throwable): Boolean {
         return when (throwable) {
             is AppActorBackendException.Network -> true
+            is AppActorBackendException.Signature ->
+                throwable.result == AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
             // 429 too, as on iOS: a rate-limited user keeps the cached customer.
             is AppActorBackendException.Http -> throwable.statusCode >= 500 || throwable.statusCode == 429
             is IOException -> true

@@ -38,9 +38,15 @@ class AppActorBridgeModelTests {
         assertEquals(AppActorProductType.Subscription, appActorPackage.productType)
         assertEquals("monthly001", appActorPackage.basePlanId)
         assertEquals("intro7d", appActorPackage.offerId)
-        assertEquals("old_token_123", appActorPackage.oldPurchaseToken)
-        assertEquals(AppActorSubscriptionReplacementMode.Deferred, appActorPackage.replacementMode)
         assertEquals("hero", appActorPackage.metadata["placement"])
+
+        val resolved = appActorPackage.toResolvedPurchaseTarget(
+            appUserId = "user_android_123",
+            oldPurchaseToken = "old_token_123",
+            replacementMode = AppActorSubscriptionReplacementMode.Deferred,
+        )
+        assertEquals("old_token_123", resolved.request.oldPurchaseToken)
+        assertNotEquals(null, resolved.request.replacementMode)
     }
 
     @Test

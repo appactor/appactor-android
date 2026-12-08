@@ -32,22 +32,19 @@ internal class PurchasePackageRequest private constructor(
             ?: return PluginResult.Error(PluginError(PluginError.SDK_VALIDATION, "Offerings not loaded. Call get_offerings first."))
 
         val pkg = if (offeringId != null) {
-            offerings.offering(offeringId)?.packages?.firstOrNull { it.id == packageId }
+            offerings.getOffering(offeringId)?.packages?.firstOrNull { it.id == packageId }
         } else {
             offerings.all.values.flatMap { it.packages }.firstOrNull { it.id == packageId }
         }
             ?: return PluginResult.Error(PluginError(PluginError.SDK_VALIDATION, "Package '$packageId' not found in cached offerings"))
 
-        val finalPkg = if (oldPurchaseToken != null || replacementMode != null) {
-            pkg.copy(
-                oldPurchaseToken = oldPurchaseToken,
-                replacementMode = parseReplacementMode(replacementMode),
-            )
-        } else {
-            pkg
-        }
-
-        val result = AppActor.purchase(activity, finalPkg, placement)
+        val result = AppActor.purchase(
+            activity = activity,
+            appActorPackage = pkg,
+            placement = placement,
+            oldPurchaseToken = oldPurchaseToken,
+            replacementMode = parseReplacementMode(replacementMode),
+        )
         return PluginResult.encoding(PurchaseResultSurrogate.serializer(), PurchaseResultSurrogate(result))
     }
 

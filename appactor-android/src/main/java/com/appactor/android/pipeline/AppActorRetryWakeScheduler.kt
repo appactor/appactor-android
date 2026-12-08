@@ -1,44 +1,26 @@
 package com.appactor.android.pipeline
 
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
 import com.appactor.android.storage.AppActorReceiptQueuePhase
 import com.appactor.android.storage.AppActorReceiptQueueStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Owns the retry-wake scheduler for the payment pipeline. When the receipt queue
- * has work that is not yet ready (a future [AppActorReceiptQueueItem.nextRetryAtMillis],
- * a stale-claim deadline, or an active rate-limit cooldown), this scheduler arms a
- * single background coroutine that wakes at the earliest ready moment and triggers a
- * drain, then re-arms itself for whatever work remains.
- *
- * State owned here (audit android-6):
- *  - [retryWakeJob]: the currently armed wake coroutine, or null.
- *  - [scheduledRetryAtMillis]: the wall-clock millis the armed job is scheduled to
- *    fire for, or null when running an immediate drain / no job is armed.
- *  - [drainingJob]: the wake coroutine while it drains, or null.
- *  - [retryWakeLock]: dedicated monitor guarding the fields above. It is exclusive
- *    to this collaborator — no other code touches this lock. All inspection and
- *    mutation of [retryWakeJob]/[scheduledRetryAtMillis]/[drainingJob] (including the cancel+assign
- *    sequence in [scheduleNextRetryWake] and the completion cleanup inside the launched
- *    wake coroutines) happens under this lock so they share a consistent happens-before
- *    relationship regardless of the calling thread or whether the pipeline mutex is held.
- *
- * The drain itself is launched (never run) inside the monitor, so the lock is never
- * held across a suspension. The drain is performed by [runDrainUnderPipelineLock],
- * which the orchestrator supplies — it acquires the shared pipelineMutex and runs the
- * locked drain. This scheduler never touches pipelineMutex directly, so it can never
- * re-enter it.
- *
- * [activeRateLimitCooldown] stays in the orchestrator (shared with hasReadyWork and
- * the locked drain) and is supplied here as a synchronous callback; it is invoked
- * inside [retryWakeLock] from [nextReadyAtMillis] and must remain non-suspending.
+ * Owns the retry-wake scheduler for the payment pipeline, pairing an in-process coroutine timer
+ * with OS [JobScheduler] and [ConnectivityManager] callbacks so offline receipts still drain
+ * reliably before Google Play's 3-day auto-refund window across backgrounding or process death.
  */
 internal class AppActorRetryWakeScheduler(
     private val queueStore: AppActorReceiptQueueStore,
@@ -46,22 +28,53 @@ internal class AppActorRetryWakeScheduler(
     private val dateProviderMillis: () -> Long,
     private val activeRateLimitCooldown: (nowMillis: Long) -> Long?,
     private val runDrainUnderPipelineLock: suspend (limit: Int) -> Unit,
+    context: Context? = null,
 ) {
 
-    // Dedicated monitor guarding the retry-wake scheduler state below. All
-    // reads/writes of retryWakeJob, scheduledRetryAtMillis and drainingJob — including the
-    // cancel+assign sequence in scheduleNextRetryWake() and the cleanup inside
-    // the launched wake coroutines — must happen under this lock so they share a
-    // consistent happens-before relationship regardless of the calling thread or
-    // whether pipelineMutex is held. (See audit android-6.)
+    private companion object {
+        private const val RETRY_JOB_ID = 748219
+    }
+
+    private val appContext = context?.applicationContext
     private val retryWakeLock = Any()
     private var retryWakeJob: Job? = null
     private var scheduledRetryAtMillis: Long? = null
-
-    // The wake job while it drains. It re-arms the wake itself when the drain ends, so it is never
-    // replaced meanwhile: cancelling it would abort the drain mid-batch and leave the receipts it
-    // claimed in Posting until the stale-claim threshold.
     private var drainingJob: Job? = null
+    private var activeOsJobCount: Int = 0
+    private var isShutDown: Boolean = false
+    private var networkCallbackRegistered: Boolean = false
+
+    private val connectivityManager: ConnectivityManager? = appContext?.let {
+        runCatching { it.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (!isShutDown && hasRecoverableWork()) {
+                scheduleNextRetryWake()
+            }
+        }
+    }
+
+    init {
+        registerConnectivityCallbackIfNeeded()
+    }
+
+    private fun registerConnectivityCallbackIfNeeded() {
+        val manager = connectivityManager ?: return
+        synchronized(retryWakeLock) {
+            if (isShutDown || networkCallbackRegistered) return
+            runCatching {
+                manager.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            }.onFailure { throwable ->
+                AppActorLogger.debug("[RetryWake] Network callback unavailable: ${throwable.message}")
+            }
+        }
+    }
+
+    private fun hasRecoverableWork(): Boolean =
+        queueStore.snapshot().any { it.phase != AppActorReceiptQueuePhase.DeadLettered }
 
     private fun nextReadyAtMillis(nowMillis: Long = dateProviderMillis()): Long? {
         val stalePostingThreshold = nowMillis - AppActorAtomicJsonReceiptQueueStore.STALE_CLAIM_THRESHOLD_MILLIS
@@ -94,21 +107,41 @@ internal class AppActorRetryWakeScheduler(
         }
     }
 
+    fun beginOsJobDrain() {
+        synchronized(retryWakeLock) {
+            activeOsJobCount += 1
+        }
+    }
+
+    fun endOsJobDrain(reschedule: Boolean, limit: Int = 20) {
+        synchronized(retryWakeLock) {
+            if (activeOsJobCount > 0) {
+                activeOsJobCount -= 1
+            }
+        }
+        if (reschedule) {
+            scheduleNextRetryWake(limit)
+        }
+    }
+
     fun scheduleNextRetryWake(limit: Int = 20) {
         val now = dateProviderMillis()
-        // All inspection and mutation of retryWakeJob/scheduledRetryAtMillis/drainingJob is
-        // funnelled through this monitor so the cancel+assign is atomic and
-        // visible across the coroutine Mutex callers, the lock-free callers, and
-        // the background wake threads. The drain itself is launched (not run)
-        // inside the lock, so we never hold the monitor across suspension.
         synchronized(retryWakeLock) {
-            if (drainingJob?.isActive == true) return
+            if (isShutDown) return
+            if (drainingJob?.isActive == true) {
+                nextReadyAtMillis(now)?.let { syncOsRetryJobLocked(maxOf(it - now, 0L)) }
+                return
+            }
             val nextReadyAt = nextReadyAtMillis(now) ?: run {
                 retryWakeJob?.cancel()
                 retryWakeJob = null
                 scheduledRetryAtMillis = null
+                cancelOsRetryJobLocked()
                 return
             }
+
+            val delayMillis = if (nextReadyAt <= now) 0L else maxOf(nextReadyAt - now, 250L)
+            syncOsRetryJobLocked(delayMillis)
 
             if (nextReadyAt <= now) {
                 val immediateWakeArmed = scheduledRetryAtMillis == null && retryWakeJob?.isActive == true
@@ -127,33 +160,61 @@ internal class AppActorRetryWakeScheduler(
 
             retryWakeJob?.cancel()
             scheduledRetryAtMillis = nextReadyAt
-            launchRetryWake(limit, delayMillis = maxOf(nextReadyAt - now, 250L))
+            launchRetryWake(limit, delayMillis = delayMillis)
         }
     }
 
-    /**
-     * Launches a single wake coroutine and atomically records it as the active
-     * [retryWakeJob]. Must be called while holding [retryWakeLock].
-     *
-     * The completion cleanup re-acquires [retryWakeLock] and only clears the
-     * scheduler fields while they still reference *this* job. A wake is replaced
-     * only before it drains (it then returns without draining) or after a reset
-     * cancelled it, so a newer schedule is never clobbered — preventing the
-     * lost-cancel / orphaned-coroutine race (audit android-6).
-     */
+    fun shutdown() {
+        val manager = connectivityManager
+        synchronized(retryWakeLock) {
+            isShutDown = true
+            retryWakeJob?.cancel()
+            retryWakeJob = null
+            scheduledRetryAtMillis = null
+            if (networkCallbackRegistered && manager != null) {
+                runCatching { manager.unregisterNetworkCallback(networkCallback) }
+                networkCallbackRegistered = false
+            }
+        }
+    }
+
+    private fun syncOsRetryJobLocked(minLatencyMillis: Long) {
+        if (activeOsJobCount > 0) return
+        val ctx = appContext ?: return
+        runCatching {
+            val scheduler = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+                ?: return@runCatching
+            val info = JobInfo.Builder(
+                RETRY_JOB_ID,
+                ComponentName(ctx, AppActorReceiptRetryJobService::class.java),
+            )
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setMinimumLatency(minLatencyMillis.coerceAtLeast(0L))
+                .build()
+            scheduler.schedule(info)
+        }.onFailure { throwable ->
+            AppActorLogger.debug("[RetryWake] JobScheduler schedule skipped: ${throwable.message}")
+        }
+    }
+
+    private fun cancelOsRetryJobLocked() {
+        if (activeOsJobCount > 0) return
+        val ctx = appContext ?: return
+        runCatching {
+            val scheduler = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+                ?: return@runCatching
+            scheduler.cancel(RETRY_JOB_ID)
+        }
+    }
+
     private fun launchRetryWake(limit: Int, delayMillis: Long) {
-        // Started lazily so the field assignment below completes before the
-        // coroutine body can read `thisJob`, guaranteeing its identity checks
-        // observe an initialized reference.
         lateinit var thisJob: Job
         thisJob = backgroundScope.launch(start = CoroutineStart.LAZY) {
             if (delayMillis > 0L) {
                 delay(delayMillis)
             }
-            // A job replaced after its delay ended must not drain: its cancel would only land
-            // once it had claimed receipts, which then wait in Posting.
             synchronized(retryWakeLock) {
-                if (retryWakeJob !== thisJob) return@launch
+                if (isShutDown || retryWakeJob !== thisJob) return@launch
                 drainingJob = thisJob
             }
             try {
@@ -166,10 +227,7 @@ internal class AppActorRetryWakeScheduler(
                         drainingJob = null
                     }
                 }
-                // Nothing replaces a draining job, so only a cancel (reset) skips this. Also after
-                // a failed drain: the wakes it asked for were held back, and what it had claimed
-                // waits in Posting until the stale-claim threshold, so this can't spin.
-                if (isActive) {
+                if (isActive && !isShutDown) {
                     scheduleNextRetryWake(limit)
                 }
             }

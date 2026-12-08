@@ -124,17 +124,32 @@ internal class AppActorStartupCoordinator(
     }
 
     private suspend fun runDeferredBootstrapPhases(runtimeState: AppActorRuntimeState) {
-        // Match iOS bootstrap: start offerings warmup in the background, then
-        // continue purchase reconciliation and customer refresh without waiting
-        // for the offerings API/network stage to finish.
+        // Match iOS bootstrap: start offerings and experiments warmup in the background, then
+        // continue purchase reconciliation and customer refresh without waiting for them.
         runtimeState.scope.launch {
             runStartupOfferingsFetch(runtimeState)
+        }
+        runtimeState.scope.launch {
+            runStartupExperimentsFetch(runtimeState)
         }
         runStartupProfileContextSync(runtimeState)
         runStartupPurchaseSync(runtimeState)
         runStartupDeadLetterRetry(runtimeState)
         runStartupOfflineSeed(runtimeState)
         runStartupCustomerRefresh(runtimeState)
+    }
+
+    private suspend fun runStartupExperimentsFetch(runtimeState: AppActorRuntimeState) {
+        timedPhase(runtimeState, "experiments", AppActorDebugCategory.Network) {
+            val snapshot = host.captureOperationSnapshot(
+                resolveAppUserId = true,
+                awaitBootstrapCompletion = false,
+            )
+            if (snapshot.runtime.sessionId != runtimeState.sessionId) {
+                return@timedPhase
+            }
+            snapshot.runtime.experimentManager.refresh(snapshot.appUserId)
+        }
     }
 
     private suspend fun timedPhase(

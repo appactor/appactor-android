@@ -20,30 +20,34 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```kotlin
 dependencies {
-    implementation("com.appactor:appactor-android:2.4.4")
+    implementation("com.appactor:appactor-android:2.4.5")
 }
 ```
 
 ## Quick Start
 
 ```kotlin
-// Configure once
+// Configure once (non-blocking: loads local identity & verified disk cache synchronously,
+// then runs startup sync & refresh asynchronously in the background).
 AppActor.shared.configure(
     context = applicationContext,
     apiKey = "pk_YOUR_API_KEY",
 )
 
-// Fetch offerings
+// Fetch offerings (keys in offerings.all are offering.offeringKey)
 val offerings = AppActor.shared.offerings()
 
-// Make a purchase
-val result = AppActor.shared.purchase(activity, offerings.current?.monthly!!)
-
-// Direct store purchases are supported via AppActorPurchaseParams, but only
-// when the exact Play target is known:
-// productType is required
-// subscriptions require basePlanId
-// bare productId-only purchases are intentionally rejected
+// Make a purchase (pass upgrade/downgrade options directly to purchase)
+when (val result = AppActor.shared.purchase(activity, offerings.current?.monthly!!)) {
+    is AppActorPurchaseResult.Success -> {
+        val isPremium = result.customerInfo.hasActiveEntitlement("premium")
+    }
+    is AppActorPurchaseResult.Queued -> {
+        // Offline or transient backend failure: purchase receipt is durably queued for retry.
+    }
+    AppActorPurchaseResult.Pending -> Unit
+    AppActorPurchaseResult.Cancelled -> Unit
+}
 
 // Check entitlements
 val info = AppActor.shared.getCustomerInfo()
@@ -55,25 +59,28 @@ val isPremium = info.hasActiveEntitlement("premium")
 ```kotlin
 // All offerings, or one by its offering key (the dashboard "lookup key")
 val offerings = AppActor.shared.offerings()
-offerings.current                          // the current offering
+offerings.current                          // the current offering (or experiment target override)
 offerings.allOfferings                     // List<AppActorOffering>, current first
 offerings["onboarding"]                    // by offeringKey
 val onboarding = AppActor.shared.getOffering("onboarding")   // fetch + lookup in one call
 
-// Experiments — never null, so no null-checks
-val paywall = AppActor.shared.getExperiment("paywall_test")
-if (paywall.isVariant("annual_first")) showAnnualFirst()
+// Evaluate an experiment (uses 5-minute batch cache or fetches, auto-reporting explicit exposures)
+val paywall = AppActor.shared.experiment("paywall_test")
+if (paywall.isVariant("annual_first")) {
+    showAnnualFirst()
+}
 paywall.variantKey                         // "control", "annual_first", … or null when not enrolled
 
-val showOnboarding = AppActor.shared.getExperiment("has_onboard").boolValue(defaultValue = true)
-val title = AppActor.shared.getExperiment("onboarding_flow")["title"]?.stringValue ?: "Welcome"
+val showOnboarding = AppActor.shared.experiment("has_onboard").boolValue(defaultValue = true)
+val title = AppActor.shared.experiment("onboarding_flow")["title"]?.stringValue ?: "Welcome"
 ```
 
 ## Payment Restore & Retry Policy
 
-`configure()` starts the SDK, establishes the local AppActor user, warms billing
-state, runs the startup purchase reconciliation flow, and refreshes customer
-info. It does not perform a user-visible Google Play restore flow.
+`configure()` returns immediately once the local user identity and verified local caches are loaded,
+then runs billing warmup, webhook-less Play purchase reconciliation, and customer refresh in the
+background. Foreground returns perform throttled Play purchase snapshot syncing for renewals,
+auto-renew changes, and lapsed subscriptions. It does not perform a user-visible Google Play restore flow.
 
 Initialize AppActor only from your app's main process. The SDK maintains local
 receipt queue and posted-ledger state on disk and assumes a single AppActor
@@ -90,9 +97,10 @@ Apps with their own account system should configure AppActor with the same stabl
 the account and avoids relying on restore as the primary identity mechanism.
 
 Consumable, token, and credit products should be granted only after your backend
-accepts the receipt and AppActor returns an `ok` receipt result/customer update.
-Retryable receipt failures remain queued for later delivery and should not be
-treated as final backend credit grants.
+accepts the receipt and AppActor returns `AppActorPurchaseResult.Success`.
+Offline or retryable receipt failures return `AppActorPurchaseResult.Queued` and
+remain durably scheduled (including via OS `JobScheduler` + connectivity callbacks)
+without being consumed or marked as final backend credit grants.
 
 ## Customer Attributes & Profile Context
 

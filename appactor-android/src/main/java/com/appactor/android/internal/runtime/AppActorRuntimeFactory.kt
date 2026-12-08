@@ -61,12 +61,22 @@ internal class AppActorRuntimeFactory(
         val experimentCacheStore = AppActorExperimentCacheStore(eTagManager)
         val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(configuration.applicationContext)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + appActorBackgroundExceptionHandler)
+        var experimentManagerRef: AppActorExperimentManager? = null
         val offeringsManager = AppActorOfferingsManager(
             backendClient = backendClient,
             cacheStore = offeringsCacheStore,
             offlineProductCatalogStore = offlineProductCatalogStore,
             storeAdapter = storeAdapter,
             backgroundScope = scope,
+            offeringOverrideIdProvider = {
+                experimentManagerRef?.activeOfferingOverrideId(identityStore.currentAppUserId)
+            },
+            onOfferingOverrideApplied = { offeringId ->
+                experimentManagerRef?.reportOfferingOverrideExposureIfNeeded(
+                    appUserId = identityStore.currentAppUserId,
+                    offeringId = offeringId,
+                )
+            },
         )
         val customerManager = AppActorCustomerManager(
             configuration = configuration,
@@ -91,7 +101,8 @@ internal class AppActorRuntimeFactory(
             appVersionProvider = { appVersionProvider(configuration.applicationContext) },
             countryProvider = countryProvider,
             backgroundScope = scope,
-        )
+            context = configuration.applicationContext,
+        ).also { experimentManagerRef = it }
         val receiptQueueStore = AppActorAtomicJsonReceiptQueueStore(configuration.applicationContext)
         val postedLedgerStore = AppActorAtomicJsonPostedLedgerStore(configuration.applicationContext)
         val attributesManager = AppActorAttributesManager(

@@ -2,15 +2,18 @@ package com.appactor.android.billing
 
 import android.app.Activity
 import android.content.Context
+import android.content.SharedPreferences
+import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorProductType
 import com.appactor.android.models.AppActorStore
 import com.appactor.android.models.AppActorStoreCapability
 import com.appactor.android.models.AppActorStorefront
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import java.util.concurrent.ConcurrentHashMap
 
 internal class GooglePlayStoreAdapter(
     context: Context,
@@ -20,6 +23,11 @@ internal class GooglePlayStoreAdapter(
     // Keyed by the offer each product resolved to, never by the request: a package shows the
     // resolved offer, and two requests can share a key while resolving to different offers.
     private val resolvedProductsByKey = ConcurrentHashMap<String, ResolvedProduct>()
+    private val appContext = context.applicationContext
+    private val tokenPlanPrefs: SharedPreferences by lazy {
+        appContext.getSharedPreferences(TOKEN_PLAN_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private val tokenPlansByToken = ConcurrentHashMap<String, StoredTokenPlan>()
 
     override suspend fun connect() {
         billingClient.connect()
@@ -97,13 +105,17 @@ internal class GooglePlayStoreAdapter(
         )
         val resolvedRequest = resolved.toRequest(obfuscatedAccountId = request.obfuscatedAccountId)
         return when (launchResult) {
-            is AppActorBillingLaunchResult.Purchased -> AppActorStorePurchaseLaunchResult.Purchased(
-                purchases = launchResult.purchases.flatMap { it.toLaunchedStorePurchases(resolvedRequest) }
-            )
+            is AppActorBillingLaunchResult.Purchased -> {
+                val mapped = launchResult.purchases.flatMap { it.toLaunchedStorePurchases(resolvedRequest) }
+                recordTokenPlans(mapped)
+                AppActorStorePurchaseLaunchResult.Purchased(purchases = mapped)
+            }
 
-            is AppActorBillingLaunchResult.Pending -> AppActorStorePurchaseLaunchResult.Pending(
-                purchases = launchResult.purchases.flatMap { it.toLaunchedStorePurchases(resolvedRequest) }
-            )
+            is AppActorBillingLaunchResult.Pending -> {
+                val mapped = launchResult.purchases.flatMap { it.toLaunchedStorePurchases(resolvedRequest) }
+                recordTokenPlans(mapped)
+                AppActorStorePurchaseLaunchResult.Pending(purchases = mapped)
+            }
 
             AppActorBillingLaunchResult.Cancelled -> AppActorStorePurchaseLaunchResult.Cancelled
             is AppActorBillingLaunchResult.Failed -> AppActorStorePurchaseLaunchResult.Failed(launchResult.error)
@@ -237,10 +249,23 @@ internal class GooglePlayStoreAdapter(
         connect()
         val subscriptions = billingClient.queryPurchases(AppActorProductType.Subscription)
         val inAppPurchases = billingClient.queryPurchases(AppActorProductType.NonConsumable)
+        val missingPlanSubProductIds = subscriptions
+            .filter { payload ->
+                payload.products.any { productId -> loadTokenPlan(payload.purchaseToken, productId) == null }
+            }
+            .flatMap { it.products }
+            .distinct()
+        val fetchedSubDetails = querySubscriptionDetailsByProductId(missingPlanSubProductIds)
         return (subscriptions + inAppPurchases).flatMap { payload ->
             payload.products.map { productId ->
                 payload.toStorePurchase(
-                    inferPurchaseRequest(productId, payload.productType, payload.obfuscatedAccountId)
+                    inferPurchaseRequest(
+                        productId = productId,
+                        purchaseToken = payload.purchaseToken,
+                        payloadProductType = payload.productType,
+                        obfuscatedAccountId = payload.obfuscatedAccountId,
+                        fetchedSubDetails = fetchedSubDetails[productId],
+                    )
                 )
             }
         }
@@ -250,29 +275,116 @@ internal class GooglePlayStoreAdapter(
         connect()
         val subscriptions = billingClient.queryPurchaseHistory(AppActorProductType.Subscription)
         val inAppHistory = billingClient.queryPurchaseHistory(AppActorProductType.NonConsumable)
+        val missingPlanSubProductIds = subscriptions
+            .filter { payload ->
+                payload.products.any { productId -> loadTokenPlan(payload.purchaseToken, productId) == null }
+            }
+            .flatMap { it.products }
+            .distinct()
+        val fetchedSubDetails = querySubscriptionDetailsByProductId(missingPlanSubProductIds)
         return (subscriptions + inAppHistory).flatMap { payload ->
             payload.products.map { productId ->
                 payload.toHistoryRecord(
-                    inferPurchaseRequest(productId, payload.productType, payload.obfuscatedAccountId)
+                    inferPurchaseRequest(
+                        productId = productId,
+                        purchaseToken = payload.purchaseToken,
+                        payloadProductType = payload.productType,
+                        obfuscatedAccountId = payload.obfuscatedAccountId,
+                        fetchedSubDetails = fetchedSubDetails[productId],
+                    )
                 )
             }
         }
     }
 
-    /** Labels a Play purchase seen outside the purchase flow from the product catalog. */
+    private suspend fun querySubscriptionDetailsByProductId(
+        productIds: List<String>,
+    ): Map<String, AppActorBillingProductDetailsPayload> {
+        if (productIds.isEmpty()) return emptyMap()
+        return runCatching {
+            billingClient.queryProductDetails(
+                productIds.distinct().map { productId ->
+                    AppActorBillingQueryProduct(productId, AppActorProductType.Subscription)
+                }
+            )
+        }.getOrDefault(emptyList()).associateBy { it.productId }
+    }
+
+    /**
+     * Labels a Play purchase seen outside the purchase flow using recorded token->plan metadata
+     * first, then an unambiguous single base plan for SUBS, and only leaves basePlanId null when
+     * multiple base plans exist with no local launch record (so we never mislabel an annual/monthly
+     * subscriber).
+     */
     private suspend fun inferPurchaseRequest(
         productId: String,
+        purchaseToken: String,
         payloadProductType: AppActorProductType,
         obfuscatedAccountId: String?,
+        fetchedSubDetails: AppActorBillingProductDetailsPayload?,
     ): AppActorStoreProductRequest {
         val recovery = recoveryRequest(
             productId = productId,
             payloadProductType = payloadProductType,
             obfuscatedAccountId = obfuscatedAccountId,
         )
-        // See withoutSubscriptionPlan.
-        if (recovery.productType == AppActorProductType.Subscription) return recovery
+        if (recovery.productType == AppActorProductType.Subscription) {
+            loadTokenPlan(purchaseToken, productId)?.let { plan ->
+                return recovery.copy(
+                    basePlanId = plan.basePlanId,
+                    offerId = plan.offerId,
+                    priceAmountMicros = plan.priceAmountMicros,
+                    currencyCode = plan.currencyCode,
+                )
+            }
+            val uniqueBasePlanId = uniqueSubscriptionBasePlanId(fetchedSubDetails)
+            if (uniqueBasePlanId != null) {
+                return recovery.copy(basePlanId = uniqueBasePlanId)
+            }
+            return recovery
+        }
         return (cachedRequest(productId, obfuscatedAccountId) ?: recovery).withoutSubscriptionPlan()
+    }
+
+    private fun uniqueSubscriptionBasePlanId(
+        fetchedSubDetails: AppActorBillingProductDetailsPayload?,
+    ): String? {
+        return fetchedSubDetails?.subscriptionOffers
+            ?.mapNotNull { it.basePlanId?.takeIf(String::isNotBlank) }
+            ?.distinct()
+            ?.singleOrNull()
+    }
+
+    private fun recordTokenPlans(purchases: List<AppActorStorePurchase>) {
+        purchases.forEach { purchase ->
+            val basePlanId = purchase.basePlanId?.takeIf(String::isNotBlank) ?: return@forEach
+            if (purchase.productType != AppActorProductType.Subscription || purchase.purchaseToken.isBlank()) {
+                return@forEach
+            }
+            val plan = StoredTokenPlan(
+                productId = purchase.productId,
+                basePlanId = basePlanId,
+                offerId = purchase.offerId,
+                priceAmountMicros = purchase.priceAmountMicros,
+                currencyCode = purchase.currencyCode,
+            )
+            tokenPlansByToken[purchase.purchaseToken] = plan
+            runCatching {
+                tokenPlanPrefs.edit()
+                    .putString(purchase.purchaseToken, AppActorBackendJson.instance.encodeToString(plan))
+                    .apply()
+            }
+        }
+    }
+
+    private fun loadTokenPlan(purchaseToken: String, productId: String): StoredTokenPlan? {
+        if (purchaseToken.isBlank()) return null
+        val cached = tokenPlansByToken[purchaseToken]
+            ?: runCatching { tokenPlanPrefs.getString(purchaseToken, null) }
+                .getOrNull()
+                ?.let { raw -> runCatching { AppActorBackendJson.instance.decodeFromString<StoredTokenPlan>(raw) }.getOrNull() }
+                ?.also { tokenPlansByToken[purchaseToken] = it }
+        return cached?.takeIf { it.productId == productId && it.basePlanId.isNotBlank() }
     }
 
     private fun cachedRequest(productId: String, obfuscatedAccountId: String?): AppActorStoreProductRequest? =
@@ -599,6 +711,19 @@ internal class GooglePlayStoreAdapter(
         )
     }
 
+    @Serializable
+    private data class StoredTokenPlan(
+        val productId: String,
+        val basePlanId: String,
+        val offerId: String? = null,
+        val priceAmountMicros: Long? = null,
+        val currencyCode: String? = null,
+    )
+
+    private companion object {
+        private const val TOKEN_PLAN_PREFS_NAME = "appactor_token_plans"
+    }
+
     private data class ResolvedProduct(
         val product: AppActorStoreProduct,
         val nativeProductDetails: com.android.billingclient.api.ProductDetails?,
@@ -705,6 +830,7 @@ private fun AppActorBillingPurchasePayload.toStorePurchase(
         obfuscatedAccountId = obfuscatedAccountId ?: request.obfuscatedAccountId,
         rawPurchaseData = rawPurchaseData,
         purchaseSignature = purchaseSignature,
+        quantity = quantity,
     )
 }
 

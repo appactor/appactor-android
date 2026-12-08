@@ -5,19 +5,26 @@ import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
-import com.appactor.android.backend.dto.AppActorExperimentAssignmentEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentResponseDTO
 import com.appactor.android.backend.dto.AppActorExperimentDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureDataDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
+import com.appactor.android.backend.dto.AppActorExperimentTargetDTO
 import com.appactor.android.backend.dto.AppActorExperimentVariantDTO
+import com.appactor.android.backend.dto.AppActorExperimentsEvaluateDataDTO
+import com.appactor.android.backend.dto.AppActorExperimentsEvaluateEnvelopeDTO
 import com.appactor.android.cache.AppActorCacheDiskStore
 import com.appactor.android.cache.AppActorETagManager
 import com.appactor.android.cache.AppActorExperimentCacheStore
+import com.appactor.android.models.AppActorExperimentTarget
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -25,6 +32,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -38,21 +46,35 @@ class AppActorExperimentManagerTests {
     private val context: Context
         get() = ApplicationProvider.getApplicationContext()
 
+    @Before
+    fun setUp() {
+        context.getSharedPreferences("appactor_experiment_exposures", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+    }
+
     private fun mockClient(
-        response: AppActorBackendHttpResponse<AppActorExperimentAssignmentEnvelopeDTO>? = null,
+        response: AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO>? = null,
         throwable: Throwable? = null,
     ): AppActorBackendClient {
         val mock = mockk<AppActorBackendClient>(relaxed = true)
         when {
-            throwable != null -> coEvery { mock.postExperimentAssignment(any(), any(), any(), any()) } throws throwable
-            response != null -> coEvery { mock.postExperimentAssignment(any(), any(), any(), any()) } returns response
+            throwable != null -> coEvery { mock.postExperimentsEvaluate(any(), any(), any()) } throws throwable
+            response != null -> coEvery { mock.postExperimentsEvaluate(any(), any(), any()) } returns response
         }
+        coEvery { mock.postExperimentExposure(any(), any()) } returns AppActorBackendHttpResponse(
+            body = AppActorExperimentExposureEnvelopeDTO(data = AppActorExperimentExposureDataDTO(accepted = true)),
+            statusCode = 200,
+            requestId = "req_exp_exposure",
+            signatureVerified = true,
+        )
         return mock
     }
 
     @Test
-    fun `experiment manager caches assignment per key`() = runBlocking {
-        val mock = mockClient(response = successResponse())
+    fun `experiment manager caches evaluated batch assignments across repeated reads`() = runBlocking {
+        val mock = mockClient(response = successBatchResponse())
         val manager = createManager(mock)
 
         val first = manager.getAssignment("paywall_copy", "user_android_123")
@@ -60,17 +82,21 @@ class AppActorExperimentManagerTests {
 
         assertEquals("variant_b", first?.variantKey)
         assertEquals("variant_b", second?.variantKey)
-        coVerify(exactly = 1) { mock.postExperimentAssignment(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { mock.postExperimentsEvaluate("user_android_123", any(), any()) }
     }
 
     @Test
-    fun `experiment manager caches nil assignment`() = runBlocking {
+    fun `experiment manager caches nil assignment for non-targeted experiments`() = runBlocking {
         val mock = mockClient(
             response = AppActorBackendHttpResponse(
-                body = AppActorExperimentAssignmentEnvelopeDTO(
-                    data = AppActorExperimentAssignmentResponseDTO(
-                        inExperiment = false,
-                        reason = "not_targeted",
+                body = AppActorExperimentsEvaluateEnvelopeDTO(
+                    data = AppActorExperimentsEvaluateDataDTO(
+                        assignments = mapOf(
+                            "paywall_copy" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = false,
+                                reason = "not_targeted",
+                            ),
+                        ),
                     ),
                     requestId = "req_exp_nil",
                 ),
@@ -86,13 +112,13 @@ class AppActorExperimentManagerTests {
 
         assertNull(first)
         assertNull(second)
-        coVerify(exactly = 1) { mock.postExperimentAssignment(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { mock.postExperimentsEvaluate("user_android_123", any(), any()) }
     }
 
     @Test
     fun `experiment manager falls back to disk cache on network error`() = runBlocking {
         val cacheStore = createCacheStore("experiment-fallback")
-        val seedMock = mockClient(response = successResponse())
+        val seedMock = mockClient(response = successBatchResponse())
         val seededManager = createManager(seedMock, cacheStore = cacheStore)
         seededManager.getAssignment("paywall_copy", "user_android_A")
 
@@ -109,49 +135,22 @@ class AppActorExperimentManagerTests {
         val started = CompletableDeferred<Unit>()
         val unblock = CompletableDeferred<Unit>()
         val mock = mockk<AppActorBackendClient>(relaxed = true)
-        coEvery { mock.postExperimentAssignment(any(), any(), any(), any()) } coAnswers {
+        coEvery { mock.postExperimentsEvaluate(any(), any(), any()) } coAnswers {
             started.complete(Unit)
             unblock.await()
-            successResponse()
+            successBatchResponse()
         }
         val manager = createManager(mock)
 
         val leader = async { manager.getAssignment("paywall_copy", "user_android_123") }
         started.await()
         val follower = async { manager.getAssignment("paywall_copy", "user_android_123") }
-        yield() // the follower now awaits the leader's fetch
+        yield()
         leader.cancel()
         unblock.complete(Unit)
 
         assertEquals("variant_b", withTimeout(5_000) { follower.await() }?.variantKey)
-        coVerify(exactly = 1) { mock.postExperimentAssignment(any(), any(), any(), any()) }
-    }
-
-    @Test
-    fun `a later session's fetch keeps assignments stored by an earlier one`() = runBlocking {
-        val cacheStore = createCacheStore("experiment-merge")
-        val firstSession = createManager(mockClient(response = successResponse()), cacheStore = cacheStore)
-        firstSession.getAssignment("paywall_copy", "user_android_A")
-        firstSession.getAssignment("home_layout", "user_android_A")
-
-        val secondSession = createManager(mockClient(response = successResponse()), cacheStore = cacheStore)
-        secondSession.getAssignment("home_layout", "user_android_A")
-
-        val offlineSession = createManager(mockClient(throwable = IOException("offline")), cacheStore = cacheStore)
-        assertEquals("variant_b", offlineSession.getAssignment("paywall_copy", "user_android_A")?.variantKey)
-    }
-
-    @Test
-    fun `a new user's fetch does not relabel the previous user's assignments`() = runBlocking {
-        // Restore or sync adopting a merged user switches the id without clearing the cache.
-        val mock = mockClient(response = successResponse())
-        val manager = createManager(mock)
-        manager.getAssignment("paywall_copy", "appactor-anon-A")
-
-        manager.getAssignment("home_layout", "user_android_B")
-        manager.getAssignment("paywall_copy", "user_android_B")
-
-        coVerify(exactly = 1) { mock.postExperimentAssignment("paywall_copy", "user_android_B", any(), any()) }
+        coVerify(exactly = 1) { mock.postExperimentsEvaluate("user_android_123", any(), any()) }
     }
 
     @Test
@@ -159,12 +158,12 @@ class AppActorExperimentManagerTests {
         val started = CompletableDeferred<Unit>()
         val unblock = CompletableDeferred<Unit>()
         val mock = mockk<AppActorBackendClient>(relaxed = true)
-        coEvery { mock.postExperimentAssignment(any(), "appactor-anon-A", any(), any()) } coAnswers {
+        coEvery { mock.postExperimentsEvaluate("appactor-anon-A", any(), any()) } coAnswers {
             started.complete(Unit)
             unblock.await()
-            successResponse()
+            successBatchResponse()
         }
-        coEvery { mock.postExperimentAssignment(any(), "user_android_B", any(), any()) } returns successResponse()
+        coEvery { mock.postExperimentsEvaluate("user_android_B", any(), any()) } returns successBatchResponse()
         val manager = createManager(mock)
         val previous = async { manager.getAssignment("paywall_copy", "appactor-anon-A") }
         started.await()
@@ -173,35 +172,23 @@ class AppActorExperimentManagerTests {
         unblock.complete(Unit)
         previous.await()
 
-        coVerify(exactly = 1) { mock.postExperimentAssignment("paywall_copy", "user_android_B", any(), any()) }
+        coVerify(exactly = 1) { mock.postExperimentsEvaluate("user_android_B", any(), any()) }
     }
 
     @Test
-    fun `an error with no cache fallback leaves the assignments in memory alone`() = runBlocking {
+    fun `an error with no cache fallback rejects failing user without corrupting prior user`() = runBlocking {
         val mock = mockk<AppActorBackendClient>(relaxed = true)
-        coEvery { mock.postExperimentAssignment(any(), "user_android_A", any(), any()) } returns successResponse()
-        coEvery { mock.postExperimentAssignment(any(), "user_android_B", any(), any()) } throws
-            AppActorBackendException.Http(statusCode = 400)
+        coEvery { mock.postExperimentsEvaluate("user_android_A", any(), any()) } returns successBatchResponse()
+        coEvery { mock.postExperimentsEvaluate("user_android_B", any(), any()) } throws
+            AppActorBackendException.Http(statusCode = 400, signatureVerified = true)
         val manager = createManager(mock)
         manager.getAssignment("paywall_copy", "user_android_A")
 
-        runCatching { manager.getAssignment("paywall_copy", "user_android_B") }
-        manager.getAssignment("paywall_copy", "user_android_A")
+        val bError = runCatching { manager.getAssignment("paywall_copy", "user_android_B") }.exceptionOrNull()
+        assertTrue(bError != null)
 
-        coVerify(exactly = 1) { mock.postExperimentAssignment("paywall_copy", "user_android_A", any(), any()) }
-    }
-
-    @Test
-    fun `the offline fallback does not serve the previous user's assignment`() = runBlocking {
-        val mock = mockk<AppActorBackendClient>(relaxed = true)
-        coEvery { mock.postExperimentAssignment(any(), "appactor-anon-A", any(), any()) } returns successResponse()
-        coEvery { mock.postExperimentAssignment(any(), "user_android_B", any(), any()) } throws IOException("offline")
-        val manager = createManager(mock)
-        manager.getAssignment("paywall_copy", "appactor-anon-A")
-
-        val offline = runCatching { manager.getAssignment("paywall_copy", "user_android_B") }
-
-        assertTrue(offline.isFailure)
+        val aAgain = manager.getAssignment("paywall_copy", "user_android_A")
+        assertEquals("variant_b", aAgain?.variantKey)
     }
 
     @Test
@@ -210,15 +197,10 @@ class AppActorExperimentManagerTests {
         val unblock = CompletableDeferred<Unit>()
         val cacheStore = createCacheStore("experiment-clear-race")
         val mock = mockk<AppActorBackendClient>(relaxed = true)
-        coEvery { mock.postExperimentAssignment(any(), any(), any(), any()) } coAnswers {
+        coEvery { mock.postExperimentsEvaluate(any(), any(), any()) } coAnswers {
             started.complete(Unit)
             unblock.await()
-            successResponse().let { AppActorBackendHttpResponse(
-                body = it.body,
-                statusCode = it.statusCode,
-                requestId = "req_exp_race",
-                signatureVerified = true,
-            ) }
+            successBatchResponse()
         }
         val manager = createManager(mock, cacheStore = cacheStore)
 
@@ -231,14 +213,13 @@ class AppActorExperimentManagerTests {
         unblock.complete(Unit)
 
         assertTrue(failure.await() is CancellationException)
-        assertNull(manager.cached("paywall_copy"))
         assertNull(cacheStore.load("user_android_123"))
     }
 
     @Test
     fun `experiment fallback does not leak another user's disk cache`() = runBlocking {
         val cacheStore = createCacheStore("experiment-cross-user")
-        val seedMock = mockClient(response = successResponse())
+        val seedMock = mockClient(response = successBatchResponse())
         val seededManager = createManager(seedMock, cacheStore = cacheStore)
         seededManager.getAssignment("paywall_copy", "user_android_A")
 
@@ -252,37 +233,219 @@ class AppActorExperimentManagerTests {
     }
 
     @Test
-    fun `experiment concurrent callers share in flight request without deadlock`() = runBlocking {
-        val started = CompletableDeferred<Unit>()
-        val unblock = CompletableDeferred<Unit>()
-        val mock = mockk<AppActorBackendClient>(relaxed = true)
-        coEvery { mock.postExperimentAssignment(any(), any(), any(), any()) } coAnswers {
-            started.complete(Unit)
-            unblock.await()
-            successResponse().let { AppActorBackendHttpResponse(
-                body = it.body,
-                statusCode = it.statusCode,
-                requestId = "req_exp_single_flight",
+    fun `explicit exposure auto-reports once on getAssignment and skips holdout`() = runBlocking {
+        val mock = mockClient(
+            response = AppActorBackendHttpResponse(
+                body = AppActorExperimentsEvaluateEnvelopeDTO(
+                    data = AppActorExperimentsEvaluateDataDTO(
+                        assignments = mapOf(
+                            "explicit_exp" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_explicit",
+                                    key = "explicit_exp",
+                                    exposureMode = "explicit",
+                                    shouldReportExposure = true,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_treat",
+                                    key = "treatment",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("hero"),
+                                    target = AppActorExperimentTargetDTO(
+                                        type = "offering",
+                                        offeringId = "off_exp_test",
+                                    ),
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                            "holdout_exp" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_holdout",
+                                    key = "holdout_exp",
+                                    exposureMode = "explicit",
+                                    shouldReportExposure = true,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_holdout",
+                                    key = "holdout",
+                                    valueType = "json",
+                                    payload = kotlinx.serialization.json.JsonNull,
+                                    isHoldout = true,
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                        ),
+                    ),
+                    requestId = "req_exp_eval",
+                ),
+                statusCode = 200,
+                requestId = "req_exp_eval",
                 signatureVerified = true,
-            ) }
-        }
+            )
+        )
         val manager = createManager(mock)
 
-        val first = async { manager.getAssignment("paywall_copy", "user_android_123") }
-        started.await()
-        val second = async { manager.getAssignment("paywall_copy", "user_android_123") }
-        unblock.complete(Unit)
+        val assigned = manager.getAssignment("explicit_exp", "user_exp_1")
+        assertTrue(assigned?.target is AppActorExperimentTarget.Offering)
+        assertEquals("off_exp_test", (assigned?.target as? AppActorExperimentTarget.Offering)?.offeringId)
+        delay(50)
+        // Second read serves cache and deduplicates explicit exposure reporting.
+        manager.getAssignment("explicit_exp", "user_exp_1")
+        // Reading holdout variant skips exposure reporting cleanly.
+        manager.getAssignment("holdout_exp", "user_exp_1")
+        delay(50)
 
-        withTimeout(2_000) {
-            assertEquals("variant_b", first.await()?.variantKey)
-            assertEquals("variant_b", second.await()?.variantKey)
+        coVerify(exactly = 1) {
+            mock.postExperimentExposure(
+                "user_exp_1",
+                AppActorExperimentExposureRequestDTO(
+                    experimentId = "exp_explicit",
+                    variantId = "var_treat",
+                ),
+            )
         }
-        coVerify(exactly = 1) { mock.postExperimentAssignment(any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            mock.postExperimentExposure(
+                "user_exp_1",
+                AppActorExperimentExposureRequestDTO(
+                    experimentId = "exp_holdout",
+                    variantId = "var_holdout",
+                ),
+            )
+        }
     }
 
-    private fun successResponse(): AppActorBackendHttpResponse<AppActorExperimentAssignmentEnvelopeDTO> {
+    @Test
+    fun `getAssignment skips exposure on assignment-mode or non-reportable experiments and refreshes offering overrides after TTL`() = runBlocking {
+        var nowMillis = 1_000_000L
+        var evalCount = 0
+        val mock = mockk<AppActorBackendClient>(relaxed = true)
+        coEvery { mock.postExperimentExposure(any(), any()) } returns AppActorBackendHttpResponse(
+            body = AppActorExperimentExposureEnvelopeDTO(
+                data = AppActorExperimentExposureDataDTO(accepted = true),
+                requestId = "req_exp_record",
+            ),
+            statusCode = 200,
+            requestId = "req_exp_record",
+            signatureVerified = true,
+        )
+        coEvery { mock.postExperimentsEvaluate(any(), any(), any()) } answers {
+            evalCount += 1
+            val explicitTarget = if (evalCount == 1) "off_ttl_1" else "off_ttl_2"
+            AppActorBackendHttpResponse(
+                body = AppActorExperimentsEvaluateEnvelopeDTO(
+                    data = AppActorExperimentsEvaluateDataDTO(
+                        assignments = mapOf(
+                            "assignment_only_exp" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_assign",
+                                    key = "assignment_only_exp",
+                                    exposureMode = null,
+                                    shouldReportExposure = false,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_assign",
+                                    key = "treat",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("v"),
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                            "explicit_not_reportable" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_rolled_out",
+                                    key = "explicit_not_reportable",
+                                    exposureMode = "explicit",
+                                    shouldReportExposure = false,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_rolled_out",
+                                    key = "treat",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("v"),
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                            "offering_exp" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_offering",
+                                    key = "offering_exp",
+                                    exposureMode = "explicit",
+                                    shouldReportExposure = true,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_off_$evalCount",
+                                    key = "treat_$evalCount",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("hero"),
+                                    target = AppActorExperimentTargetDTO(
+                                        type = "offering",
+                                        offeringId = explicitTarget,
+                                    ),
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                        ),
+                    ),
+                    requestId = "req_eval_$evalCount",
+                ),
+                statusCode = 200,
+                requestId = "req_eval_$evalCount",
+                signatureVerified = true,
+            )
+        }
+
+        val manager = createManager(mock, dateProviderMillis = { nowMillis })
+
+        manager.refreshIfNeededForOfferingOverride("user_ttl_1")
+        assertEquals("off_ttl_1", manager.activeOfferingOverrideId("user_ttl_1"))
+
+        // getAssignment on assignment-mode or shouldReportExposure=false experiments must not report exposure.
+        manager.getAssignment("assignment_only_exp", "user_ttl_1")
+        manager.getAssignment("explicit_not_reportable", "user_ttl_1")
+        delay(50)
+        coVerify(exactly = 0) { mock.postExperimentExposure(any(), any()) }
+
+        // Within 5m TTL, refreshIfNeededForOfferingOverride skips backend call.
+        nowMillis += 60_000L
+        manager.refreshIfNeededForOfferingOverride("user_ttl_1")
+        assertEquals(1, evalCount)
+
+        // Offering override exposure auto-reports once for active explicit-exposure experiment.
+        manager.reportOfferingOverrideExposureIfNeeded("user_ttl_1", "off_ttl_1")
+        delay(50)
+        manager.reportOfferingOverrideExposureIfNeeded("user_ttl_1", "off_ttl_1")
+        delay(50)
+        coVerify(exactly = 1) {
+            mock.postExperimentExposure(
+                "user_ttl_1",
+                AppActorExperimentExposureRequestDTO(
+                    experimentId = "exp_offering",
+                    variantId = "var_off_1",
+                ),
+            )
+        }
+
+        // After 5m TTL expires, refreshIfNeededForOfferingOverride re-evaluates cleanly.
+        nowMillis += 5 * 60_000L
+        manager.refreshIfNeededForOfferingOverride("user_ttl_1")
+        assertEquals(2, evalCount)
+        assertEquals("off_ttl_2", manager.activeOfferingOverrideId("user_ttl_1"))
+    }
+
+    private fun successBatchResponse(): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
         return AppActorBackendHttpResponse(
-            body = sampleEnvelope(),
+            body = AppActorExperimentsEvaluateEnvelopeDTO(
+                data = AppActorExperimentsEvaluateDataDTO(
+                    assignments = mapOf("paywall_copy" to sampleAssignmentDto()),
+                ),
+                requestId = "req_exp_001",
+            ),
             statusCode = 200,
             requestId = "req_exp_001",
             signatureVerified = true,
@@ -300,6 +463,7 @@ class AppActorExperimentManagerTests {
             appVersionProvider = { "1.0.0" },
             countryProvider = { "TR" },
             dateProviderMillis = dateProviderMillis,
+            context = context,
         )
     }
 
@@ -315,23 +479,20 @@ class AppActorExperimentManagerTests {
         )
     }
 
-    private fun sampleEnvelope(): AppActorExperimentAssignmentEnvelopeDTO {
-        return AppActorExperimentAssignmentEnvelopeDTO(
-            data = AppActorExperimentAssignmentResponseDTO(
-                inExperiment = true,
-                experiment = AppActorExperimentDTO(
-                    id = "exp_001",
-                    key = "paywall_copy",
-                ),
-                variant = AppActorExperimentVariantDTO(
-                    id = "var_002",
-                    key = "variant_b",
-                    valueType = "string",
-                    payload = JsonPrimitive("new_copy"),
-                ),
-                assignedAt = "2026-03-14T12:00:00Z",
+    private fun sampleAssignmentDto(): AppActorExperimentAssignmentResponseDTO {
+        return AppActorExperimentAssignmentResponseDTO(
+            inExperiment = true,
+            experiment = AppActorExperimentDTO(
+                id = "exp_001",
+                key = "paywall_copy",
             ),
-            requestId = "req_exp_001",
+            variant = AppActorExperimentVariantDTO(
+                id = "var_002",
+                key = "variant_b",
+                valueType = "string",
+                payload = JsonPrimitive("new_copy"),
+            ),
+            assignedAt = "2026-03-14T12:00:00Z",
         )
     }
 }

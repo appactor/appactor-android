@@ -93,7 +93,7 @@ internal class AppActorOfferingsCacheStore(
         val wrapped = runCatching {
             AppActorBackendJson.instance.decodeFromString<StoredOfferingsPayload>(payload)
         }.getOrNull() ?: return null
-        return wrapped.takeIf { it.schemaVersion == CURRENT_SCHEMA_VERSION }
+        return wrapped.takeIf { it.schemaVersion == CURRENT_SCHEMA_VERSION && it.payload.isNotBlank() }
     }
 
     internal companion object {

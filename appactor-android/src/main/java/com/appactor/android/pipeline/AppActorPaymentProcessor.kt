@@ -1,6 +1,7 @@
 package com.appactor.android.pipeline
 
 import android.app.Activity
+import java.lang.ref.WeakReference
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.internal.runtime.appActorBackgroundScope
@@ -30,6 +31,7 @@ import com.appactor.android.storage.AppActorIdentityStore
 import com.appactor.android.storage.isAnonymousAppUserId
 import com.appactor.android.storage.isCurrentUsersPurchase
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
+import com.appactor.android.storage.AppActorPlaySnapshotStore
 import com.appactor.android.storage.AppActorPostedLedgerStore
 import com.appactor.android.storage.AppActorReceiptQueueItem
 import com.appactor.android.storage.AppActorReceiptQueuePhase
@@ -81,6 +83,7 @@ internal class AppActorPaymentProcessor(
         configuration = configuration,
         dateProviderMillis = dateProviderMillis,
     )
+    private val playSnapshotStore = AppActorPlaySnapshotStore(configuration.applicationContext)
 
     private val offlineCustomerInfoBuilder = AppActorOfflineCustomerInfoBuilder(
         configuration = configuration,
@@ -120,6 +123,7 @@ internal class AppActorPaymentProcessor(
             }
             drained?.let { onRetryWakeDrained?.invoke(it) }
         },
+        context = configuration.applicationContext,
     )
 
     // Owns the receipt-queue drain / retry / dead-letter engine. The shared
@@ -212,6 +216,8 @@ internal class AppActorPaymentProcessor(
             )
         },
         queueItemForIncomingPurchase = { item -> queueItemForIncomingPurchase(item) },
+        playSnapshotStore = playSnapshotStore,
+        hasPendingEntryForUser = pendingPurchaseRegistry::hasPendingEntryForUser,
     )
 
     internal data class PurchaseUpdateContext(
@@ -240,6 +246,8 @@ internal class AppActorPaymentProcessor(
         appActorPackage: AppActorPackage,
         appUserIdOverride: String? = null,
         placement: String? = null,
+        oldPurchaseToken: String? = null,
+        replacementMode: AppActorSubscriptionReplacementMode? = null,
     ): AppActorPurchaseResult {
         if (!purchaseMutex.tryLock()) {
             throw AppActorError.PurchaseAlreadyInProgress
@@ -255,7 +263,11 @@ internal class AppActorPaymentProcessor(
                 ?: identityStore.ensureAppUserId()
             return purchaseWithTarget(
                 activity = activity,
-                target = appActorPackage.toResolvedPurchaseTarget(appUserId),
+                target = appActorPackage.toResolvedPurchaseTarget(
+                    appUserId = appUserId,
+                    oldPurchaseToken = oldPurchaseToken,
+                    replacementMode = replacementMode,
+                ),
                 appUserIdOverride = appUserId,
                 placement = placement,
             )
@@ -386,6 +398,7 @@ internal class AppActorPaymentProcessor(
         appUserIdOverride: String? = null,
         placement: String? = null,
     ): AppActorPurchaseResult {
+        val activityRef = WeakReference(activity)
         val appUserId = appUserIdOverride
             ?.takeIf { it.isNotBlank() }
             ?: identityStore.currentAppUserId
@@ -403,7 +416,9 @@ internal class AppActorPaymentProcessor(
         var keepForegroundMarker = false
         pendingPurchaseRegistry.markForegroundPurchaseProduct(foregroundProductId, clientPurchaseContext = clientPurchaseContext)
         try {
-            return when (val launchResult = storeAdapter.launchPurchase(activity, resolvedRequest)) {
+            val targetActivity = activityRef.get()
+                ?: throw AppActorError.PurchaseFailed("Activity is no longer available to launch purchase flow.")
+            return when (val launchResult = storeAdapter.launchPurchase(targetActivity, resolvedRequest)) {
                 is AppActorStorePurchaseLaunchResult.Cancelled -> AppActorPurchaseResult.Cancelled
                 is AppActorStorePurchaseLaunchResult.Pending -> {
                     val now = dateProviderMillis()
@@ -455,40 +470,43 @@ internal class AppActorPaymentProcessor(
                         }
 
                         when (val outcome = requireNotNull(primaryOutcome)) {
-                            is ProcessingOutcome.Success -> AppActorPurchaseResult.Success(
-                                customerInfo = outcome.customerInfo,
-                                purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
-                            )
+                            is ProcessingOutcome.Success -> {
+                                playSnapshotStore.mergePurchases(appUserId, launchResult.purchases)
+                                AppActorPurchaseResult.Success(
+                                    customerInfo = outcome.customerInfo,
+                                    purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
+                                )
+                            }
 
                             is ProcessingOutcome.Queued -> {
-                                // On top of the cached customer, so the user's other entitlements stay.
                                 val cached = customerManager.cachedInfo(appUserId)
-                                val offline = offlineCustomerInfoBuilder.buildOfflineCustomerInfo(
-                                    purchase = primaryPurchase,
-                                    appUserId = appUserId,
-                                    productEntitlements = productEntitlements,
-                                    baseCustomer = cached,
-                                ) ?: cached
-                                if (offline != null) {
-                                    AppActorPurchaseResult.Success(
-                                        customerInfo = offline,
-                                        purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
+                                val offline = if (primaryPurchase.productType != AppActorProductType.Consumable) {
+                                    offlineCustomerInfoBuilder.buildOfflineCustomerInfo(
+                                        purchase = primaryPurchase,
+                                        appUserId = appUserId,
+                                        productEntitlements = productEntitlements,
+                                        baseCustomer = cached,
                                     )
                                 } else {
-                                    throw AppActorError.ReceiptQueuedForRetry(
-                                        description = "Purchase succeeded but receipt is queued for retry.",
-                                    )
-                                }
+                                    null
+                                } ?: cached
+                                AppActorPurchaseResult.Queued(
+                                    customerInfo = offline,
+                                    purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
+                                )
                             }
 
                             is ProcessingOutcome.PermanentFailure -> throw AppActorError.Unknown(
                                 description = outcome.message ?: "Receipt post failed permanently.",
                             )
 
-                            is ProcessingOutcome.AlreadyPosted -> AppActorPurchaseResult.Success(
-                                customerInfo = outcome.customerInfo,
-                                purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
-                            )
+                            is ProcessingOutcome.AlreadyPosted -> {
+                                playSnapshotStore.mergePurchases(appUserId, launchResult.purchases)
+                                AppActorPurchaseResult.Success(
+                                    customerInfo = outcome.customerInfo,
+                                    purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
+                                )
+                            }
                         }
                     }
                     retryWakeScheduler.scheduleNextRetryWake()
@@ -527,6 +545,26 @@ internal class AppActorPaymentProcessor(
         return result
     }
 
+    suspend fun syncLifecyclePurchases(
+        isLaunch: Boolean,
+        appUserIdOverride: String? = null,
+        limit: Int = 20,
+    ): AppActorCustomerInfo? {
+        val result = pipelineMutex.withLock {
+            restoreSyncCoordinator.syncLifecyclePurchasesAssumingLocked(
+                limit = limit,
+                appUserIdOverride = appUserIdOverride,
+                trigger = if (isLaunch) {
+                    AppActorRestoreSyncCoordinator.LifecycleSyncTrigger.Launch
+                } else {
+                    AppActorRestoreSyncCoordinator.LifecycleSyncTrigger.Foreground
+                },
+            )
+        }
+        retryWakeScheduler.scheduleNextRetryWake(limit)
+        return result
+    }
+
     suspend fun restorePurchases(
         maxPurchases: Int = 500,
         appUserIdOverride: String? = null,
@@ -541,9 +579,10 @@ internal class AppActorPaymentProcessor(
         return result
     }
 
-    /** For reset(): see [AppActorPendingPurchaseRegistry.wipe]. */
+    /** For reset(): wipes pending purchase markers and Play lifecycle snapshots. */
     fun wipePendingPurchases() {
         pendingPurchaseRegistry.wipe()
+        playSnapshotStore.wipe()
     }
 
     suspend fun drainReadyQueue(limit: Int = 20): AppActorCustomerInfo? {
@@ -562,6 +601,27 @@ internal class AppActorPaymentProcessor(
         }
         retryWakeScheduler.scheduleNextRetryWake(limit)
         return result
+    }
+
+    fun beginOsJobDrain() {
+        retryWakeScheduler.beginOsJobDrain()
+    }
+
+    fun endOsJobDrain(reschedule: Boolean, limit: Int = 20) {
+        retryWakeScheduler.endOsJobDrain(reschedule = reschedule, limit = limit)
+    }
+
+    suspend fun drainForScheduler(limit: Int = 20): Boolean {
+        val drained = pipelineMutex.withLock {
+            receiptQueueDrainer.drainAllAssumingLocked(limit)
+        }
+        drained?.let { onRetryWakeDrained?.invoke(it) }
+        retryWakeScheduler.scheduleNextRetryWake(limit)
+        return queueStore.snapshot().any { it.phase != AppActorReceiptQueuePhase.DeadLettered }
+    }
+
+    fun shutdown() {
+        retryWakeScheduler.shutdown()
     }
 
     /**
@@ -1028,6 +1088,8 @@ internal class AppActorPaymentProcessor(
             override val requestId: String?,
             val errorCode: String?,
             val errorMessage: String?,
+            val acknowledgePurchase: Boolean = false,
+            val consumePurchase: Boolean = false,
         ) : ReceiptPipelineStatus
     }
 
@@ -1079,6 +1141,8 @@ internal fun AppActorGoogleReceiptResponseDTO.toPipelineStatus(): AppActorPaymen
             requestId = requestId,
             errorCode = error?.code,
             errorMessage = error?.message,
+            acknowledgePurchase = acknowledgePurchase ?: false,
+            consumePurchase = consumePurchase ?: false,
         )
     }
 }
@@ -1093,6 +1157,7 @@ private fun AppActorStorePurchase.toPurchaseInfo(
         originalTransactionId = purchaseToken,
         purchaseDate = purchaseDateString(),
         isSandbox = configuration.environment == AppActorEnvironment.Sandbox,
+        quantity = quantity,
     )
 }
 

@@ -64,6 +64,7 @@ internal data class AppActorGoogleSyncRequestDTO(
     val clientPurchaseAttemptId: String? = null,
     val sdkOriginated: Boolean? = null,
     val sdkVersion: String? = null,
+    val authoritativeSnapshot: Boolean? = null,
     val purchases: List<AppActorGoogleRestorePurchaseDTO>,
 )
 

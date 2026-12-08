@@ -24,6 +24,8 @@ internal data class AppActorResolvedPurchaseTarget(
 
 internal fun AppActorPackage.toResolvedPurchaseTarget(
     appUserId: String,
+    oldPurchaseToken: String? = null,
+    replacementMode: AppActorSubscriptionReplacementMode? = null,
 ): AppActorResolvedPurchaseTarget {
     val lookupProductId = storeLookupProductId()
     return AppActorResolvedPurchaseTarget(

@@ -49,6 +49,18 @@ internal object AppActorEntitlementKeyResolver {
                 productEntitlements[flatKey].orEmpty()
             }
 
+            basePlanId.isNullOrBlank() -> {
+                val basePlanLists = productEntitlements
+                    .filterKeys { it.startsWith("$flatKey:") }
+                    .values
+                    .toList()
+                if (basePlanLists.isEmpty()) {
+                    emptyList()
+                } else {
+                    basePlanLists.reduce { acc, next -> acc.filter { it in next } }
+                }
+            }
+
             else -> emptyList()
         }
     }

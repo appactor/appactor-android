@@ -11,6 +11,7 @@ import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.billing.AppActorStorePurchaseHistoryRecord
 import com.appactor.android.billing.AppActorStorePurchaseLaunchResult
 import com.appactor.android.billing.GooglePlayStoreAdapter
+import com.appactor.android.internal.AppActorClock
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorStore
 import com.appactor.android.models.AppActorStoreCapability
@@ -33,10 +34,16 @@ internal fun resetApiTestState() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE).edit().clear().apply()
     context.getSharedPreferences("com.appactor.android.pending_purchases", Context.MODE_PRIVATE).edit().clear().apply()
+    context.getSharedPreferences("appactor_play_snapshots", Context.MODE_PRIVATE).edit().clear().apply()
+    context.getSharedPreferences("appactor_token_plans", Context.MODE_PRIVATE).edit().clear().apply()
+    context.getSharedPreferences("appactor_experiment_exposures", Context.MODE_PRIVATE).edit().clear().apply()
     val httpCache = File(context.cacheDir, "appactor/http-cache")
     if (httpCache.exists()) httpCache.deleteRecursively()
+    val noBackupCache = File(context.noBackupFilesDir, "appactor")
+    if (noBackupCache.exists()) noBackupCache.deleteRecursively()
     val appactorDir = File(context.filesDir, "appactor")
     if (appactorDir.exists()) appactorDir.deleteRecursively()
+    AppActorClock.resetForTests()
     AppActor.storeAdapterFactory = { appContext -> GooglePlayStoreAdapter(appContext) }
     AppActor.reset()
     AppActor.clearFallbackOfferings()

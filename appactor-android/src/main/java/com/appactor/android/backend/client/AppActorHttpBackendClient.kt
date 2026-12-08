@@ -7,6 +7,9 @@ import com.appactor.android.backend.dto.AppActorBackendErrorDTO
 import com.appactor.android.backend.dto.AppActorBackendErrorEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
+import com.appactor.android.backend.dto.AppActorExperimentsEvaluateEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptResponseDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
@@ -150,6 +153,50 @@ internal class AppActorHttpBackendClient(
             .newBuilder()
             .also { builder -> AppActorAuthHeaderProvider.apply(builder, configuration, path) }
             .build()
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun postExperimentsEvaluate(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+    ): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "experiments", "evaluate"),
+            queryParameters = listOf(
+                "app_user_id" to appUserId,
+            ) + listOfNotNull(
+                appVersion?.takeIf { it.isNotBlank() }?.let { "app_version" to it },
+                country?.takeIf { it.isNotBlank() }?.let { "country" to it },
+            ),
+        )
+        val path = extractPath(url)
+        val httpRequest = Request.Builder()
+            .url(url)
+            .post(ByteArray(0).toRequestBody(null))
+            .header("Accept", "application/json")
+            .build()
+            .newBuilder()
+            .also { builder -> AppActorAuthHeaderProvider.apply(builder, configuration, path) }
+            .build()
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorExperimentExposureEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "experiments", "exposures"),
+            queryParameters = listOf("app_user_id" to appUserId),
+        )
+        val httpRequest = buildJsonRequest(
+            url = url,
+            method = "POST",
+            body = request,
+        )
         return executeRetryable(httpRequest)
     }
 
@@ -397,6 +444,7 @@ internal class AppActorHttpBackendClient(
                             error = errorEnvelope?.error,
                             rawBodyLength = rawResponse.rawBody?.length,
                             retryAfterSeconds = parsedRetryAfter,
+                            signatureVerified = rawResponse.signatureVerified,
                         )
                         retryAfterOverride = parsedRetryAfter
                         if (attempt < totalAttempts - 1) {
@@ -411,6 +459,7 @@ internal class AppActorHttpBackendClient(
                             requestId = resolvedRequestId,
                             error = errorEnvelope?.error,
                             rawBodyLength = rawResponse.rawBody?.length,
+                            signatureVerified = rawResponse.signatureVerified,
                         )
                         if (attempt < totalAttempts - 1) {
                             continue
@@ -424,11 +473,20 @@ internal class AppActorHttpBackendClient(
                             requestId = resolvedRequestId,
                             error = errorEnvelope?.error,
                             rawBodyLength = rawResponse.rawBody?.length,
+                            signatureVerified = rawResponse.signatureVerified,
                         )
-                        // The backend asks the SDK to re-drive a login that met a merge in progress.
-                        if (errorEnvelope.isConflict(rawResponse.statusCode, "Concurrent identity merge in progress") &&
-                            attempt < totalAttempts - 1
-                        ) {
+                        val isUnsignedTransient4xx = rawResponse.statusCode == 408 ||
+                            (rawResponse.statusCode in 400..499 &&
+                                configuration.options.verifyResponseSignatures &&
+                                configuration.options.requireResponseSignatures &&
+                                !rawResponse.signatureVerified)
+                        // The backend asks the SDK to re-drive a login that met a merge in progress,
+                        // or an unsigned 4xx / 408 proxy/WAF response may clear on retry.
+                        val isConcurrentMerge = errorEnvelope.isConflict(
+                            rawResponse.statusCode,
+                            "Concurrent identity merge in progress",
+                        )
+                        if ((isConcurrentMerge || isUnsignedTransient4xx) && attempt < totalAttempts - 1) {
                             lastError = httpError
                             continue
                         }
@@ -513,9 +571,10 @@ internal class AppActorHttpBackendClient(
         return refetched
     }
 
-    /** True for anything but a 304, and for a verified 304 of the ETag its request sent (W/ aside). */
+    /** True for anything but a 304, and for a verified empty-body 304 of the ETag its request sent (W/ aside). */
     private fun RawBackendResponse.revalidatesSentETag(): Boolean {
         if (statusCode != 304) return true
+        if (!rawBody.isNullOrEmpty()) return false
         val sent = sentETag ?: return false
         if (isUnverified()) return false
         return eTag == null || eTag.removePrefix("W/") == sent.removePrefix("W/")
@@ -535,6 +594,7 @@ internal class AppActorHttpBackendClient(
                     code = "CACHE_INCONSISTENCY",
                     message = "Server returned 304 for a validator this request did not send",
                 ),
+                signatureVerified = signatureVerified,
             )
         }
 
@@ -635,6 +695,7 @@ internal class AppActorHttpBackendClient(
                     signatureHeaders = signatureHeaders,
                     rawBody = rawBody.orEmpty(),
                     eTag = eTag,
+                    httpDateHeader = response.header("Date"),
                     requestId = requestId,
                 )
 
@@ -668,9 +729,15 @@ internal class AppActorHttpBackendClient(
         signatureHeaders: AppActorResponseSignatureHeaders?,
         rawBody: String,
         eTag: String?,
+        httpDateHeader: String?,
         requestId: String?,
     ): Boolean {
-        if ((statusCode !in 200..299 && statusCode != 304) || !configuration.options.verifyResponseSignatures) {
+        if (!configuration.options.verifyResponseSignatures) {
+            return false
+        }
+        val isSuccessOrNotModified = statusCode in 200..299 || statusCode == 304
+        val isClientError = statusCode in 400..499
+        if (!isSuccessOrNotModified && !isClientError) {
             return false
         }
         val sentNonce: String? = request.header("X-AppActor-Nonce")
@@ -680,8 +747,11 @@ internal class AppActorHttpBackendClient(
                     AppActorAuthHeaderProvider.SIGNATURE_BINDING_REQUEST
             }
             ?.let(::signatureRequestBinding)
+        val signedStatusCode = statusCode.takeIf {
+            sentNonce != null && request.header("X-AppActor-Signature-Status") == "include"
+        }
 
-        val result = AppActorResponseSignatureVerifier.verify(
+        val result = AppActorResponseSignatureVerifier.verifyWithClockCalibration(
             headers = signatureHeaders,
             body = rawBody,
             sentNonce = sentNonce,
@@ -689,7 +759,12 @@ internal class AppActorHttpBackendClient(
             requestPath = signatureRequestTarget(request),
             eTag = eTag.orEmpty(),
             requestBinding = requestBinding,
+            statusCode = signedStatusCode,
+            httpDateHeader = httpDateHeader,
         )
+        if (isClientError) {
+            return result == AppActorResponseSignatureVerifier.VerificationResult.Success
+        }
         // A 304 without its signature is left to the 304 check, which fetches once more without
         // the validator (as iOS does).
         if (statusCode == 304 &&

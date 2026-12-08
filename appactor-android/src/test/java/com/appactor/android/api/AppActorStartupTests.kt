@@ -100,11 +100,13 @@ class AppActorStartupTests {
 
             assertTrue(AppActor.isAnonymous)
             assertTrue(AppActor.appUserId?.startsWith("appactor-anon-") == true)
-            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
-            assertEquals(AppActor.appUserId, requestedCustomerUserId.get())
             assertEquals(fakeStoreAdapter.storefront, AppActor.getStorefront())
             assertEquals(fakeStoreAdapter.capabilities, AppActor.getStoreCapabilities())
             assertTrue(AppActor.canMakePurchases(setOf(AppActorStoreCapability.Purchases)))
+
+            AppActor.awaitBootstrapForTests()
+            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
+            assertEquals(AppActor.appUserId, requestedCustomerUserId.get())
         }
     }
 
@@ -162,7 +164,7 @@ class AppActorStartupTests {
             configureError.get()?.let { throw AssertionError("configure failed", it) }
 
             assertEquals("user_android_123", AppActor.appUserId)
-            assertEquals(AppActor.customerInfo.appUserId, AppActor.appUserId)
+            assertNull(AppActor.customerInfo.appUserId)
             assertNull(AppActor.cachedOfferings)
 
             releaseQuery.countDown()
@@ -171,6 +173,8 @@ class AppActorStartupTests {
                     kotlinx.coroutines.delay(10)
                 }
             }
+            AppActor.awaitBootstrapForTests()
+            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
         }
     }
 
@@ -233,7 +237,7 @@ class AppActorStartupTests {
             configureError.get()?.let { throw AssertionError("configure failed", it) }
 
             assertEquals("user_android_123", AppActor.appUserId)
-            assertEquals(AppActor.customerInfo.appUserId, AppActor.appUserId)
+            assertNull(AppActor.customerInfo.appUserId)
             assertNull(AppActor.cachedOfferings)
 
             releaseOfferings.countDown()
@@ -242,6 +246,8 @@ class AppActorStartupTests {
                     kotlinx.coroutines.delay(10)
                 }
             }
+            AppActor.awaitBootstrapForTests()
+            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
         }
     }
 
@@ -356,9 +362,9 @@ class AppActorStartupTests {
                     options = testOptionsForLocalBackend(),
                 )
             )
+            assertTrue(awaitMainThreadCallback(callbackLatch))
         }
 
-        assertTrue(awaitMainThreadCallback(callbackLatch))
         assertTrue(deliveredUserIds.contains("user_reset_b"))
     }
 
@@ -463,9 +469,11 @@ class AppActorStartupTests {
     }
 
     @Test
-    fun `configure returns after startup purchase sync has completed`() = runBlocking {
+    fun `configure returns immediately while startup purchase sync finishes asynchronously`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val purchaseSyncCalls = AtomicInteger(0)
+        val syncStarted = CountDownLatch(1)
+        val releaseSync = CountDownLatch(1)
         val fakeStoreAdapter = FakeStoreAdapter(
             activePurchases = listOf(
                 com.appactor.android.billing.AppActorStorePurchase(
@@ -490,6 +498,8 @@ class AppActorStartupTests {
             when (request.path?.substringBefore("?")) {
                 "/v1/payment/sync/google" -> {
                     purchaseSyncCalls.incrementAndGet()
+                    syncStarted.countDown()
+                    releaseSync.await(5, TimeUnit.SECONDS)
                     jsonResponse(
                         """
                             {
@@ -551,8 +561,11 @@ class AppActorStartupTests {
                 )
             )
 
-            assertEquals(1, purchaseSyncCalls.get())
+            // configure() returns non-blocking without waiting for startup network sync.
             assertEquals("user_android_123", AppActor.appUserId)
+            assertTrue(syncStarted.await(5, TimeUnit.SECONDS))
+            releaseSync.countDown()
+            assertEquals(1, purchaseSyncCalls.get())
         }
     }
 

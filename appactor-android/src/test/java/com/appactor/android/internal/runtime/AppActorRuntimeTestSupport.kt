@@ -7,6 +7,7 @@ import com.appactor.android.billing.AppActorStoreProductRequest
 import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.billing.AppActorStorePurchaseLaunchResult
 import com.appactor.android.billing.AppActorStorePurchaseState
+import com.appactor.android.internal.AppActorClock
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorProductType
 import com.appactor.android.models.AppActorStoreCapability
@@ -27,8 +28,13 @@ internal fun runtimeTestContext(): Context {
 
 internal fun clearRuntimeTestStorage(context: Context = runtimeTestContext()) {
     context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE).edit().clear().commit()
+    context.getSharedPreferences("appactor_play_snapshots", Context.MODE_PRIVATE).edit().clear().commit()
+    context.getSharedPreferences("appactor_token_plans", Context.MODE_PRIVATE).edit().clear().commit()
+    context.getSharedPreferences("appactor_experiment_exposures", Context.MODE_PRIVATE).edit().clear().commit()
     File(context.cacheDir, "appactor/http-cache").deleteRecursively()
+    File(context.noBackupFilesDir, "appactor").deleteRecursively()
     File(context.filesDir, "appactor").deleteRecursively()
+    AppActorClock.resetForTests()
 }
 
 internal fun runtimeTestOptions(): AppActorConfiguration.Options {

@@ -7,4 +7,5 @@ public data class AppActorPurchaseInfo(
     val originalTransactionId: String? = null,
     val purchaseDate: String? = null,
     val isSandbox: Boolean = false,
+    val quantity: Int = 1,
 )

@@ -24,6 +24,8 @@ import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorEnvironment
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.models.AppActorProductType
+import com.appactor.android.models.appActorGoogleObfuscatedAccountId
+import com.appactor.android.storage.AppActorFoldedAppUser
 import com.appactor.android.storage.AppActorIdentityStore
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -175,6 +177,23 @@ class AppActorCustomerManagerTests {
     }
 
     @Test
+    fun `isCustomerCacheFresh rejects backward clock drift exceeding five minutes`() = runBlocking {
+        var nowMillis = 10_000_000L
+        val mockClient = mockk<AppActorBackendClient>(relaxed = true)
+        coEvery { mockClient.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+        coEvery { mockClient.identify(any()) } returns freshCustomerResponse(
+            fixtureCustomer("fixtures/backend/customer_android_active.json")
+        )
+        val manager = createCustomerManager(mockClient, dateProviderMillis = { nowMillis })
+        manager.identify()
+        assertTrue(manager.isCustomerCacheFresh("user_android_123"))
+
+        // Rolling the device clock backward by 6 minutes must invalidate cache freshness.
+        nowMillis -= 6 * 60 * 1_000L
+        assertFalse(manager.isCustomerCacheFresh("user_android_123"))
+    }
+
+    @Test
     fun `active entitlement keys offline derives from active play purchases and offerings mapping`() = runBlocking {
         val mockClient = mockk<AppActorBackendClient>(relaxed = true)
         coEvery { mockClient.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
@@ -206,6 +225,7 @@ class AppActorCustomerManagerTests {
                 offerId = "intro7d",
                 isAcknowledged = true,
                 isAutoRenewing = true,
+                obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_android_123"),
             )
         )
         val manager = createCustomerManager(mockClient, mockStoreAdapter)
@@ -431,9 +451,11 @@ class AppActorCustomerManagerTests {
                 AppActorETagManager(
                     diskStore = AppActorCacheDiskStore(
                         context,
-                        File(context.cacheDir, "tests/customer-${UUID.randomUUID()}")
+                        File(context.cacheDir, "tests/customer-${UUID.randomUUID()}"),
+                        dateProviderMillis = dateProviderMillis,
                     ),
                     responseVerificationEnabled = false,
+                    dateProviderMillis = dateProviderMillis,
                 )
             ),
             identityStore = identityStore,
@@ -447,8 +469,10 @@ class AppActorCustomerManagerTests {
     private fun mockIdentityStore(): AppActorIdentityStore = mockk<AppActorIdentityStore>().also { store ->
         var storedAppUserId: String? = "user_android_123"
         var storedLastRequestId: String? = null
+        var storedFoldedAppUser: AppActorFoldedAppUser? = null
 
         every { store.currentAppUserId } answers { storedAppUserId }
+        every { store.foldedAppUser } answers { storedFoldedAppUser }
         every { store.installId } returns "install_123"
         every { store.lastRequestId } answers { storedLastRequestId }
         every { store.installReferrer } returns null
@@ -456,11 +480,13 @@ class AppActorCustomerManagerTests {
             storedAppUserId ?: "user_android_123".also { storedAppUserId = it }
         }
         every { store.setAppUserId(any()) } answers { storedAppUserId = firstArg() }
+        every { store.setFoldedAppUser(any()) } answers { storedFoldedAppUser = firstArg() }
         every { store.setLastRequestId(any()) } answers { storedLastRequestId = firstArg() }
         every { store.setInstallReferrer(any()) } answers { }
         every { store.clearIdentity() } answers {
             storedAppUserId = null
             storedLastRequestId = null
+            storedFoldedAppUser = null
         }
     }
 

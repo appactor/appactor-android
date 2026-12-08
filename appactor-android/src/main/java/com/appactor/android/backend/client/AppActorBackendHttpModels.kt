@@ -76,6 +76,7 @@ internal sealed class AppActorBackendException(
         val error: AppActorBackendErrorDTO? = null,
         val rawBodyLength: Int? = null,
         val retryAfterSeconds: Double? = null,
+        val signatureVerified: Boolean = false,
     ) : AppActorBackendException(
         message = buildString {
             append("HTTP ").append(statusCode)

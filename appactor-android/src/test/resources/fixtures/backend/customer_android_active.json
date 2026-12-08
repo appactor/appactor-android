@@ -15,7 +15,7 @@
       "premium": {
         "isActive": true,
         "status": "active",
-        "expiresAt": "2026-04-14T09:00:00.000Z",
+        "expiresAt": "2099-04-14T09:00:00.000Z",
         "purchaseDate": "2026-03-14T09:00:00.000Z",
         "startsAt": "2026-03-14T09:00:00.000Z",
         "productId": "com.appactor.pro.monthly",
@@ -41,7 +41,7 @@
         "status": "active",
         "purchaseDate": "2026-03-14T09:00:00.000Z",
         "startsAt": "2026-03-14T09:00:00.000Z",
-        "expiresAt": "2026-04-14T09:00:00.000Z",
+        "expiresAt": "2099-04-14T09:00:00.000Z",
         "store": "play_store",
         "productId": "com.appactor.pro.monthly",
         "basePlanId": "monthly001",

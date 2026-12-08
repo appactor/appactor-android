@@ -10,13 +10,14 @@ import com.appactor.android.models.AppActorCustomerInfo
 import com.appactor.android.models.AppActorLogLevel
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
-import com.appactor.android.models.AppActorOfferingsFetchPolicy
 import com.appactor.android.models.AppActorOptions
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorPackageType
 import com.appactor.android.models.AppActorPlatformInfo
+import com.appactor.android.models.AppActorPricingPhase
 import com.appactor.android.models.AppActorProductType
 import com.appactor.android.models.AppActorPurchaseResult
+import com.appactor.android.models.AppActorRecurrenceMode
 import com.appactor.android.models.AppActorStore
 import com.appactor.plugin.AppActorPlugin
 import com.appactor.plugin.encoding.CustomerInfoSurrogate
@@ -60,6 +61,10 @@ class PluginRequestRouterTests {
         assertTrue(methods.contains("update_attribution"))
         assertTrue(methods.contains("set_media_source"))
         assertTrue(methods.contains("set_campaign"))
+        assertTrue(methods.contains("get_experiment_assignment"))
+        assertFalse(methods.contains("get_cached_experiment_assignment"))
+        assertFalse(methods.contains("refresh_experiments"))
+        assertFalse(methods.contains("log_experiment_exposure"))
     }
 
     @Test
@@ -281,19 +286,19 @@ class PluginRequestRouterTests {
     }
 
     @Test
-    fun `get offerings accepts canonical fetch policy wire values`() = runBlocking {
+    fun `get offerings accepts force refresh flag`() = runBlocking {
         mockkObject(AppActor)
         try {
             coEvery { AppActor.offerings(any()) } returns AppActorOfferings()
 
             val result = PluginRequestRouter.route(
                 "get_offerings",
-                """{"fetch_policy":"cacheOnly"}""",
+                """{"force_refresh":true}""",
             )
 
             assertTrue(result is PluginResult.Success)
             coVerify(exactly = 1) {
-                AppActor.offerings(AppActorOfferingsFetchPolicy.CacheOnly)
+                AppActor.offerings(forceRefresh = true)
             }
         } finally {
             unmockkObject(AppActor)
@@ -494,7 +499,7 @@ class PluginRequestRouterTests {
         mockkObject(AppActor)
         try {
             every { AppActor.cachedOfferings } returns offerings
-            coEvery { AppActor.purchase(any(), any<AppActorPackage>(), any()) } returns AppActorPurchaseResult.Cancelled
+            coEvery { AppActor.purchase(any(), any<AppActorPackage>(), any(), any(), any()) } returns AppActorPurchaseResult.Cancelled
 
             val result = PluginRequestRouter.route(
                 "purchase_package",
@@ -503,8 +508,46 @@ class PluginRequestRouterTests {
 
             assertTrue(result is PluginResult.Success)
             coVerify(exactly = 1) {
-                AppActor.purchase(activity, monthlyPackage, "paywall_hero")
+                AppActor.purchase(activity, monthlyPackage, "paywall_hero", null, null)
             }
+        } finally {
+            unmockkObject(AppActor)
+            AppActorPlugin.setActivity(null)
+        }
+    }
+
+    @Test
+    fun `purchase package maps queued result cleanly`() = runBlocking {
+        val activity = mockk<Activity>(relaxed = true)
+        AppActorPlugin.setActivity(activity)
+        val monthlyPackage = AppActorPackage(
+            id = "monthly",
+            packageType = AppActorPackageType.Monthly,
+            store = AppActorStore.PlayStore,
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+        )
+        val offerings = AppActorOfferings(
+            all = mapOf(
+                "main" to AppActorOffering(
+                    id = "main",
+                    packages = listOf(monthlyPackage),
+                )
+            ),
+        )
+        mockkObject(AppActor)
+        try {
+            every { AppActor.cachedOfferings } returns offerings
+            coEvery { AppActor.purchase(any(), any<AppActorPackage>(), any(), any(), any()) } returns
+                AppActorPurchaseResult.Queued(customerInfo = null, purchaseInfo = null)
+
+            val result = PluginRequestRouter.route(
+                "purchase_package",
+                """{"package_id":"monthly","offering_id":"main","old_purchase_token":"old_tok","replacement_mode":"deferred"}""",
+            )
+
+            assertTrue(result is PluginResult.Success)
+            assertTrue(result.jsonString.contains("\"status\":\"queued\""))
         } finally {
             unmockkObject(AppActor)
             AppActorPlugin.setActivity(null)
@@ -713,5 +756,113 @@ class PluginRequestRouterTests {
         } finally {
             unmockkObject(AppActor)
         }
+    }
+
+    @Test
+    fun `package surrogate emits subscription period introductory offer and pricing phases`() {
+        val pkg = AppActorPackage(
+            id = "pkg_trial_monthly",
+            packageType = AppActorPackageType.Monthly,
+            store = AppActorStore.PlayStore,
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+            basePlanId = "monthly001",
+            offerId = "trial7d",
+            localizedPriceString = "$9.99",
+            price = 9.99,
+            currencyCode = "USD",
+            pricingPhases = listOf(
+                AppActorPricingPhase(
+                    billingPeriod = "P7D",
+                    formattedPrice = "$0.00",
+                    priceAmountMicros = 0L,
+                    currencyCode = "USD",
+                    billingCycleCount = 1,
+                    recurrenceMode = AppActorRecurrenceMode.FiniteRecurring,
+                ),
+                AppActorPricingPhase(
+                    billingPeriod = "P1M",
+                    formattedPrice = "$9.99",
+                    priceAmountMicros = 9_990_000L,
+                    currencyCode = "USD",
+                    billingCycleCount = null,
+                    recurrenceMode = AppActorRecurrenceMode.InfiniteRecurring,
+                ),
+            ),
+        )
+        val offerings = AppActorOfferings(
+            current = AppActorOffering(id = "main", packages = listOf(pkg)),
+            all = mapOf("main" to AppActorOffering(id = "main", packages = listOf(pkg))),
+        )
+
+        val encoded = PluginCoder.json.encodeToString(OfferingsSurrogate.serializer(), OfferingsSurrogate(offerings))
+        val pkgJson = PluginCoder.json.parseToJsonElement(encoded).jsonObject
+            .getValue("current").jsonObject
+            .getValue("packages").jsonArray[0].jsonObject
+
+        assertEquals(1, pkgJson.getValue("subscription_period").jsonObject.getValue("value").jsonPrimitive.content.toInt())
+        assertEquals("month", pkgJson.getValue("subscription_period").jsonObject.getValue("unit").jsonPrimitive.content)
+        assertEquals("true", pkgJson.getValue("is_eligible_for_intro_offer").jsonPrimitive.content)
+
+        val intro = pkgJson.getValue("introductory_offer").jsonObject
+        assertEquals("trial7d", intro.getValue("id").jsonPrimitive.content)
+        assertEquals("introductory", intro.getValue("type").jsonPrimitive.content)
+        assertEquals("freeTrial", intro.getValue("payment_mode").jsonPrimitive.content)
+        assertEquals(0.0, intro.getValue("price").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals("$0.00", intro.getValue("localized_price_string").jsonPrimitive.content)
+        assertEquals(7, intro.getValue("period").jsonObject.getValue("value").jsonPrimitive.content.toInt())
+        assertEquals("day", intro.getValue("period").jsonObject.getValue("unit").jsonPrimitive.content)
+        assertEquals(1, intro.getValue("period_count").jsonPrimitive.content.toInt())
+
+        assertEquals(0, pkgJson.getValue("promotional_offers").jsonArray.size)
+        val phases = pkgJson.getValue("pricing_phases").jsonArray
+        assertEquals(2, phases.size)
+        assertEquals("finite_recurring", phases[0].jsonObject.getValue("recurrence_mode").jsonPrimitive.content)
+        assertEquals("free_trial", phases[0].jsonObject.getValue("payment_mode").jsonPrimitive.content)
+        assertEquals("infinite_recurring", phases[1].jsonObject.getValue("recurrence_mode").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `package surrogate marks is_eligible_for_intro_offer false when intro phase billing period is unparseable`() {
+        val pkg = AppActorPackage(
+            id = "pkg_unparseable_intro",
+            packageType = AppActorPackageType.Monthly,
+            store = AppActorStore.PlayStore,
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+            pricingPhases = listOf(
+                AppActorPricingPhase(
+                    billingPeriod = "INVALID",
+                    formattedPrice = "$0.00",
+                    priceAmountMicros = 0L,
+                    currencyCode = "USD",
+                    billingCycleCount = 1,
+                    recurrenceMode = AppActorRecurrenceMode.FiniteRecurring,
+                ),
+                AppActorPricingPhase(
+                    billingPeriod = "P1M",
+                    formattedPrice = "$9.99",
+                    priceAmountMicros = 9_990_000L,
+                    currencyCode = "USD",
+                    billingCycleCount = null,
+                    recurrenceMode = AppActorRecurrenceMode.InfiniteRecurring,
+                ),
+            ),
+        )
+        val encoded = PluginCoder.json.encodeToString(
+            OfferingsSurrogate.serializer(),
+            OfferingsSurrogate(
+                AppActorOfferings(
+                    current = AppActorOffering(id = "main", packages = listOf(pkg)),
+                    all = mapOf("main" to AppActorOffering(id = "main", packages = listOf(pkg))),
+                )
+            ),
+        )
+        val pkgJson = PluginCoder.json.parseToJsonElement(encoded).jsonObject
+            .getValue("current").jsonObject
+            .getValue("packages").jsonArray[0].jsonObject
+
+        assertTrue(pkgJson["introductory_offer"] is JsonNull)
+        assertEquals("false", pkgJson.getValue("is_eligible_for_intro_offer").jsonPrimitive.content)
     }
 }

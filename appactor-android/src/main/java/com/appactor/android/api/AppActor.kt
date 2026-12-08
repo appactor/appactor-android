@@ -44,9 +44,9 @@ import com.appactor.android.models.AppActorErrorCallback
 import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
-import com.appactor.android.models.AppActorOfferingsFetchPolicy
 import com.appactor.android.models.AppActorOptions
 import com.appactor.android.models.AppActorPackage
+import com.appactor.android.models.AppActorSubscriptionReplacementMode
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.models.AppActorPurchaseParams
 import com.appactor.android.models.AppActorPurchaseResult
@@ -139,10 +139,9 @@ public object AppActor {
                 override suspend fun syncCurrentPurchases(
                     snapshot: AppActorOperationSnapshot,
                 ): AppActorCustomerInfo? {
-                    return snapshot.runtime.paymentProcessor.syncCurrentPurchases(
+                    return snapshot.runtime.paymentProcessor.syncLifecyclePurchases(
+                        isLaunch = true,
                         appUserIdOverride = snapshot.appUserId,
-                        refreshEntitlementsIfMissing = false,
-                        unfinishedOnly = true,
                     )
                 }
 
@@ -255,6 +254,10 @@ public object AppActor {
 
                 override suspend fun flushPendingAttributes(runtimeState: AppActorRuntimeState) {
                     runtimeState.attributesManager.flushPendingForAllUsers()
+                }
+
+                override suspend fun syncPurchasesOnForeground(runtimeState: AppActorRuntimeState) {
+                    this@AppActor.syncLifecyclePurchasesOnForeground(runtimeState)
                 }
 
                 override suspend fun refreshCustomerInfoIfNeeded(runtimeState: AppActorRuntimeState) {
@@ -389,16 +392,12 @@ public object AppActor {
     }
 
     internal suspend fun configure(configuration: AppActorConfiguration): Unit {
-        val startupRuntime = transitionMutex.withLock {
+        transitionMutex.withLock {
             if (resetWipe != null || runtime != null) {
-                return@withLock null
+                return@withLock
             }
             bumpIdentityEpochLocked()
             configureInternal(configuration)
-            runtime
-        }
-        if (startupRuntime != null) {
-            awaitStartupIfNeeded(startupRuntime)
         }
     }
 
@@ -408,9 +407,9 @@ public object AppActor {
         appUserId: String? = null,
         options: AppActorOptions = AppActorOptions(),
     ) {
-        val startupRuntime = lockedTransition("Failed to configure AppActor.") {
+        lockedTransition("Failed to configure AppActor.") {
             if (resetWipe != null || runtime != null) {
-                return@lockedTransition null
+                return@lockedTransition
             }
             bumpIdentityEpochLocked()
             configureInternal(
@@ -421,10 +420,6 @@ public object AppActor {
                     options = options.toLegacyOptions(),
                 ),
             )
-            runtime
-        }
-        if (startupRuntime != null) {
-            awaitStartupIfNeeded(startupRuntime)
         }
     }
 
@@ -462,6 +457,7 @@ public object AppActor {
         try {
             val currentAppUserId = currentRuntime.identityStore.currentAppUserId
             currentRuntime.paymentProcessor.onDeferredPurchaseResolved = null
+            currentRuntime.paymentProcessor.shutdown()
             currentRuntime.scope.cancel()
             callbackScope.cancel()
             callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -492,7 +488,7 @@ public object AppActor {
     }
 
     internal suspend fun identify(): AppActorCustomerInfo {
-        awaitStartupBeforeTransition()
+        cancelStartupBeforeTransition()
         val (info, callback) = transitionMutex.withLock {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
@@ -511,7 +507,7 @@ public object AppActor {
     }
 
     public suspend fun logIn(newAppUserId: String): AppActorCustomerInfo {
-        awaitStartupBeforeTransition()
+        cancelStartupBeforeTransition()
         val (info, callbacks, profileContextTarget) = lockedTransition("Failed to log in.") {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
@@ -571,7 +567,7 @@ public object AppActor {
     }
 
     public suspend fun logOut(): Boolean {
-        awaitStartupBeforeTransition()
+        cancelStartupBeforeTransition()
         val (callbacks, profileContextTarget) = transitionMutex.withLock {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
@@ -627,15 +623,18 @@ public object AppActor {
     }
 
     public suspend fun offerings(): AppActorOfferings {
-        return offerings(fetchPolicy = AppActorOfferingsFetchPolicy.FreshIfStale)
+        return offerings(forceRefresh = false)
     }
 
-    public suspend fun offerings(
-        fetchPolicy: AppActorOfferingsFetchPolicy,
-    ): AppActorOfferings {
+    public suspend fun offerings(forceRefresh: Boolean): AppActorOfferings {
         val currentRuntime = requireConfiguredRuntime()
-        awaitStartupIfNeeded(currentRuntime)
-        return currentRuntime.offeringsManager.getOfferings(fetchPolicy = fetchPolicy).also {
+        val appUserId = currentRuntime.identityStore.currentAppUserId
+            ?: currentRuntime.identityStore.ensureAppUserId()
+        currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(
+            appUserId = appUserId,
+            forceRefresh = forceRefresh,
+        )
+        return currentRuntime.offeringsManager.getOfferings(forceRefresh = forceRefresh).also {
             persistOfferingsSource(
                 runtimeSessionId = currentRuntime.sessionId,
                 source = currentRuntime.offeringsManager.lastLoadSource(),
@@ -651,26 +650,8 @@ public object AppActor {
      * AppActor.shared.getOffering("onboarding")?.annual?.let { AppActor.shared.purchase(activity, it) }
      * ```
      */
-    public suspend fun getOffering(
-        offeringKey: String,
-        fetchPolicy: AppActorOfferingsFetchPolicy = AppActorOfferingsFetchPolicy.FreshIfStale,
-    ): AppActorOffering? = offerings(fetchPolicy).getOffering(offeringKey)
-
-    internal suspend fun offerings(forceRefresh: Boolean = false): AppActorOfferings {
-        return if (forceRefresh) {
-            requireConfiguredRuntime().let { currentRuntime ->
-                awaitStartupIfNeeded(currentRuntime)
-                currentRuntime.offeringsManager.getOfferings(forceRefresh = true).also {
-                    persistOfferingsSource(
-                        runtimeSessionId = currentRuntime.sessionId,
-                        source = currentRuntime.offeringsManager.lastLoadSource(),
-                    )
-                }
-            }
-        } else {
-            offerings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh)
-        }
-    }
+    public suspend fun getOffering(offeringKey: String): AppActorOffering? =
+        offerings().getOffering(offeringKey)
 
     /**
      * Sets bundled JSON as fallback offerings for first-launch offline scenarios: a saved
@@ -697,6 +678,15 @@ public object AppActor {
     }
 
     internal suspend fun getCustomerInfo(forceRefresh: Boolean = false): AppActorCustomerInfo {
+        val initialRuntime = currentRuntimeSnapshot()
+        if (!forceRefresh && initialRuntime != null) {
+            val currentUserId = initialRuntime.identityStore.currentAppUserId
+            val hasLocalCache = initialRuntime.lastCustomerInfo != AppActorCustomerInfo.empty ||
+                (currentUserId != null && initialRuntime.customerManager.cachedInfo(currentUserId) != null)
+            if (!hasLocalCache) {
+                awaitStartupIfNeeded(initialRuntime)
+            }
+        }
         return executeGuardedRead(resolveAppUserId = true) { snapshot ->
             val (info, source) = try {
                 snapshot.runtime.customerManager.getCustomerInfo(
@@ -732,10 +722,20 @@ public object AppActor {
         baseCustomer: AppActorCustomerInfo,
         offlineKeys: Set<String>,
     ): AppActorCustomerInfo {
-        return AppActorCustomerInfo(
-            entitlements = baseCustomer.entitlements + offlineKeys.associateWith { key ->
+        val updatedEntitlements = baseCustomer.entitlements.mapValues { (key, existing) ->
+            if (key in offlineKeys) existing else existing.copy(isActive = false)
+        } + offlineKeys.associateWith { key ->
+            val existing = baseCustomer.entitlements[key]
+            if (existing != null && existing.isActive) {
+                existing
+            } else if (existing != null) {
+                existing.copy(isActive = true, expirationDate = null, gracePeriodExpiresAt = null)
+            } else {
                 AppActorEntitlementInfo(identifier = key, isActive = true)
-            },
+            }
+        }
+        return AppActorCustomerInfo(
+            entitlements = updatedEntitlements,
             subscriptions = baseCustomer.subscriptions,
             nonSubscriptions = baseCustomer.nonSubscriptions,
             consumableBalances = baseCustomer.consumableBalances,
@@ -781,6 +781,26 @@ public object AppActor {
             source = AppActorDiagnosticsDataSource.Offline,
             guard = { it.lastCustomerInfo == AppActorCustomerInfo.empty },
         )
+    }
+
+    internal fun isConfigured(): Boolean = synchronized(this) { runtime != null }
+
+    internal fun captureOsRetryJobProcessor(): com.appactor.android.pipeline.AppActorPaymentProcessor? =
+        synchronized(this) {
+            runtime?.takeIf { it.identityStore.currentAppUserId != null }?.paymentProcessor
+        }
+
+    internal suspend fun drainPendingReceiptsForScheduler(): Boolean {
+        val snapshot = synchronized(this) {
+            runtime?.let { current ->
+                AppActorOperationSnapshot(
+                    runtime = current,
+                    epoch = identityEpoch,
+                    appUserId = current.identityStore.currentAppUserId ?: return false,
+                )
+            }
+        } ?: return false
+        return snapshot.runtime.paymentProcessor.drainForScheduler()
     }
 
     public suspend fun activeEntitlementKeysOffline(): Set<String> {
@@ -1005,6 +1025,15 @@ public object AppActor {
 
     public fun getRemoteConfigInt(key: String): Int? = getRemoteConfig(key)?.intValue
 
+    /**
+     * Resolves the user's standing in an experiment (via cached 5-minute batch assignments, or
+     * evaluating active experiments on cache miss / expiry). Automatically reports deduped
+     * explicit exposures when served. Never `null`: when not enrolled, reports
+     * `isEnrolled == false`, `variantKey == null`, and typed getters return their defaults.
+     */
+    public suspend fun experiment(experimentKey: String): AppActorExperiment =
+        AppActorExperiment(experimentKey, getExperimentAssignment(experimentKey))
+
     public suspend fun getExperimentAssignment(experimentKey: String): AppActorExperimentAssignment? {
         if (experimentKey.isBlank()) {
             throw AppActorError.InvalidConfiguration("experimentKey must not be blank.")
@@ -1020,22 +1049,10 @@ public object AppActor {
     }
 
     /**
-     * Resolves the user's standing in an experiment.
-     *
-     * Never `null`: when the user is not in the experiment the result reports
-     * `isEnrolled == false`, `variantKey == null`, and every typed getter returns its default.
-     * Same caching and errors as [getExperimentAssignment].
-     *
-     * ```kotlin
-     * val paywall = AppActor.shared.getExperiment("paywall_test")
-     * if (paywall.isVariant("annual_first")) showAnnualFirst()
-     *
-     * val showOnboarding = AppActor.shared.getExperiment("has_onboard").boolValue(defaultValue = true)
-     * val title = AppActor.shared.getExperiment("onboarding_flow")["title"]?.stringValue ?: "Welcome"
-     * ```
+     * Alias for [experiment]. Resolves the user's standing in an experiment.
      */
     public suspend fun getExperiment(experimentKey: String): AppActorExperiment =
-        AppActorExperiment(experimentKey, getExperimentAssignment(experimentKey))
+        experiment(experimentKey)
 
     public suspend fun getStorefront(): AppActorStorefront? {
         val currentRuntime = currentRuntimeSnapshot() ?: return null
@@ -1065,26 +1082,24 @@ public object AppActor {
     public suspend fun purchase(
         activity: Activity,
         appActorPackage: AppActorPackage,
-    ): AppActorPurchaseResult = purchase(
-        activity = activity,
-        appActorPackage = appActorPackage,
-        placement = null,
-    )
-
-    public suspend fun purchase(
-        activity: Activity,
-        appActorPackage: AppActorPackage,
-        placement: String?,
+        placement: String? = null,
+        oldPurchaseToken: String? = null,
+        replacementMode: AppActorSubscriptionReplacementMode? = null,
     ): AppActorPurchaseResult {
+        val activityRef = java.lang.ref.WeakReference(activity)
         val snapshot = captureOperationSnapshot(resolveAppUserId = true)
         require(appActorPackage.productId.isNotBlank()) {
             "purchase package must contain a non-blank productId."
         }
+        val targetActivity = activityRef.get()
+            ?: throw AppActorError.PurchaseFailed("Activity is no longer available to start purchase.")
         val result = snapshot.runtime.paymentProcessor.purchase(
-            activity = activity,
+            activity = targetActivity,
             appActorPackage = appActorPackage,
             appUserIdOverride = snapshot.appUserId,
             placement = placement,
+            oldPurchaseToken = oldPurchaseToken,
+            replacementMode = replacementMode,
         )
         handlePurchaseResult(snapshot, result)
         return result
@@ -1097,24 +1112,14 @@ public object AppActor {
     public suspend fun purchase(
         activity: Activity,
         params: AppActorPurchaseParams,
-    ): AppActorPurchaseResult = purchase(
-        activity = activity,
-        params = params,
-        placement = null,
-    )
-
-    @Deprecated(
-        message = "Prefer AppActor.purchase(activity, appActorPackage). " +
-            "AppActorPurchaseParams is only for explicit direct Play Store targets.",
-    )
-    public suspend fun purchase(
-        activity: Activity,
-        params: AppActorPurchaseParams,
-        placement: String?,
+        placement: String? = null,
     ): AppActorPurchaseResult {
+        val activityRef = java.lang.ref.WeakReference(activity)
         val snapshot = captureOperationSnapshot(resolveAppUserId = true)
+        val targetActivity = activityRef.get()
+            ?: throw AppActorError.PurchaseFailed("Activity is no longer available to start purchase.")
         val result = snapshot.runtime.paymentProcessor.purchase(
-            activity = activity,
+            activity = targetActivity,
             params = params,
             appUserIdOverride = snapshot.appUserId,
             placement = placement,
@@ -1283,6 +1288,25 @@ public object AppActor {
         }
     }
 
+    private suspend fun syncLifecyclePurchasesOnForeground(runtimeState: AppActorRuntimeState) {
+        val snapshot = captureOperationSnapshot(
+            resolveAppUserId = true,
+            awaitBootstrapCompletion = false,
+        )
+        if (snapshot.runtime.sessionId != runtimeState.sessionId) return
+        val synced = snapshot.runtime.paymentProcessor.syncLifecyclePurchases(
+            isLaunch = false,
+            appUserIdOverride = snapshot.appUserId,
+        ) ?: return
+        if (persistCustomerInfoIfCurrent(snapshot, synced)) {
+            publishCustomerInfoIfCurrent(
+                snapshot = snapshot,
+                info = synced,
+                source = AppActorDiagnosticsDataSource.Network,
+            )
+        }
+    }
+
     private suspend fun refreshCustomerInfoOnForeground(runtimeState: AppActorRuntimeState) {
         executeGuardedRead(resolveAppUserId = true) { snapshot ->
             if (snapshot.runtime.sessionId != runtimeState.sessionId) {
@@ -1338,14 +1362,29 @@ public object AppActor {
         snapshot: AppActorOperationSnapshot,
         result: AppActorPurchaseResult,
     ) {
-        if (result is AppActorPurchaseResult.Success) {
-            if (persistCustomerInfoIfCurrent(snapshot, result.customerInfo)) {
-                publishCustomerInfoIfCurrent(
-                    snapshot = snapshot,
-                    info = result.customerInfo,
-                    source = AppActorDiagnosticsDataSource.Network,
-                )
+        when (result) {
+            is AppActorPurchaseResult.Success -> {
+                if (persistCustomerInfoIfCurrent(snapshot, result.customerInfo)) {
+                    publishCustomerInfoIfCurrent(
+                        snapshot = snapshot,
+                        info = result.customerInfo,
+                        source = AppActorDiagnosticsDataSource.Network,
+                    )
+                }
             }
+
+            is AppActorPurchaseResult.Queued -> {
+                val info = result.customerInfo ?: return
+                if (info != AppActorCustomerInfo.empty && persistCustomerInfoIfCurrent(snapshot, info)) {
+                    publishCustomerInfoIfCurrent(
+                        snapshot = snapshot,
+                        info = info,
+                        source = AppActorDiagnosticsDataSource.Offline,
+                    )
+                }
+            }
+
+            AppActorPurchaseResult.Pending, AppActorPurchaseResult.Cancelled -> Unit
         }
     }
 
@@ -1412,14 +1451,18 @@ public object AppActor {
 
     private fun currentRuntimeSnapshot(): AppActorRuntimeState? = synchronized(this) { runtime }
 
-    private suspend fun awaitStartupBeforeTransition() {
+    internal suspend fun awaitBootstrapForTests() {
         val currentRuntime = currentRuntimeSnapshot() ?: return
         awaitStartupIfNeeded(currentRuntime)
     }
 
+    private fun cancelStartupBeforeTransition() {
+        currentRuntimeSnapshot()?.bootstrapCompletionJob?.cancel()
+    }
+
     private suspend fun captureOperationSnapshot(
         resolveAppUserId: Boolean,
-        awaitBootstrapCompletion: Boolean = true,
+        awaitBootstrapCompletion: Boolean = false,
     ): AppActorOperationSnapshot {
         val currentRuntime = currentRuntimeSnapshot()
         if (awaitBootstrapCompletion && currentRuntime != null) {

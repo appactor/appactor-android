@@ -2,6 +2,9 @@ package com.appactor.android.backend.client
 
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
+import com.appactor.android.backend.dto.AppActorExperimentsEvaluateEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
 import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
@@ -44,6 +47,21 @@ internal interface AppActorBackendClient {
         appVersion: String?,
         country: String?,
     ): AppActorBackendHttpResponse<AppActorExperimentAssignmentEnvelopeDTO>
+
+    suspend fun postExperimentsEvaluate(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+    ): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
+        throw UnsupportedOperationException("postExperimentsEvaluate is not implemented.")
+    }
+
+    suspend fun postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorExperimentExposureEnvelopeDTO> {
+        throw UnsupportedOperationException("postExperimentExposure is not implemented.")
+    }
 
     suspend fun postUserAttributes(
         appUserId: String,

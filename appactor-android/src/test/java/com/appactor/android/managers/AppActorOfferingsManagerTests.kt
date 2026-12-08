@@ -21,7 +21,6 @@ import com.appactor.android.cache.AppActorOfflineProductCatalog
 import com.appactor.android.cache.AppActorOfferingsCacheStore
 import com.appactor.android.models.AppActorDiagnosticsDataSource
 import com.appactor.android.models.AppActorError
-import com.appactor.android.models.AppActorOfferingsFetchPolicy
 import com.appactor.android.models.AppActorProductType
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -577,7 +576,7 @@ class AppActorOfferingsManagerTests {
     @Test
     fun `get offerings does not hide non transient backend errors behind cache fallback`() = runBlocking {
         val dto = fixtureOfferings()
-        val cacheStore = offeringsCacheStore("offerings-no-fallback")
+        val cacheStore = offeringsCacheStore("offerings-no-fallback", now = { 0L })
         cacheStore.save(
             payload = AppActorBackendJson.instance.encodeToString(dto),
             eTag = "\"etag_123\"",
@@ -645,21 +644,20 @@ class AppActorOfferingsManagerTests {
                 preferredLocales = listOf("en-US"),
             )
             val mockClient = mockk<AppActorBackendClient>(relaxed = true)
+            coEvery { mockClient.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
             val manager = AppActorOfferingsManager(
                 backendClient = mockClient,
                 cacheStore = cacheStore,
                 offlineProductCatalogStore = offlineProductCatalogStore("offerings-cache-only-locale-mismatch"),
-                storeAdapter = mockk(relaxed = true),
+                storeAdapter = pricedStoreAdapter(),
             )
 
             Locale.setDefault(Locale.forLanguageTag("tr-TR"))
-            val error = runCatching {
-                manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.CacheOnly)
-            }.exceptionOrNull()
+            assertNull(cacheStore.loadLocaleCompatible(listOf("tr-TR")))
+            val refreshed = manager.getOfferings()
 
-            assertTrue(error is AppActorError.InvalidConfiguration)
-            assertEquals("Offerings cache miss.", error?.message)
-            coVerify(exactly = 0) { mockClient.getOfferings(any()) }
+            assertEquals("off_main_android", refreshed.current?.id)
+            coVerify(exactly = 1) { mockClient.getOfferings(null) }
         } finally {
             Locale.setDefault(originalLocale)
         }
@@ -693,14 +691,10 @@ class AppActorOfferingsManagerTests {
                 storeAdapter = pricedStoreAdapter(),
             )
 
-            val error = runCatching {
-                manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.CacheOnly)
-            }.exceptionOrNull()
-
-            assertTrue("Expected cache miss for $label legacy cache", error is AppActorError.InvalidConfiguration)
-            assertEquals("Offerings cache miss.", error?.message)
+            assertNull(cacheStore.loadLocaleCompatible(listOf(currentLocale)))
             assertFalse(File(directory, "${AppActorCacheResource.Offerings.cacheKey}.json").exists())
             coVerify(exactly = 0) { mockClient.getOfferings(any()) }
+            Unit
         }
     }
 
@@ -738,7 +732,7 @@ class AppActorOfferingsManagerTests {
             storeAdapter = pricedStoreAdapter(),
         )
 
-        val offerings = manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh)
+        val offerings = manager.getOfferings()
         val current = requireNotNull(offerings.current)
 
         // Must NOT have sent the legacy ETag and must have fetched fresh lookupKeys.
@@ -886,13 +880,10 @@ class AppActorOfferingsManagerTests {
             manager.getOfferings()
 
             Locale.setDefault(Locale.forLanguageTag("tr-TR"))
-            val error = runCatching {
-                manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.CacheOnly)
-            }.exceptionOrNull()
+            val refreshed = manager.getOfferings()
 
-            assertTrue(error is AppActorError.InvalidConfiguration)
-            assertEquals("Offerings cache miss.", error?.message)
-            coVerify(exactly = 1) { mockClient.getOfferings(any()) }
+            assertEquals("off_main_android", refreshed.current?.id)
+            coVerify(exactly = 2) { mockClient.getOfferings(null) }
         } finally {
             Locale.setDefault(originalLocale)
         }
@@ -957,7 +948,7 @@ class AppActorOfferingsManagerTests {
             manager.getOfferings()
 
             Locale.setDefault(Locale.forLanguageTag("tr-TR"))
-            manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh)
+            manager.getOfferings()
 
             coVerify(exactly = 2) { mockClient.getOfferings(null) }
         } finally {
@@ -1114,7 +1105,7 @@ class AppActorOfferingsManagerTests {
         assertNull(manager.cached())
 
         val earlyLookup = async(Dispatchers.Default) {
-            manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh)
+            manager.getOfferings()
         }
         assertFalse(earlyLookup.isCompleted)
 
@@ -1163,7 +1154,7 @@ class AppActorOfferingsManagerTests {
         val manager = cachedPayloadManagerFailingFirstProductQuery("offerings-cached-enrich-failure")
 
         val cachedFailure = runCatching {
-            manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh)
+            manager.getOfferings()
         }.exceptionOrNull()
         assertNotNull(cachedFailure)
 
@@ -1179,7 +1170,7 @@ class AppActorOfferingsManagerTests {
             name = "offerings-cancelled-scope",
             backgroundScope = CoroutineScope(Job().apply { cancel() }),
         )
-        runCatching { manager.getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh) }
+        runCatching { manager.getOfferings() }
 
         val waiting = runCatching { withTimeout(5_000L) { manager.getOfferings() } }
 
@@ -1200,9 +1191,13 @@ class AppActorOfferingsManagerTests {
         assertEquals("Main", manager.getOfferings().current?.displayName)
 
         now += 6 * 60 * 1_000
-        // The new payload and its ETag are on disk, but enriching it fails.
-        assertNotNull(runCatching { manager.getOfferings() }.exceptionOrNull())
+        // The new payload and its ETag are on disk, but enriching it fails in the background refresh.
+        assertEquals("Main", manager.getOfferings().current?.displayName)
+        manager.awaitInFlightForTests()
 
+        // Next call confirms E2 with a 304 and enriches the Updated payload stored on disk.
+        manager.getOfferings()
+        manager.awaitInFlightForTests()
         assertEquals("Updated", manager.getOfferings().current?.displayName)
     }
 
@@ -1478,14 +1473,18 @@ class AppActorOfferingsManagerTests {
         )
     }
 
-    private fun offeringsCacheStore(name: String): AppActorOfferingsCacheStore {
+    private fun offeringsCacheStore(
+        name: String,
+        now: () -> Long = { System.currentTimeMillis() },
+    ): AppActorOfferingsCacheStore {
         val directory = File(context.cacheDir, "tests/$name-${UUID.randomUUID()}")
         directory.mkdirs()
-        val diskStore = AppActorCacheDiskStore(context, directory)
+        val diskStore = AppActorCacheDiskStore(context, directory, dateProviderMillis = now)
         return AppActorOfferingsCacheStore(
             AppActorETagManager(
                 diskStore = diskStore,
                 responseVerificationEnabled = false,
+                dateProviderMillis = now,
             )
         )
     }

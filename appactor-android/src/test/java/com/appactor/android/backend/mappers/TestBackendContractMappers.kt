@@ -42,9 +42,9 @@ internal fun AppActorOfferingsEnvelopeDTO.toModel(): AppActorOfferings {
     val currentOffering = data.currentOffering?.toModel()
     val offerings = data.offerings
         .map { offering -> offering.toModel() }
-        .associateByTo(linkedMapOf()) { it.id }
+        .associateByTo(linkedMapOf()) { it.offeringKey }
 
-    currentOffering?.let { offerings[it.id] = it }
+    currentOffering?.let { offerings[it.offeringKey] = it }
 
     return AppActorOfferings(
         current = currentOffering,

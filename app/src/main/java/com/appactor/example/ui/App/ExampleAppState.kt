@@ -243,6 +243,11 @@ class ExampleAppState(
                 log("purchase success -> ${pack.productId}", ExampleLogTone.Success)
             }
 
+            is AppActorPurchaseResult.Queued -> {
+                result.customerInfo?.let { publishCustomer(it, "purchase queued") }
+                log("purchase queued -> ${pack.productId}", ExampleLogTone.Warn)
+            }
+
             AppActorPurchaseResult.Pending -> {
                 log("purchase pending -> ${pack.productId}", ExampleLogTone.Warn)
             }
@@ -293,7 +298,8 @@ class ExampleAppState(
     suspend fun getExperimentAssignment() {
         val key = experimentKeyInput.trim()
         require(key.isNotEmpty()) { "Experiment key bos olamaz." }
-        val assignment = AppActor.shared.getExperimentAssignment(key)
+        val experiment = AppActor.shared.experiment(key)
+        val assignment = experiment.assignment
         recordExperiment(key, assignment, "network")
         log(
             if (assignment == null) "experiment miss -> $key" else "experiment hit -> $key/${assignment.variantKey}",

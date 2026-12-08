@@ -340,9 +340,9 @@ class AppActorPaymentProcessorTests {
 
         val result = dependencies.processor.purchase(Activity(), monthlyPackage())
 
-        val success = result as AppActorPurchaseResult.Success
-        assertTrue(success.customerInfo.isComputedOffline)
-        assertTrue(success.customerInfo.hasActiveEntitlement("premium"))
+        val queued = result as AppActorPurchaseResult.Queued
+        assertTrue(queued.customerInfo?.isComputedOffline == true)
+        assertTrue(queued.customerInfo?.hasActiveEntitlement("premium") == true)
         assertEquals(1, dependencies.queueStore.pendingCount())
         assertEquals(4_990_000L, dependencies.queueStore.snapshot().single().priceAmountMicros)
         assertEquals("USD", dependencies.queueStore.snapshot().single().currencyCode)
@@ -370,8 +370,8 @@ class AppActorPaymentProcessorTests {
         assertEquals(1, snapshot.size)
         assertEquals(com.appactor.android.storage.AppActorReceiptQueuePhase.DeadLettered, snapshot.single().phase)
         assertTrue(snapshot.single().lastError?.isNotBlank() == true)
-        assertEquals(listOf("token_123"), dependencies.acknowledgedTokens)
-        assertTrue(snapshot.single().finishedOnDevice)
+        assertTrue(dependencies.acknowledgedTokens.isEmpty())
+        assertFalse(snapshot.single().finishedOnDevice)
         assertFalse(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_123"))
     }
 
@@ -426,7 +426,8 @@ class AppActorPaymentProcessorTests {
 
         val result = dependencies.processor.purchase(Activity(), monthlyPackage())
 
-        assertTrue((result as AppActorPurchaseResult.Success).customerInfo.isComputedOffline)
+        val queuedResult = result as AppActorPurchaseResult.Queued
+        assertTrue(queuedResult.customerInfo?.isComputedOffline == true)
         val queued = dependencies.queueStore.snapshot().single()
         assertEquals(com.appactor.android.storage.AppActorReceiptQueuePhase.NeedsPost, queued.phase)
         assertTrue(dependencies.acknowledgedTokens.isEmpty())
