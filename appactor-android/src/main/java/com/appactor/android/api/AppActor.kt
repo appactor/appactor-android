@@ -628,6 +628,12 @@ public object AppActor {
 
     public suspend fun offerings(forceRefresh: Boolean): AppActorOfferings {
         val currentRuntime = requireConfiguredRuntime()
+        val appUserId = currentRuntime.identityStore.currentAppUserId
+            ?: currentRuntime.identityStore.ensureAppUserId()
+        currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(
+            appUserId = appUserId,
+            forceRefresh = forceRefresh,
+        )
         return currentRuntime.offeringsManager.getOfferings(forceRefresh = forceRefresh).also {
             persistOfferingsSource(
                 runtimeSessionId = currentRuntime.sessionId,
@@ -778,6 +784,11 @@ public object AppActor {
     }
 
     internal fun isConfigured(): Boolean = synchronized(this) { runtime != null }
+
+    internal fun captureOsRetryJobProcessor(): com.appactor.android.pipeline.AppActorPaymentProcessor? =
+        synchronized(this) {
+            runtime?.takeIf { it.identityStore.currentAppUserId != null }?.paymentProcessor
+        }
 
     internal suspend fun drainPendingReceiptsForScheduler(): Boolean {
         val snapshot = synchronized(this) {

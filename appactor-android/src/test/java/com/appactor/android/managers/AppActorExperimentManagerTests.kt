@@ -320,6 +320,126 @@ class AppActorExperimentManagerTests {
         }
     }
 
+    @Test
+    fun `logExposure skips assignment-mode and non-reportable experiments and refreshes offering overrides after TTL`() = runBlocking {
+        var nowMillis = 1_000_000L
+        var evalCount = 0
+        val mock = mockk<AppActorBackendClient>(relaxed = true)
+        coEvery { mock.postExperimentExposure(any(), any()) } returns AppActorBackendHttpResponse(
+            body = AppActorExperimentExposureEnvelopeDTO(
+                data = AppActorExperimentExposureDataDTO(accepted = true),
+                requestId = "req_exp_record",
+            ),
+            statusCode = 200,
+            requestId = "req_exp_record",
+            signatureVerified = true,
+        )
+        coEvery { mock.postExperimentsEvaluate(any(), any(), any()) } answers {
+            evalCount += 1
+            val explicitTarget = if (evalCount == 1) "off_ttl_1" else "off_ttl_2"
+            AppActorBackendHttpResponse(
+                body = AppActorExperimentsEvaluateEnvelopeDTO(
+                    data = AppActorExperimentsEvaluateDataDTO(
+                        assignments = mapOf(
+                            "assignment_only_exp" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_assign",
+                                    key = "assignment_only_exp",
+                                    exposureMode = null,
+                                    shouldReportExposure = false,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_assign",
+                                    key = "treat",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("v"),
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                            "explicit_not_reportable" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_rolled_out",
+                                    key = "explicit_not_reportable",
+                                    exposureMode = "explicit",
+                                    shouldReportExposure = false,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_rolled_out",
+                                    key = "treat",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("v"),
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                            "offering_exp" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_offering",
+                                    key = "offering_exp",
+                                    exposureMode = "explicit",
+                                    shouldReportExposure = true,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_off_$evalCount",
+                                    key = "treat_$evalCount",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("hero"),
+                                    target = AppActorExperimentTargetDTO(
+                                        type = "offering",
+                                        offeringId = explicitTarget,
+                                    ),
+                                ),
+                                assignedAt = "2026-12-08T10:00:00Z",
+                            ),
+                        ),
+                    ),
+                    requestId = "req_eval_$evalCount",
+                ),
+                statusCode = 200,
+                requestId = "req_eval_$evalCount",
+                signatureVerified = true,
+            )
+        }
+
+        val manager = createManager(mock, dateProviderMillis = { nowMillis })
+
+        manager.refreshIfNeededForOfferingOverride("user_ttl_1")
+        assertEquals("off_ttl_1", manager.activeOfferingOverrideId("user_ttl_1"))
+
+        // logExposure on assignment-mode or shouldReportExposure=false experiments must be a no-op.
+        manager.logExposure("assignment_only_exp", "user_ttl_1")
+        manager.logExposure("explicit_not_reportable", "user_ttl_1")
+        coVerify(exactly = 0) { mock.postExperimentExposure(any(), any()) }
+
+        // Within 5m TTL, refreshIfNeededForOfferingOverride skips backend call.
+        nowMillis += 60_000L
+        manager.refreshIfNeededForOfferingOverride("user_ttl_1")
+        assertEquals(1, evalCount)
+
+        // Offering override exposure auto-reports once for active explicit-exposure experiment.
+        manager.reportOfferingOverrideExposureIfNeeded("user_ttl_1", "off_ttl_1")
+        delay(50)
+        manager.reportOfferingOverrideExposureIfNeeded("user_ttl_1", "off_ttl_1")
+        delay(50)
+        coVerify(exactly = 1) {
+            mock.postExperimentExposure(
+                "user_ttl_1",
+                AppActorExperimentExposureRequestDTO(
+                    experimentId = "exp_offering",
+                    variantId = "var_off_1",
+                ),
+            )
+        }
+
+        // After 5m TTL expires, refreshIfNeededForOfferingOverride re-evaluates cleanly.
+        nowMillis += 5 * 60_000L
+        manager.refreshIfNeededForOfferingOverride("user_ttl_1")
+        assertEquals(2, evalCount)
+        assertEquals("off_ttl_2", manager.activeOfferingOverrideId("user_ttl_1"))
+    }
+
     private fun successBatchResponse(): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
         return AppActorBackendHttpResponse(
             body = AppActorExperimentsEvaluateEnvelopeDTO(

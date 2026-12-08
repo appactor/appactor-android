@@ -71,6 +71,12 @@ internal class AppActorRuntimeFactory(
             offeringOverrideIdProvider = {
                 experimentManagerRef?.activeOfferingOverrideId(identityStore.currentAppUserId)
             },
+            onOfferingOverrideApplied = { offeringId ->
+                experimentManagerRef?.reportOfferingOverrideExposureIfNeeded(
+                    appUserId = identityStore.currentAppUserId,
+                    offeringId = offeringId,
+                )
+            },
         )
         val customerManager = AppActorCustomerManager(
             configuration = configuration,

@@ -40,6 +40,7 @@ internal class AppActorRetryWakeScheduler(
     private var retryWakeJob: Job? = null
     private var scheduledRetryAtMillis: Long? = null
     private var drainingJob: Job? = null
+    private var activeOsJobCount: Int = 0
     private var isShutDown: Boolean = false
     private var networkCallbackRegistered: Boolean = false
 
@@ -106,6 +107,23 @@ internal class AppActorRetryWakeScheduler(
         }
     }
 
+    fun beginOsJobDrain() {
+        synchronized(retryWakeLock) {
+            activeOsJobCount += 1
+        }
+    }
+
+    fun endOsJobDrain(reschedule: Boolean, limit: Int = 20) {
+        synchronized(retryWakeLock) {
+            if (activeOsJobCount > 0) {
+                activeOsJobCount -= 1
+            }
+        }
+        if (reschedule) {
+            scheduleNextRetryWake(limit)
+        }
+    }
+
     fun scheduleNextRetryWake(limit: Int = 20) {
         val now = dateProviderMillis()
         synchronized(retryWakeLock) {
@@ -161,6 +179,7 @@ internal class AppActorRetryWakeScheduler(
     }
 
     private fun syncOsRetryJobLocked(minLatencyMillis: Long) {
+        if (activeOsJobCount > 0) return
         val ctx = appContext ?: return
         runCatching {
             val scheduler = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
@@ -179,6 +198,7 @@ internal class AppActorRetryWakeScheduler(
     }
 
     private fun cancelOsRetryJobLocked() {
+        if (activeOsJobCount > 0) return
         val ctx = appContext ?: return
         runCatching {
             val scheduler = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler

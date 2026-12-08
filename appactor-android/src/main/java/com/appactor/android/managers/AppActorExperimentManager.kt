@@ -144,15 +144,46 @@ internal class AppActorExperimentManager(
     fun activeOfferingOverrideId(appUserId: String?): String? {
         if (appUserId.isNullOrBlank()) return null
         return stateLock.withLock {
+            activeOfferingOverrideAssignmentLocked(appUserId)
+                ?.let { (it.target as? AppActorExperimentTarget.Offering)?.offeringId }
+        }
+    }
+
+    suspend fun refreshIfNeededForOfferingOverride(
+        appUserId: String?,
+        forceRefresh: Boolean = false,
+    ) {
+        if (appUserId.isNullOrBlank()) return
+        val needsRefresh = forceRefresh || stateLock.withLock {
+            useAssignmentsOfLocked(appUserId)
+            lastBatchEvaluatedAtMillis?.let(::isFresh) != true
+        }
+        if (!needsRefresh) return
+        try {
+            refresh(appUserId)
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            AppActorLogger.debug("Offering override experiment refresh skipped: ${throwable.message}")
+        }
+    }
+
+    fun reportOfferingOverrideExposureIfNeeded(
+        appUserId: String?,
+        offeringId: String,
+    ) {
+        if (appUserId.isNullOrBlank() || offeringId.isBlank()) return
+        val assignment = stateLock.withLock {
             useAssignmentsOfLocked(appUserId)
             cachedAssignments.values
                 .asSequence()
                 .mapNotNull { it.assignment }
                 .filter { !it.isHoldout }
-                .firstNotNullOfOrNull { assignment ->
-                    (assignment.target?.toPublic() as? AppActorExperimentTarget.Offering)?.offeringId
+                .map { it.toPublic() }
+                .firstOrNull { candidate ->
+                    (candidate.target as? AppActorExperimentTarget.Offering)?.offeringId == offeringId
                 }
-        }
+        } ?: return
+        maybeAutoReportExposure(appUserId, assignment)
     }
 
     suspend fun logExposure(
@@ -165,8 +196,18 @@ internal class AppActorExperimentManager(
         val assignment = cached(experimentKey, appUserId)
             ?: getAssignment(experimentKey, appUserId, autoReportExposure = false)
             ?: return
-        if (assignment.isHoldout) return
+        if (!isReportableExplicitExposure(assignment)) return
         sendExposureOnce(appUserId, assignment)
+    }
+
+    private fun activeOfferingOverrideAssignmentLocked(appUserId: String): AppActorExperimentAssignment? {
+        useAssignmentsOfLocked(appUserId)
+        return cachedAssignments.values
+            .asSequence()
+            .mapNotNull { it.assignment }
+            .filter { !it.isHoldout }
+            .map { it.toPublic() }
+            .firstOrNull { it.target is AppActorExperimentTarget.Offering }
     }
 
     fun requestId(): String? = lastRequestId
@@ -326,11 +367,14 @@ internal class AppActorExperimentManager(
         }
     }
 
+    private fun isReportableExplicitExposure(assignment: AppActorExperimentAssignment): Boolean =
+        assignment.exposureMode == "explicit" && assignment.shouldReportExposure && !assignment.isHoldout
+
     private fun maybeAutoReportExposure(
         appUserId: String,
         assignment: AppActorExperimentAssignment,
     ) {
-        if (assignment.exposureMode != "explicit" || !assignment.shouldReportExposure || assignment.isHoldout) {
+        if (!isReportableExplicitExposure(assignment)) {
             return
         }
         backgroundScope.launch {

@@ -56,6 +56,7 @@ internal class AppActorOfferingsManager(
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
     private val dateProviderMillis: () -> Long = { System.currentTimeMillis() },
     private val offeringOverrideIdProvider: (() -> String?)? = null,
+    private val onOfferingOverrideApplied: ((String) -> Unit)? = null,
 ) {
 
     private val stateMutex = Mutex()
@@ -615,6 +616,7 @@ internal class AppActorOfferingsManager(
         val overridden = offerings.all.values.firstOrNull {
             it.id == overrideId || it.offeringKey == overrideId
         } ?: return offerings
+        onOfferingOverrideApplied?.invoke(overridden.id)
         if (offerings.current?.id == overridden.id) return offerings
         val updatedCurrent = overridden.copy(isCurrent = true)
         val updatedAll = offerings.all.mapValues { (_, offering) ->

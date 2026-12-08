@@ -1,6 +1,7 @@
 package com.appactor.android.v3
 
 import android.app.Activity
+import android.app.job.JobScheduler
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.android.billingclient.api.BillingClient
@@ -58,6 +59,7 @@ import com.appactor.android.models.appActorGoogleObfuscatedAccountId
 import com.appactor.android.pipeline.AppActorPaymentProcessor
 import com.appactor.android.pipeline.AppActorReceiptQueueDrainer
 import com.appactor.android.pipeline.AppActorRestoreSyncCoordinator
+import com.appactor.android.pipeline.AppActorRetryWakeScheduler
 import com.appactor.android.storage.AppActorAtomicJsonPostedLedgerStore
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
 import com.appactor.android.storage.AppActorPlaySnapshotStore
@@ -69,6 +71,11 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -574,5 +581,208 @@ class AppActorV3SecurityAndSyncTests {
         overrideId = null
         val holdout = manager.getOfferings()
         assertEquals("default_paywall", holdout.current?.offeringKey)
+    }
+
+    @Test
+    fun `queryActivePurchases never mislabels multi-plan subscription even when one plan is in resolvedProductsByKey`() = runBlocking {
+        val mockBillingClient = mockk<AppActorGoogleBillingClient>(relaxed = true)
+        val fullDetails = AppActorBillingProductDetailsPayload(
+            productId = "com.appactor.multi",
+            productType = AppActorProductType.Subscription,
+            subscriptionOffers = listOf(
+                AppActorBillingSubscriptionOfferPayload(
+                    basePlanId = "monthly",
+                    offerToken = "tok_monthly",
+                    pricingPhases = listOf(AppActorPricingPhase(priceAmountMicros = 4_990_000, currencyCode = "USD")),
+                ),
+                AppActorBillingSubscriptionOfferPayload(
+                    basePlanId = "annual",
+                    offerToken = "tok_annual",
+                    pricingPhases = listOf(AppActorPricingPhase(priceAmountMicros = 39_990_000, currencyCode = "USD")),
+                ),
+            ),
+        )
+        coEvery { mockBillingClient.queryProductDetails(any()) } returns listOf(fullDetails)
+        coEvery { mockBillingClient.queryPurchases(AppActorProductType.Subscription) } returns listOf(
+            AppActorBillingPurchasePayload(
+                products = listOf("com.appactor.multi"),
+                productType = AppActorProductType.Subscription,
+                purchaseToken = "tok_unrecorded_annual",
+                purchaseTimeMillis = 1_710_000_000_000,
+                purchaseState = AppActorStorePurchaseState.Purchased,
+                isAcknowledged = true,
+            )
+        )
+        coEvery { mockBillingClient.queryPurchases(AppActorProductType.NonConsumable) } returns emptyList()
+
+        val adapter = GooglePlayStoreAdapter(context, mockBillingClient)
+        // Populate resolvedProductsByKey with ONLY one plan ("monthly"), mimicking partial offering config.
+        adapter.queryProductDetails(
+            listOf(
+                AppActorStoreProductRequest(
+                    productId = "com.appactor.multi",
+                    productType = AppActorProductType.Subscription,
+                    basePlanId = "monthly",
+                )
+            )
+        )
+
+        val purchases = adapter.queryActivePurchases()
+        assertNull(purchases.single().basePlanId)
+    }
+
+    @Test
+    fun `syncLifecyclePurchasesAssumingLocked never sets vanishedSubExists when queued active subscription is present`() = runBlocking {
+        val snapshotStore = AppActorPlaySnapshotStore(context)
+        val queueStore = AppActorAtomicJsonReceiptQueueStore(context)
+        val backendClient = mockk<AppActorBackendClient>(relaxed = true)
+        val storeAdapter = mockk<AppActorStoreAdapter>(relaxed = true)
+        val customerManager = mockk<AppActorCustomerManager>(relaxed = true)
+        val identityStore = AppActorSharedPrefsIdentityStore(context).apply { setAppUserId("user_queued_sync") }
+
+        val offlineBuilder = com.appactor.android.pipeline.AppActorOfflineCustomerInfoBuilder(
+            AppActorConfiguration(
+                context = context,
+                apiKey = "pk_test",
+                options = AppActorConfiguration.Options(
+                    verifyResponseSignatures = false,
+                    requireResponseSignatures = false,
+                ),
+            )
+        )
+        val receiptDrainer = AppActorReceiptQueueDrainer(
+            backendClient = backendClient,
+            storeAdapter = storeAdapter,
+            queueStore = queueStore,
+            customerManager = customerManager,
+            identityStore = identityStore,
+            offlineCustomerInfoBuilder = offlineBuilder,
+            onPipelineEvent = {},
+            dateProviderMillis = { System.currentTimeMillis() },
+            ensureProductEntitlements = { emptyMap() },
+            normalizeQueueItemForPosting = { item, _ -> item },
+            isPurchasePosted = { false },
+            markPurchasePosted = {},
+            finalizePostedPurchase = { true },
+            resolveDeferredPurchaseCallbackIfNeeded = { _, _, _, _ -> null },
+            scheduleNextRetryWake = {},
+        )
+        val coordinator = AppActorRestoreSyncCoordinator(
+            backendClient = backendClient,
+            storeAdapter = storeAdapter,
+            queueStore = queueStore,
+            customerManager = customerManager,
+            identityStore = identityStore,
+            receiptQueueDrainer = receiptDrainer,
+            dateProviderMillis = { System.currentTimeMillis() },
+            ensureProductEntitlements = { emptyMap() },
+            enqueueAndProcess = { _, _, _, _, _ -> com.appactor.android.pipeline.ProcessingOutcome.Queued },
+            normalizePurchaseForPosting = { it },
+            resolveUnknownOneTimePurchase = { p, _ -> p },
+            consumePendingPurchaseUpdateContext = { null },
+            resolveDeferredPurchaseCallbackIfNeeded = { _, _, _, _ -> null },
+            markPurchasePosted = {},
+            finalizePostedPurchase = { true },
+            makeQueueItem = { _, _, _ -> error("unused") },
+            queueItemForIncomingPurchase = { it },
+            playSnapshotStore = snapshotStore,
+        )
+
+        val activeSub = AppActorStorePurchase(
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+            purchaseToken = "tok_queued_sub",
+            orderId = "GPA.0002..0",
+            purchaseTimeMillis = 1_710_000_000_000L,
+            purchaseState = AppActorStorePurchaseState.Purchased,
+            basePlanId = "monthly001",
+            isAcknowledged = true,
+            isAutoRenewing = true,
+            obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_queued_sync"),
+        )
+        snapshotStore.saveSnapshot("user_queued_sync", listOf(activeSub))
+        // Dead-lettered item causes sync to handle activeSub individually and return Queued.
+        queueStore.upsert(
+            AppActorReceiptQueueItem(
+                key = "dl_queued_sub",
+                appUserId = "user_queued_sync",
+                packageName = "com.appactor.test",
+                environment = "production",
+                productId = "com.appactor.pro.monthly",
+                productType = "subscription",
+                purchaseToken = "tok_queued_sub",
+                purchaseTime = "1710000000000",
+                purchaseState = "PURCHASED",
+                sourceIntent = "sync",
+                idempotencyKey = "idem_dl_1",
+                phase = AppActorReceiptQueuePhase.DeadLettered,
+                nextRetryAtMillis = 0L,
+                createdAtMillis = 1_000L,
+                lastUpdatedAtMillis = 1_000L,
+            )
+        )
+        coEvery { storeAdapter.queryActivePurchases() } returns listOf(activeSub)
+
+        coordinator.syncLifecyclePurchasesAssumingLocked(
+            appUserIdOverride = "user_queued_sync",
+            trigger = AppActorRestoreSyncCoordinator.LifecycleSyncTrigger.Foreground,
+        )
+
+        coVerify(exactly = 0) {
+            backendClient.postGoogleSync(match { it.authoritativeSnapshot == true })
+        }
+    }
+
+    @Test
+    fun `retryWakeScheduler skips JobScheduler sync during active OS job drain and schedules afterwards`() {
+        val queueStore = AppActorAtomicJsonReceiptQueueStore(context)
+        queueStore.upsert(
+            AppActorReceiptQueueItem(
+                key = "key_wake_1",
+                appUserId = "user_wake",
+                packageName = "com.appactor.test",
+                environment = "production",
+                productId = "com.appactor.pro.monthly",
+                productType = "subscription",
+                purchaseToken = "tok_wake_1",
+                purchaseTime = "1710000000000",
+                purchaseState = "PURCHASED",
+                sourceIntent = "purchase",
+                idempotencyKey = "idem_wake_1",
+                phase = AppActorReceiptQueuePhase.NeedsPost,
+                nextRetryAtMillis = 10_000L,
+                createdAtMillis = 1_000L,
+                lastUpdatedAtMillis = 1_000L,
+            )
+        )
+        val mockJobScheduler = mockk<JobScheduler>(relaxed = true)
+        val mockContext = mockk<Context>(relaxed = true)
+        every { mockContext.applicationContext } returns mockContext
+        every { mockContext.packageName } returns context.packageName
+        every { mockContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) } returns mockJobScheduler
+        every { mockContext.getSystemService(Context.CONNECTIVITY_SERVICE) } returns null
+
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val scheduler = AppActorRetryWakeScheduler(
+            queueStore = queueStore,
+            backgroundScope = testScope,
+            dateProviderMillis = { 2_000L },
+            activeRateLimitCooldown = { null },
+            runDrainUnderPipelineLock = {},
+            context = mockContext,
+        )
+
+        try {
+            scheduler.beginOsJobDrain()
+            scheduler.scheduleNextRetryWake()
+            verify(exactly = 0) { mockJobScheduler.schedule(any()) }
+            verify(exactly = 0) { mockJobScheduler.cancel(any()) }
+
+            scheduler.endOsJobDrain(reschedule = true)
+            verify(exactly = 1) { mockJobScheduler.schedule(any()) }
+        } finally {
+            scheduler.shutdown()
+            testScope.cancel()
+        }
     }
 }

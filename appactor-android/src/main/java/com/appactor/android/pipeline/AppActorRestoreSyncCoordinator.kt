@@ -394,10 +394,18 @@ internal class AppActorRestoreSyncCoordinator(
             }
         }
 
-        val currentTokens = (individuallyProcessed + batchEligible).mapTo(HashSet()) { it.purchaseToken }
-        val vanishedSubExists = previousEntries.values.any { previous ->
+        val presentTokens = activePurchases.mapTo(HashSet()) { it.purchaseToken }
+        val settledTokens = buildSet {
+            individuallyProcessed.forEach { add(it.purchaseToken) }
+            batchEligible.forEach { add(it.purchaseToken) }
+        }
+        val hasUnsettledEligibleSub = eligiblePurchases.any { purchase ->
+            purchase.productType == AppActorProductType.Subscription &&
+                purchase.purchaseToken !in settledTokens
+        }
+        val vanishedSubExists = !hasUnsettledEligibleSub && previousEntries.values.any { previous ->
             previous.productType == AppActorProductType.Subscription.wireValue &&
-                previous.purchaseToken !in currentTokens
+                previous.purchaseToken !in presentTokens
         }
         val changedOrNewBatch = batchEligible.filter { purchase ->
             val previous = previousEntries[purchase.purchaseToken]
@@ -409,7 +417,11 @@ internal class AppActorRestoreSyncCoordinator(
         }
 
         if (vanishedSubExists || changedOrNewBatch.isNotEmpty()) {
-            val purchasesToSync = if (vanishedSubExists) batchEligible else changedOrNewBatch
+            val snapshotPurchases = (
+                individuallyProcessed.filter { it.productType == AppActorProductType.Subscription } +
+                    batchEligible
+                ).distinctBy { it.purchaseToken }
+            val purchasesToSync = if (vanishedSubExists) snapshotPurchases else changedOrNewBatch
             val syncMetadata = CurrentPurchasesSyncMetadata.foregroundSync()
             var syncAppUserId = initialAppUserId
             var allChunksSucceeded = true

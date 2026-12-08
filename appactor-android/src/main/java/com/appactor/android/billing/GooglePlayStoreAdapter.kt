@@ -249,26 +249,13 @@ internal class GooglePlayStoreAdapter(
         connect()
         val subscriptions = billingClient.queryPurchases(AppActorProductType.Subscription)
         val inAppPurchases = billingClient.queryPurchases(AppActorProductType.NonConsumable)
-        val uncachedSubProductIds = subscriptions
+        val missingPlanSubProductIds = subscriptions
+            .filter { payload ->
+                payload.products.any { productId -> loadTokenPlan(payload.purchaseToken, productId) == null }
+            }
             .flatMap { it.products }
             .distinct()
-            .filter { productId ->
-                resolvedProductsByKey.values.none {
-                    it.product.productType == AppActorProductType.Subscription &&
-                        it.product.productId == productId
-                }
-            }
-        val fetchedSubDetails = if (uncachedSubProductIds.isNotEmpty()) {
-            runCatching {
-                billingClient.queryProductDetails(
-                    uncachedSubProductIds.map { productId ->
-                        AppActorBillingQueryProduct(productId, AppActorProductType.Subscription)
-                    }
-                )
-            }.getOrDefault(emptyList()).associateBy { it.productId }
-        } else {
-            emptyMap()
-        }
+        val fetchedSubDetails = querySubscriptionDetailsByProductId(missingPlanSubProductIds)
         return (subscriptions + inAppPurchases).flatMap { payload ->
             payload.products.map { productId ->
                 payload.toStorePurchase(
@@ -288,6 +275,13 @@ internal class GooglePlayStoreAdapter(
         connect()
         val subscriptions = billingClient.queryPurchaseHistory(AppActorProductType.Subscription)
         val inAppHistory = billingClient.queryPurchaseHistory(AppActorProductType.NonConsumable)
+        val missingPlanSubProductIds = subscriptions
+            .filter { payload ->
+                payload.products.any { productId -> loadTokenPlan(payload.purchaseToken, productId) == null }
+            }
+            .flatMap { it.products }
+            .distinct()
+        val fetchedSubDetails = querySubscriptionDetailsByProductId(missingPlanSubProductIds)
         return (subscriptions + inAppHistory).flatMap { payload ->
             payload.products.map { productId ->
                 payload.toHistoryRecord(
@@ -296,11 +290,24 @@ internal class GooglePlayStoreAdapter(
                         purchaseToken = payload.purchaseToken,
                         payloadProductType = payload.productType,
                         obfuscatedAccountId = payload.obfuscatedAccountId,
-                        fetchedSubDetails = null,
+                        fetchedSubDetails = fetchedSubDetails[productId],
                     )
                 )
             }
         }
+    }
+
+    private suspend fun querySubscriptionDetailsByProductId(
+        productIds: List<String>,
+    ): Map<String, AppActorBillingProductDetailsPayload> {
+        if (productIds.isEmpty()) return emptyMap()
+        return runCatching {
+            billingClient.queryProductDetails(
+                productIds.distinct().map { productId ->
+                    AppActorBillingQueryProduct(productId, AppActorProductType.Subscription)
+                }
+            )
+        }.getOrDefault(emptyList()).associateBy { it.productId }
     }
 
     /**
@@ -330,7 +337,7 @@ internal class GooglePlayStoreAdapter(
                     currencyCode = plan.currencyCode,
                 )
             }
-            val uniqueBasePlanId = uniqueSubscriptionBasePlanId(productId, fetchedSubDetails)
+            val uniqueBasePlanId = uniqueSubscriptionBasePlanId(fetchedSubDetails)
             if (uniqueBasePlanId != null) {
                 return recovery.copy(basePlanId = uniqueBasePlanId)
             }
@@ -340,23 +347,12 @@ internal class GooglePlayStoreAdapter(
     }
 
     private fun uniqueSubscriptionBasePlanId(
-        productId: String,
         fetchedSubDetails: AppActorBillingProductDetailsPayload?,
     ): String? {
-        val fromDetails = fetchedSubDetails?.subscriptionOffers
+        return fetchedSubDetails?.subscriptionOffers
             ?.mapNotNull { it.basePlanId?.takeIf(String::isNotBlank) }
             ?.distinct()
-        if (!fromDetails.isNullOrEmpty()) {
-            return fromDetails.singleOrNull()
-        }
-        val fromCache = resolvedProductsByKey.values
-            .filter {
-                it.product.productType == AppActorProductType.Subscription &&
-                    it.product.productId == productId
-            }
-            .mapNotNull { it.product.basePlanId?.takeIf(String::isNotBlank) }
-            .distinct()
-        return fromCache.singleOrNull()
+            ?.singleOrNull()
     }
 
     private fun recordTokenPlans(purchases: List<AppActorStorePurchase>) {

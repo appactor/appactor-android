@@ -603,6 +603,14 @@ internal class AppActorPaymentProcessor(
         return result
     }
 
+    fun beginOsJobDrain() {
+        retryWakeScheduler.beginOsJobDrain()
+    }
+
+    fun endOsJobDrain(reschedule: Boolean, limit: Int = 20) {
+        retryWakeScheduler.endOsJobDrain(reschedule = reschedule, limit = limit)
+    }
+
     suspend fun drainForScheduler(limit: Int = 20): Boolean {
         val drained = pipelineMutex.withLock {
             receiptQueueDrainer.drainAllAssumingLocked(limit)
