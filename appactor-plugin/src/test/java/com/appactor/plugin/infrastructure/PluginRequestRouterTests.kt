@@ -14,8 +14,10 @@ import com.appactor.android.models.AppActorOptions
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorPackageType
 import com.appactor.android.models.AppActorPlatformInfo
+import com.appactor.android.models.AppActorPricingPhase
 import com.appactor.android.models.AppActorProductType
 import com.appactor.android.models.AppActorPurchaseResult
+import com.appactor.android.models.AppActorRecurrenceMode
 import com.appactor.android.models.AppActorStore
 import com.appactor.plugin.AppActorPlugin
 import com.appactor.plugin.encoding.CustomerInfoSurrogate
@@ -750,5 +752,69 @@ class PluginRequestRouterTests {
         } finally {
             unmockkObject(AppActor)
         }
+    }
+
+    @Test
+    fun `package surrogate emits subscription period introductory offer and pricing phases`() {
+        val pkg = AppActorPackage(
+            id = "pkg_trial_monthly",
+            packageType = AppActorPackageType.Monthly,
+            store = AppActorStore.PlayStore,
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+            basePlanId = "monthly001",
+            offerId = "trial7d",
+            localizedPriceString = "$9.99",
+            price = 9.99,
+            currencyCode = "USD",
+            pricingPhases = listOf(
+                AppActorPricingPhase(
+                    billingPeriod = "P7D",
+                    formattedPrice = "$0.00",
+                    priceAmountMicros = 0L,
+                    currencyCode = "USD",
+                    billingCycleCount = 1,
+                    recurrenceMode = AppActorRecurrenceMode.FiniteRecurring,
+                ),
+                AppActorPricingPhase(
+                    billingPeriod = "P1M",
+                    formattedPrice = "$9.99",
+                    priceAmountMicros = 9_990_000L,
+                    currencyCode = "USD",
+                    billingCycleCount = null,
+                    recurrenceMode = AppActorRecurrenceMode.InfiniteRecurring,
+                ),
+            ),
+        )
+        val offerings = AppActorOfferings(
+            current = AppActorOffering(id = "main", packages = listOf(pkg)),
+            all = mapOf("main" to AppActorOffering(id = "main", packages = listOf(pkg))),
+        )
+
+        val encoded = PluginCoder.json.encodeToString(OfferingsSurrogate.serializer(), OfferingsSurrogate(offerings))
+        val pkgJson = PluginCoder.json.parseToJsonElement(encoded).jsonObject
+            .getValue("current").jsonObject
+            .getValue("packages").jsonArray[0].jsonObject
+
+        assertEquals(1, pkgJson.getValue("subscription_period").jsonObject.getValue("value").jsonPrimitive.content.toInt())
+        assertEquals("month", pkgJson.getValue("subscription_period").jsonObject.getValue("unit").jsonPrimitive.content)
+        assertEquals("true", pkgJson.getValue("is_eligible_for_intro_offer").jsonPrimitive.content)
+
+        val intro = pkgJson.getValue("introductory_offer").jsonObject
+        assertEquals("trial7d", intro.getValue("id").jsonPrimitive.content)
+        assertEquals("introductory", intro.getValue("type").jsonPrimitive.content)
+        assertEquals("freeTrial", intro.getValue("payment_mode").jsonPrimitive.content)
+        assertEquals(0.0, intro.getValue("price").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals("$0.00", intro.getValue("localized_price_string").jsonPrimitive.content)
+        assertEquals(7, intro.getValue("period").jsonObject.getValue("value").jsonPrimitive.content.toInt())
+        assertEquals("day", intro.getValue("period").jsonObject.getValue("unit").jsonPrimitive.content)
+        assertEquals(1, intro.getValue("period_count").jsonPrimitive.content.toInt())
+
+        assertEquals(0, pkgJson.getValue("promotional_offers").jsonArray.size)
+        val phases = pkgJson.getValue("pricing_phases").jsonArray
+        assertEquals(2, phases.size)
+        assertEquals("finite_recurring", phases[0].jsonObject.getValue("recurrence_mode").jsonPrimitive.content)
+        assertEquals("free_trial", phases[0].jsonObject.getValue("payment_mode").jsonPrimitive.content)
+        assertEquals("infinite_recurring", phases[1].jsonObject.getValue("recurrence_mode").jsonPrimitive.content)
     }
 }
