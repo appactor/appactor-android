@@ -139,10 +139,9 @@ public object AppActor {
                 override suspend fun syncCurrentPurchases(
                     snapshot: AppActorOperationSnapshot,
                 ): AppActorCustomerInfo? {
-                    return snapshot.runtime.paymentProcessor.syncCurrentPurchases(
+                    return snapshot.runtime.paymentProcessor.syncLifecyclePurchases(
+                        isLaunch = true,
                         appUserIdOverride = snapshot.appUserId,
-                        refreshEntitlementsIfMissing = false,
-                        unfinishedOnly = true,
                     )
                 }
 
@@ -255,6 +254,10 @@ public object AppActor {
 
                 override suspend fun flushPendingAttributes(runtimeState: AppActorRuntimeState) {
                     runtimeState.attributesManager.flushPendingForAllUsers()
+                }
+
+                override suspend fun syncPurchasesOnForeground(runtimeState: AppActorRuntimeState) {
+                    this@AppActor.syncLifecyclePurchasesOnForeground(runtimeState)
                 }
 
                 override suspend fun refreshCustomerInfoIfNeeded(runtimeState: AppActorRuntimeState) {
@@ -1304,6 +1307,25 @@ public object AppActor {
                 appUserId = snapshot.appUserId,
                 key = key,
                 value = value,
+            )
+        }
+    }
+
+    private suspend fun syncLifecyclePurchasesOnForeground(runtimeState: AppActorRuntimeState) {
+        val snapshot = captureOperationSnapshot(
+            resolveAppUserId = true,
+            awaitBootstrapCompletion = false,
+        )
+        if (snapshot.runtime.sessionId != runtimeState.sessionId) return
+        val synced = snapshot.runtime.paymentProcessor.syncLifecyclePurchases(
+            isLaunch = false,
+            appUserIdOverride = snapshot.appUserId,
+        ) ?: return
+        if (persistCustomerInfoIfCurrent(snapshot, synced)) {
+            publishCustomerInfoIfCurrent(
+                snapshot = snapshot,
+                info = synced,
+                source = AppActorDiagnosticsDataSource.Network,
             )
         }
     }

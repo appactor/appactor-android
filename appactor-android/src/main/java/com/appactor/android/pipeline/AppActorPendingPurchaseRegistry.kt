@@ -105,6 +105,13 @@ internal class AppActorPendingPurchaseRegistry(
      * present (zero samples when the token is absent). When the entry is absent or
      * expired, removes it, persists, and returns null.
      */
+    fun hasPendingEntryForUser(purchaseToken: String, appUserId: String): Boolean {
+        val rawEntry = pendingPurchaseTokens[purchaseToken] ?: return false
+        val entry = PendingPurchaseEntry.parse(rawEntry) ?: return false
+        if (dateProviderMillis() - entry.recordedAtMillis > PENDING_EXPIRY_MILLIS) return false
+        return entry.appUserId == null || entry.appUserId == appUserId
+    }
+
     fun takePendingEntryIfValid(purchaseToken: String): Pair<PendingPurchaseEntry, Long>? {
         val rawEntry = pendingPurchaseTokens[purchaseToken] ?: return null
         val entry = PendingPurchaseEntry.parse(rawEntry)

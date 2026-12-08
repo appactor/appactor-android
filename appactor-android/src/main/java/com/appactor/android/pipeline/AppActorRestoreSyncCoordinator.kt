@@ -18,6 +18,7 @@ import com.appactor.android.models.AppActorIso8601
 import com.appactor.android.models.AppActorProductType
 import com.appactor.android.models.appActorGoogleObfuscatedAccountId
 import com.appactor.android.storage.AppActorIdentityStore
+import com.appactor.android.storage.AppActorPlaySnapshotStore
 import com.appactor.android.storage.AppActorReceiptQueueItem
 import com.appactor.android.storage.AppActorReceiptQueuePhase
 import com.appactor.android.storage.AppActorReceiptQueueStore
@@ -82,7 +83,20 @@ internal class AppActorRestoreSyncCoordinator(
         sourceIntent: String,
     ) -> AppActorReceiptQueueItem,
     private val queueItemForIncomingPurchase: (AppActorReceiptQueueItem) -> AppActorReceiptQueueItem,
+    private val playSnapshotStore: AppActorPlaySnapshotStore? = null,
+    private val hasPendingEntryForUser: (purchaseToken: String, appUserId: String) -> Boolean = { _, _ -> false },
 ) {
+
+    internal enum class LifecycleSyncTrigger {
+        Launch,
+        Foreground,
+    }
+
+    @Volatile
+    private var lastLifecycleSyncAtMillis: Long = 0L
+
+    @Volatile
+    private var lastLifecycleSyncUserId: String? = null
 
     internal data class CurrentPurchasesSyncMetadata(
         val sourceIntent: String,
@@ -280,6 +294,226 @@ internal class AppActorRestoreSyncCoordinator(
         return latestCustomer
     }
 
+    suspend fun syncLifecyclePurchasesAssumingLocked(
+        limit: Int = 20,
+        appUserIdOverride: String? = null,
+        trigger: LifecycleSyncTrigger,
+    ): AppActorCustomerInfo? {
+        val initialAppUserId = appUserIdOverride
+            ?.takeIf { it.isNotBlank() }
+            ?: identityStore.currentAppUserId
+            ?: identityStore.ensureAppUserId()
+        val now = dateProviderMillis()
+        if (trigger == LifecycleSyncTrigger.Foreground &&
+            lastLifecycleSyncUserId == initialAppUserId &&
+            (now - lastLifecycleSyncAtMillis) in 0L until FOREGROUND_SYNC_COOLDOWN_MS
+        ) {
+            return null
+        }
+
+        val activePurchases = storeAdapter.queryActivePurchases()
+        lastLifecycleSyncAtMillis = dateProviderMillis()
+        lastLifecycleSyncUserId = initialAppUserId
+
+        val productEntitlements = ensureProductEntitlements(false)
+        var latestCustomer: AppActorCustomerInfo? = null
+        fun report(customerInfo: AppActorCustomerInfo?) {
+            if (customerInfo != null && customerInfo.appUserId == identityStore.currentAppUserId) {
+                latestCustomer = customerInfo
+            }
+        }
+
+        val snapshotStore = playSnapshotStore
+        val previousSnapshot = snapshotStore?.loadSnapshot(initialAppUserId)
+        val previousEntries = previousSnapshot?.entries.orEmpty()
+        val allowedObfuscatedIds = allowedObfuscatedAccountIds(initialAppUserId)
+
+        val (revivableItems, queuedItems) = queueStore.snapshot().partition { it.isRecoverableDeadLetter }
+        val otherUserQueuedTokens = queuedItems
+            .filter { it.appUserId != initialAppUserId }
+            .mapTo(HashSet()) { it.purchaseToken }
+        val revivablePurchaseTokens = revivableItems.mapTo(HashSet()) { it.purchaseToken }
+
+        val eligiblePurchases = activePurchases
+            .map { normalizePurchaseForPosting(it) }
+            .filter { purchase ->
+                if (purchase.purchaseToken in otherUserQueuedTokens) return@filter false
+                !purchase.isAcknowledged ||
+                    hasPendingEntryForUser(purchase.purchaseToken, initialAppUserId) ||
+                    purchase.purchaseToken in revivablePurchaseTokens ||
+                    purchase.purchaseToken in previousEntries ||
+                    (purchase.obfuscatedAccountId?.takeIf(String::isNotBlank) in allowedObfuscatedIds)
+            }
+
+        val individuallyProcessed = mutableListOf<AppActorStorePurchase>()
+        val batchEligible = mutableListOf<AppActorStorePurchase>()
+
+        eligiblePurchases.forEach { normalized ->
+            val pendingUpdateContext = consumePendingPurchaseUpdateContext(normalized)
+            if (pendingUpdateContext != null) {
+                val pendingAppUserId = pendingUpdateContext.appUserId?.takeIf { it.isNotBlank() } ?: initialAppUserId
+                val customerInfo = enqueueAndProcess(
+                    normalized,
+                    productEntitlements,
+                    pendingAppUserId,
+                    pendingUpdateContext.sourceIntent,
+                    pendingUpdateContext.clientPurchaseContext,
+                ).finishedCustomerInfo
+                if (customerInfo != null) {
+                    if (pendingAppUserId == initialAppUserId) {
+                        individuallyProcessed += normalized
+                    }
+                    report(customerInfo)
+                    report(
+                        resolveDeferredPurchaseCallbackIfNeeded(
+                            normalized.purchaseToken,
+                            pendingAppUserId,
+                            customerInfo,
+                            identityStore.isCurrentUsersPurchase(pendingAppUserId),
+                        )
+                    )
+                }
+                return@forEach
+            }
+            if (normalized.productType == AppActorProductType.Unknown ||
+                normalized.purchaseToken in revivablePurchaseTokens
+            ) {
+                val outcome = enqueueAndProcess(
+                    normalized,
+                    productEntitlements,
+                    initialAppUserId,
+                    SOURCE_INTENT_SYNC,
+                    CurrentPurchasesSyncMetadata.foregroundSync().clientPurchaseContext(dateProviderMillis()),
+                )
+                if (outcome is ProcessingOutcome.Success || outcome is ProcessingOutcome.AlreadyPosted) {
+                    individuallyProcessed += normalized
+                }
+                report(outcome.finishedCustomerInfo)
+            } else {
+                batchEligible += normalized
+            }
+        }
+
+        val currentTokens = (individuallyProcessed + batchEligible).mapTo(HashSet()) { it.purchaseToken }
+        val vanishedSubExists = previousEntries.values.any { previous ->
+            previous.productType == AppActorProductType.Subscription.wireValue &&
+                previous.purchaseToken !in currentTokens
+        }
+        val changedOrNewBatch = batchEligible.filter { purchase ->
+            val previous = previousEntries[purchase.purchaseToken]
+            !purchase.isAcknowledged ||
+                previous == null ||
+                previous.orderId != purchase.orderId ||
+                previous.isAutoRenewing != purchase.isAutoRenewing ||
+                (purchase.basePlanId != null && previous.basePlanId != purchase.basePlanId)
+        }
+
+        if (vanishedSubExists || changedOrNewBatch.isNotEmpty()) {
+            val purchasesToSync = if (vanishedSubExists) batchEligible else changedOrNewBatch
+            val syncMetadata = CurrentPurchasesSyncMetadata.foregroundSync()
+            var syncAppUserId = initialAppUserId
+            var allChunksSucceeded = true
+            val chunks = if (purchasesToSync.isEmpty()) {
+                listOf(emptyList())
+            } else {
+                purchasesToSync.chunked(MAX_PURCHASES_PER_REQUEST)
+            }
+            chunks.forEachIndexed { index, chunk ->
+                try {
+                    val syncContext = syncMetadata.clientPurchaseContext(dateProviderMillis())
+                    val response = backendClient.postGoogleSync(
+                        AppActorGoogleSyncRequestDTO(
+                            appUserId = syncAppUserId,
+                            obfuscatedAccountId = appActorGoogleObfuscatedAccountId(syncAppUserId),
+                            obfuscatedProfileId = null,
+                            sourceIntent = syncMetadata.sourceIntent,
+                            source = syncMetadata.source,
+                            observedAt = isoNow(),
+                            clientPurchaseAttemptStartedAt = syncContext.clientPurchaseAttemptStartedAt,
+                            clientObservedAt = syncContext.clientObservedAt,
+                            clientDeliverySource = syncContext.clientDeliverySource.wireValue,
+                            clientPurchaseAttemptId = syncContext.clientPurchaseAttemptId,
+                            sdkOriginated = syncContext.sdkOriginated,
+                            sdkVersion = syncContext.sdkVersion,
+                            authoritativeSnapshot = if (vanishedSubExists && index == 0) true else null,
+                            purchases = chunk.map { it.toRestorePurchaseDTO() },
+                        )
+                    )
+                    val body = requireNotNull(response.body) { "Google sync response body was null." }
+                    val resolvedAppUserId = adoptResolvedAppUserId(
+                        requestedAppUserId = syncAppUserId,
+                        resolvedAppUserId = body.appUserId,
+                    )
+                    syncAppUserId = resolvedAppUserId
+                    customerManager.seedEnvelope(
+                        appUserId = resolvedAppUserId,
+                        envelope = AppActorCustomerEnvelopeDTO(
+                            requestId = body.requestId,
+                            appUserId = resolvedAppUserId,
+                            customer = body.customer,
+                        ),
+                        eTag = null,
+                        verified = response.signatureVerified,
+                    )
+                    if (chunk.isNotEmpty()) {
+                        val successfulPurchaseKeys = successfulBatchPurchaseKeys(
+                            purchases = chunk,
+                            successCount = body.syncedCount,
+                            results = body.results,
+                        )
+                        finalizeRestoredActivePurchases(
+                            purchases = chunk.filter { purchase ->
+                                successfulPurchaseKeys.contains(batchPurchaseKey(purchase))
+                            },
+                            appUserId = resolvedAppUserId,
+                        )
+                        enqueueFailedBatchPurchases(
+                            chunk,
+                            successfulPurchaseKeys,
+                            productEntitlements,
+                            resolvedAppUserId,
+                            syncMetadata.sourceIntent,
+                            syncContext,
+                        )
+                    }
+                    report(customerManager.cachedInfo(resolvedAppUserId))
+                } catch (throwable: Throwable) {
+                    if (throwable is CancellationException) throw throwable
+                    allChunksSucceeded = false
+                    chunk.forEach { purchase ->
+                        report(
+                            enqueueAndProcess(
+                                purchase,
+                                productEntitlements,
+                                syncAppUserId,
+                                syncMetadata.sourceIntent,
+                                syncMetadata.clientPurchaseContext(dateProviderMillis()),
+                            ).finishedCustomerInfo
+                        )
+                    }
+                }
+            }
+            if (allChunksSucceeded && snapshotStore != null) {
+                val syncedPurchases = individuallyProcessed + batchEligible
+                snapshotStore.saveSnapshot(syncAppUserId, syncedPurchases)
+                lastLifecycleSyncUserId = syncAppUserId
+            }
+        } else if (individuallyProcessed.isNotEmpty() && snapshotStore != null) {
+            snapshotStore.saveSnapshot(initialAppUserId, individuallyProcessed + batchEligible)
+        }
+
+        report(receiptQueueDrainer.drainAllAssumingLocked(limit))
+        return latestCustomer
+    }
+
+    private fun allowedObfuscatedAccountIds(appUserId: String): Set<String> {
+        val folded = identityStore.foldedAppUser?.takeIf { it.into == appUserId }?.anonymousId
+        return setOfNotNull(
+            appActorGoogleObfuscatedAccountId(appUserId),
+            folded?.let(::appActorGoogleObfuscatedAccountId),
+        )
+    }
+
     suspend fun restorePurchasesAssumingLocked(
         maxPurchases: Int = 500,
         appUserIdOverride: String? = null,
@@ -377,6 +611,7 @@ internal class AppActorRestoreSyncCoordinator(
                     purchases = successfullyRestoredActivePurchases,
                     appUserId = resolvedAppUserId,
                 )
+                playSnapshotStore?.mergePurchases(resolvedAppUserId, successfullyRestoredActivePurchases)
                 enqueueFailedBatchPurchases(
                     activeCandidates,
                     successfulPurchaseKeys,
@@ -684,6 +919,7 @@ internal class AppActorRestoreSyncCoordinator(
     private companion object {
         // GOOGLE_SYNC_MAX_PURCHASES_PER_REQUEST on the backend; a larger restore or sync gets a 400.
         const val MAX_PURCHASES_PER_REQUEST = 20
+        const val FOREGROUND_SYNC_COOLDOWN_MS = 60_000L
         const val SOURCE_INTENT_RESTORE = "restore"
         const val SOURCE_INTENT_SYNC = "sync"
     }
