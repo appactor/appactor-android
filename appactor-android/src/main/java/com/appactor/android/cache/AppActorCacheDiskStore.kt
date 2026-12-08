@@ -108,6 +108,7 @@ internal class AppActorCacheDiskStore(
         val updated = entry.copy(
             eTag = rotatedETag ?: entry.eTag,
             cachedAtMillis = dateProviderMillis(),
+            freshnessReset = false,
         )
         saveUnlocked(updated, resource)
         return updated
@@ -117,7 +118,8 @@ internal class AppActorCacheDiskStore(
         val file = fileFor(resource)
         if (!file.exists()) return
         val entry = decodeAndVerify(file, expectedResourceKey = resource.cacheKey) ?: return
-        val stale = entry.copy(cachedAtMillis = 0L)
+        // Mark stale without resetting cachedAtMillis so offline grace window and cachedInfo remain intact.
+        val stale = entry.copy(freshnessReset = true)
         saveUnlocked(stale, resource)
     }
 
@@ -198,6 +200,9 @@ internal class AppActorCacheDiskStore(
                 append(entry.cachedAtMillis).append('\n')
                 append(entry.responseVerified).append('\n')
                 append(entry.verificationStatus?.name.orEmpty())
+                if (entry.freshnessReset) {
+                    append('\n').append("freshnessReset=true")
+                }
             }
             Base64.getEncoder().encodeToString(mac.doFinal(canonical.toByteArray(Charsets.UTF_8)))
         }.onFailure {

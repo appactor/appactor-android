@@ -21,7 +21,7 @@ public data class AppActorOfferings(
      * ```
      */
     public fun getOffering(offeringKey: String): AppActorOffering? =
-        all[offeringKey] ?: all.values.firstOrNull { it.id == offeringKey }
+        all[offeringKey] ?: all.values.firstOrNull { it.offeringKey == offeringKey || it.id == offeringKey }
 
     /** `offerings["onboarding"]` — same as [getOffering]. */
     public operator fun get(offeringKey: String): AppActorOffering? = getOffering(offeringKey)

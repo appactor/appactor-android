@@ -61,6 +61,7 @@ internal class AppActorETagManager(
             eTag = entry.eTag,
             cachedAtMillis = entry.cachedAtMillis,
             verification = entry.resolvedStatus,
+            freshnessReset = entry.freshnessReset,
         )
     }
 
@@ -78,6 +79,7 @@ internal class AppActorETagManager(
             eTag = entry.eTag,
             cachedAtMillis = entry.cachedAtMillis,
             verification = entry.resolvedStatus,
+            freshnessReset = entry.freshnessReset,
         )
     }
 
@@ -86,7 +88,7 @@ internal class AppActorETagManager(
         ttlMillis: Long,
     ): Boolean {
         val entry = diskStore.load(resource) ?: return false
-        if (entry.payload.isBlank()) return false
+        if (entry.freshnessReset || entry.payload.isBlank()) return false
         if (responseVerificationEnabled && entry.resolvedStatus == AppActorVerificationResult.Failed) {
             return false
         }

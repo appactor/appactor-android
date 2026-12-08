@@ -488,7 +488,7 @@ public object AppActor {
     }
 
     internal suspend fun identify(): AppActorCustomerInfo {
-        awaitStartupBeforeTransition()
+        cancelStartupBeforeTransition()
         val (info, callback) = transitionMutex.withLock {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
@@ -507,7 +507,7 @@ public object AppActor {
     }
 
     public suspend fun logIn(newAppUserId: String): AppActorCustomerInfo {
-        awaitStartupBeforeTransition()
+        cancelStartupBeforeTransition()
         val (info, callbacks, profileContextTarget) = lockedTransition("Failed to log in.") {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
@@ -567,7 +567,7 @@ public object AppActor {
     }
 
     public suspend fun logOut(): Boolean {
-        awaitStartupBeforeTransition()
+        cancelStartupBeforeTransition()
         val (callbacks, profileContextTarget) = transitionMutex.withLock {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
@@ -1451,9 +1451,13 @@ public object AppActor {
 
     private fun currentRuntimeSnapshot(): AppActorRuntimeState? = synchronized(this) { runtime }
 
-    private suspend fun awaitStartupBeforeTransition() {
+    internal suspend fun awaitBootstrapForTests() {
         val currentRuntime = currentRuntimeSnapshot() ?: return
         awaitStartupIfNeeded(currentRuntime)
+    }
+
+    private fun cancelStartupBeforeTransition() {
+        currentRuntimeSnapshot()?.bootstrapCompletionJob?.cancel()
     }
 
     private suspend fun captureOperationSnapshot(

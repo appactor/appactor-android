@@ -198,6 +198,11 @@ internal class AppActorOfferingsManager(
 
     fun lastLoadSource(): AppActorDiagnosticsDataSource? = lastLoadSource
 
+    internal suspend fun awaitInFlightForTests() {
+        val current = stateMutex.withLock { inFlight } ?: return
+        runCatching { current.await() }
+    }
+
     fun setBackground(isBackground: Boolean) {
         this.isBackground = isBackground
     }

@@ -514,6 +514,9 @@ internal class AppActorRestoreSyncCoordinator(
                 val syncedPurchases = individuallyProcessed + batchEligible
                 snapshotStore.saveSnapshot(syncAppUserId, syncedPurchases)
                 lastLifecycleSyncUserId = syncAppUserId
+                lastLifecycleSyncAtMillis = dateProviderMillis()
+            } else if (!allChunksSucceeded) {
+                lastLifecycleSyncAtMillis = 0L
             }
         } else if (individuallyProcessed.isNotEmpty() && snapshotStore != null) {
             snapshotStore.saveSnapshot(initialAppUserId, individuallyProcessed + batchEligible)

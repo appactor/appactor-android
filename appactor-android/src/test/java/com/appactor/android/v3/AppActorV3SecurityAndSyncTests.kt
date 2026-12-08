@@ -189,6 +189,7 @@ class AppActorV3SecurityAndSyncTests {
             requestBinding = null,
             statusCode = 200,
             httpDateHeader = "Sun, 15 Jun 2025 15:06:40 GMT",
+            v1PublicKey = keyPair.publicKey,
         )
 
         assertEquals(AppActorResponseSignatureVerifier.VerificationResult.Success, result)
@@ -514,6 +515,7 @@ class AppActorV3SecurityAndSyncTests {
                     lookupKey = "monthly",
                     products = listOf(
                         AppActorProductReferenceDTO(
+                            store = "play_store",
                             productId = "com.appactor.pro.monthly",
                             basePlanId = "monthly001",
                         )
@@ -533,6 +535,7 @@ class AppActorV3SecurityAndSyncTests {
                     lookupKey = "annual",
                     products = listOf(
                         AppActorProductReferenceDTO(
+                            store = "play_store",
                             productId = "com.appactor.pro.annual",
                             basePlanId = "annual001",
                         )

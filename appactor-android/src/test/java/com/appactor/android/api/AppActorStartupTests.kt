@@ -100,11 +100,13 @@ class AppActorStartupTests {
 
             assertTrue(AppActor.isAnonymous)
             assertTrue(AppActor.appUserId?.startsWith("appactor-anon-") == true)
-            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
-            assertEquals(AppActor.appUserId, requestedCustomerUserId.get())
             assertEquals(fakeStoreAdapter.storefront, AppActor.getStorefront())
             assertEquals(fakeStoreAdapter.capabilities, AppActor.getStoreCapabilities())
             assertTrue(AppActor.canMakePurchases(setOf(AppActorStoreCapability.Purchases)))
+
+            AppActor.awaitBootstrapForTests()
+            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
+            assertEquals(AppActor.appUserId, requestedCustomerUserId.get())
         }
     }
 
@@ -162,7 +164,7 @@ class AppActorStartupTests {
             configureError.get()?.let { throw AssertionError("configure failed", it) }
 
             assertEquals("user_android_123", AppActor.appUserId)
-            assertEquals(AppActor.customerInfo.appUserId, AppActor.appUserId)
+            assertNull(AppActor.customerInfo.appUserId)
             assertNull(AppActor.cachedOfferings)
 
             releaseQuery.countDown()
@@ -171,6 +173,8 @@ class AppActorStartupTests {
                     kotlinx.coroutines.delay(10)
                 }
             }
+            AppActor.awaitBootstrapForTests()
+            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
         }
     }
 
@@ -233,7 +237,7 @@ class AppActorStartupTests {
             configureError.get()?.let { throw AssertionError("configure failed", it) }
 
             assertEquals("user_android_123", AppActor.appUserId)
-            assertEquals(AppActor.customerInfo.appUserId, AppActor.appUserId)
+            assertNull(AppActor.customerInfo.appUserId)
             assertNull(AppActor.cachedOfferings)
 
             releaseOfferings.countDown()
@@ -242,6 +246,8 @@ class AppActorStartupTests {
                     kotlinx.coroutines.delay(10)
                 }
             }
+            AppActor.awaitBootstrapForTests()
+            assertEquals(AppActor.appUserId, AppActor.customerInfo.appUserId)
         }
     }
 
@@ -356,9 +362,9 @@ class AppActorStartupTests {
                     options = testOptionsForLocalBackend(),
                 )
             )
+            assertTrue(awaitMainThreadCallback(callbackLatch))
         }
 
-        assertTrue(awaitMainThreadCallback(callbackLatch))
         assertTrue(deliveredUserIds.contains("user_reset_b"))
     }
 

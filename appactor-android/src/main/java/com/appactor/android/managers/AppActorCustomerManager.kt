@@ -241,7 +241,7 @@ internal class AppActorCustomerManager(
 
     fun isCustomerCacheFresh(appUserId: String): Boolean {
         val cached = cacheStore.load(appUserId) ?: return false
-        return isCacheFresh(cached.cachedAtMillis)
+        return !cached.freshnessReset && isCacheFresh(cached.cachedAtMillis)
     }
 
     suspend fun activeEntitlementKeysOffline(appUserId: String): Set<String> {

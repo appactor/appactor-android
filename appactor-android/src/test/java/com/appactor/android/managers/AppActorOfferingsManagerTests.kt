@@ -576,7 +576,7 @@ class AppActorOfferingsManagerTests {
     @Test
     fun `get offerings does not hide non transient backend errors behind cache fallback`() = runBlocking {
         val dto = fixtureOfferings()
-        val cacheStore = offeringsCacheStore("offerings-no-fallback")
+        val cacheStore = offeringsCacheStore("offerings-no-fallback", now = { 0L })
         cacheStore.save(
             payload = AppActorBackendJson.instance.encodeToString(dto),
             eTag = "\"etag_123\"",
@@ -644,17 +644,18 @@ class AppActorOfferingsManagerTests {
                 preferredLocales = listOf("en-US"),
             )
             val mockClient = mockk<AppActorBackendClient>(relaxed = true)
+            coEvery { mockClient.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
             val manager = AppActorOfferingsManager(
                 backendClient = mockClient,
                 cacheStore = cacheStore,
                 offlineProductCatalogStore = offlineProductCatalogStore("offerings-cache-only-locale-mismatch"),
-                storeAdapter = mockk(relaxed = true),
+                storeAdapter = pricedStoreAdapter(),
             )
 
             Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            assertNull(cacheStore.loadLocaleCompatible(listOf("tr-TR")))
             val refreshed = manager.getOfferings()
 
-            assertNull(manager.cached()?.let { null })
             assertEquals("off_main_android", refreshed.current?.id)
             coVerify(exactly = 1) { mockClient.getOfferings(null) }
         } finally {
@@ -1190,9 +1191,13 @@ class AppActorOfferingsManagerTests {
         assertEquals("Main", manager.getOfferings().current?.displayName)
 
         now += 6 * 60 * 1_000
-        // The new payload and its ETag are on disk, but enriching it fails.
-        assertNotNull(runCatching { manager.getOfferings() }.exceptionOrNull())
+        // The new payload and its ETag are on disk, but enriching it fails in the background refresh.
+        assertEquals("Main", manager.getOfferings().current?.displayName)
+        manager.awaitInFlightForTests()
 
+        // Next call confirms E2 with a 304 and enriches the Updated payload stored on disk.
+        manager.getOfferings()
+        manager.awaitInFlightForTests()
         assertEquals("Updated", manager.getOfferings().current?.displayName)
     }
 
@@ -1468,14 +1473,18 @@ class AppActorOfferingsManagerTests {
         )
     }
 
-    private fun offeringsCacheStore(name: String): AppActorOfferingsCacheStore {
+    private fun offeringsCacheStore(
+        name: String,
+        now: () -> Long = { System.currentTimeMillis() },
+    ): AppActorOfferingsCacheStore {
         val directory = File(context.cacheDir, "tests/$name-${UUID.randomUUID()}")
         directory.mkdirs()
-        val diskStore = AppActorCacheDiskStore(context, directory)
+        val diskStore = AppActorCacheDiskStore(context, directory, dateProviderMillis = now)
         return AppActorOfferingsCacheStore(
             AppActorETagManager(
                 diskStore = diskStore,
                 responseVerificationEnabled = false,
+                dateProviderMillis = now,
             )
         )
     }

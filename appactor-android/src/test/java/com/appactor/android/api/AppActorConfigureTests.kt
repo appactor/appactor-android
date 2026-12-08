@@ -178,6 +178,7 @@ class AppActorConfigureTests {
                         ),
                     )
                 )
+                AppActor.awaitBootstrapForTests()
             }
         } finally {
             Locale.setDefault(previousLocale)
@@ -229,6 +230,7 @@ class AppActorConfigureTests {
                         options = testOptionsForLocalBackend(),
                     )
                 )
+                AppActor.awaitBootstrapForTests()
             }
         } finally {
             Locale.setDefault(previousLocale)

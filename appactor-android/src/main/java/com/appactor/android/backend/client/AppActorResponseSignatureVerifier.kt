@@ -70,9 +70,9 @@ internal object AppActorResponseSignatureVerifier {
         requestBinding: String?,
         statusCode: Int? = null,
         httpDateHeader: String? = null,
+        v1PublicKey: ByteArray? = decodeBase64(v1PublicKeyBase64),
+        rootPublicKey: ByteArray? = decodeBase64(rootPublicKeyBase64),
     ): VerificationResult {
-        val v1Key = decodeBase64(v1PublicKeyBase64)
-        val rootKey = decodeBase64(rootPublicKeyBase64)
         val nowEpochSeconds = AppActorClock.currentEpochSeconds()
         val result = verify(
             headers = headers,
@@ -81,8 +81,8 @@ internal object AppActorResponseSignatureVerifier {
             apiKey = apiKey,
             requestPath = requestPath,
             eTag = eTag,
-            v1PublicKey = v1Key,
-            rootPublicKey = rootKey,
+            v1PublicKey = v1PublicKey,
+            rootPublicKey = rootPublicKey,
             nowEpochSeconds = nowEpochSeconds,
             requestBinding = requestBinding,
             statusCode = statusCode,
@@ -113,8 +113,8 @@ internal object AppActorResponseSignatureVerifier {
             apiKey = apiKey,
             requestPath = requestPath,
             eTag = eTag,
-            v1PublicKey = v1Key,
-            rootPublicKey = rootKey,
+            v1PublicKey = v1PublicKey,
+            rootPublicKey = rootPublicKey,
             nowEpochSeconds = requireNotNull(httpDateEpochSeconds),
             requestBinding = requestBinding,
             statusCode = statusCode,

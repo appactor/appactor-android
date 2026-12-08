@@ -404,6 +404,7 @@ class AppActorIdentityTransitionTests {
                     options = testOptionsForLocalBackend(),
                 )
             )
+            AppActor.awaitBootstrapForTests()
             AppActor.onCustomerInfoChanged = { info ->
                 info.appUserId?.let(publishedAppUserIds::add)
             }

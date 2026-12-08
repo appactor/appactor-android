@@ -153,6 +153,7 @@ class AppActorSessionIsolationTests {
             }
         }.use { backend ->
             AppActor.configure(configuration(backend, appUserId = null))
+            AppActor.awaitBootstrapForTests()
         }
 
         assertEquals(listOf("user_signed_out"), postedAppUserIds)

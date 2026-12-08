@@ -11,6 +11,7 @@ internal data class AppActorCacheEntry(
     // Legacy field — kept only for deserializing cache entries written before verificationStatus existed.
     val responseVerified: Boolean,
     val verificationStatus: AppActorVerificationResult? = null,
+    val freshnessReset: Boolean = false,
 ) {
     // Legacy entries lack verificationStatus: treat responseVerified=false as Failed (untrusted)
     // rather than NotRequested, because those entries were written when verification was enabled
@@ -26,4 +27,5 @@ internal data class AppActorCachedValue(
     val eTag: String?,
     val cachedAtMillis: Long,
     val verification: AppActorVerificationResult = AppActorVerificationResult.NotRequested,
+    val freshnessReset: Boolean = false,
 )
