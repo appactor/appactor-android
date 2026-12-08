@@ -24,6 +24,7 @@ import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorEnvironment
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.models.AppActorProductType
+import com.appactor.android.models.appActorGoogleObfuscatedAccountId
 import com.appactor.android.storage.AppActorIdentityStore
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -206,6 +207,7 @@ class AppActorCustomerManagerTests {
                 offerId = "intro7d",
                 isAcknowledged = true,
                 isAutoRenewing = true,
+                obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_android_123"),
             )
         )
         val manager = createCustomerManager(mockClient, mockStoreAdapter)

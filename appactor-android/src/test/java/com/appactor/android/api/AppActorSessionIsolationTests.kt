@@ -6,9 +6,6 @@ import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
 import com.appactor.android.internal.runtime.runtimeTestPurchase
-import com.appactor.android.models.AppActorBridgeError
-import com.appactor.android.models.AppActorBridgeErrorCallback
-import com.appactor.android.models.AppActorCompletionCallback
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
@@ -47,23 +44,14 @@ class AppActorSessionIsolationTests {
     }
 
     @Test
-    fun `bridge reset on a configured sdk wipes the identity and completes`() = runBlocking {
+    fun `reset on a configured sdk wipes the identity and completes`() = runBlocking {
         stubBackend().use { backend ->
             AppActor.configure(configuration(backend, appUserId = "user_bridge_reset"))
         }
-        val completed = CountDownLatch(1)
-        val error = AtomicReference<AppActorBridgeError?>()
 
-        AppActorBridge.reset(
-            onComplete = AppActorCompletionCallback { completed.countDown() },
-            onError = AppActorBridgeErrorCallback { bridgeError ->
-                error.set(bridgeError)
-                completed.countDown()
-            },
-        )
+        AppActor.reset()
 
-        assertTrue(awaitMainThreadCallback(completed))
-        assertNull(error.get())
+        assertNull(AppActor.appUserId)
         assertNull(identityPreferences().getString("appactor_billing_app_user_id", null))
     }
 

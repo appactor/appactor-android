@@ -17,6 +17,7 @@ import com.appactor.android.cache.AppActorETagManager
 import com.appactor.android.cache.AppActorOfflineProductCatalogStore
 import com.appactor.android.cache.AppActorOfferingsCacheStore
 import com.appactor.android.models.AppActorProductType
+import com.appactor.android.models.appActorGoogleObfuscatedAccountId
 import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
@@ -44,6 +45,7 @@ class AppActorOfflineEntitlementManagerTests {
             purchaseTimeMillis = 1_710_000_000_000,
             purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Purchased,
             basePlanId = "monthly001",
+            obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_android_123"),
         )
         val seedStoreAdapter = createMockStoreAdapter(activePurchases = listOf(activePurchase))
         val offeringsManager = createOfferingsManager(storeAdapter = seedStoreAdapter)
@@ -70,6 +72,7 @@ class AppActorOfflineEntitlementManagerTests {
             purchaseTimeMillis = 1_710_000_000_000,
             purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Purchased,
             basePlanId = "monthly001",
+            obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_android_123"),
         )
         val pending = purchased.copy(
             purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Pending,
@@ -125,6 +128,7 @@ class AppActorOfflineEntitlementManagerTests {
             purchaseTimeMillis = 1_710_000_000_000,
             purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Purchased,
             basePlanId = null,
+            obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_android_123"),
         )
         val seedStoreAdapter = createMockStoreAdapter(activePurchases = listOf(consumablePurchase))
         val offeringsManager = createOfferingsManager(storeAdapter = seedStoreAdapter)
@@ -178,6 +182,55 @@ class AppActorOfflineEntitlementManagerTests {
         val keys = manager.activeEntitlementKeysOffline("user_android_123")
 
         assertTrue(keys.isEmpty())
+    }
+
+    @Test
+    fun `offline manager isolates purchases across users on same device`() = runBlocking {
+        val purchaseForUserA = AppActorStorePurchase(
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+            purchaseToken = "token_user_a",
+            orderId = "GPA.A",
+            purchaseTimeMillis = 1_710_000_000_000,
+            purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Purchased,
+            basePlanId = "monthly001",
+            obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_A"),
+        )
+        val offeringsManager = createOfferingsManager(storeAdapter = createMockStoreAdapter(activePurchases = listOf(purchaseForUserA)))
+        val manager = AppActorOfflineEntitlementManager(
+            customerCacheStore = createCustomerCacheStore(),
+            offlineProductCatalogStore = createOfflineProductCatalogStore(),
+            offeringsManager = offeringsManager,
+            storeAdapter = createMockStoreAdapter(activePurchases = listOf(purchaseForUserA)),
+        )
+
+        assertEquals(setOf("premium"), manager.activeEntitlementKeysOffline("user_A"))
+        assertTrue(manager.activeEntitlementKeysOffline("user_B").isEmpty())
+    }
+
+    @Test
+    fun `offline manager rejects cached customer when device clock rolls backwards`() = runBlocking {
+        val now = System.currentTimeMillis()
+        val offeringsManager = createOfferingsManager()
+        val customerCacheStore = createCustomerCacheStore()
+        customerCacheStore.save(
+            appUserId = "user_android_123",
+            payload = AppActorBackendJson.instance.encodeToString(
+                fixtureCustomer("fixtures/backend/customer_android_active.json")
+            ),
+            eTag = "\"etag_customer\"",
+            verified = true,
+        )
+        val persistedCachedAt = requireNotNull(customerCacheStore.load("user_android_123")).cachedAtMillis
+        val manager = AppActorOfflineEntitlementManager(
+            customerCacheStore = customerCacheStore,
+            offlineProductCatalogStore = createOfflineProductCatalogStore(),
+            offeringsManager = offeringsManager,
+            storeAdapter = createMockStoreAdapter(),
+            dateProviderMillis = { persistedCachedAt - 10 * 60 * 1_000L },
+        )
+
+        assertTrue(manager.activeEntitlementKeysOffline("user_android_123").isEmpty())
     }
 
     private fun createMockStoreAdapter(

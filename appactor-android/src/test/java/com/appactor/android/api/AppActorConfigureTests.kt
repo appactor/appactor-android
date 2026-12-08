@@ -405,6 +405,7 @@ class AppActorConfigureTests {
         assertTrue(AppActorAtomicJsonReceiptQueueStore(context).snapshot().isEmpty())
         assertTrue(AppActorAtomicJsonPostedLedgerStore(context).snapshot().isEmpty())
         assertFalse(File(context.cacheDir, "appactor/http-cache").exists())
+        assertFalse(File(context.noBackupFilesDir, "appactor/http-cache").exists())
     }
 
     @Test

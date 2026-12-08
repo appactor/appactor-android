@@ -426,7 +426,8 @@ class AppActorPaymentProcessorTests {
 
         val result = dependencies.processor.purchase(Activity(), monthlyPackage())
 
-        assertTrue((result as AppActorPurchaseResult.Success).customerInfo.isComputedOffline)
+        val queuedResult = result as AppActorPurchaseResult.Queued
+        assertTrue(queuedResult.customerInfo?.isComputedOffline == true)
         val queued = dependencies.queueStore.snapshot().single()
         assertEquals(com.appactor.android.storage.AppActorReceiptQueuePhase.NeedsPost, queued.phase)
         assertTrue(dependencies.acknowledgedTokens.isEmpty())

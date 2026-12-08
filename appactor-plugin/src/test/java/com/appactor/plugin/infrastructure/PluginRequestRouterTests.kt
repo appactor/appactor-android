@@ -10,7 +10,6 @@ import com.appactor.android.models.AppActorCustomerInfo
 import com.appactor.android.models.AppActorLogLevel
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
-import com.appactor.android.models.AppActorOfferingsFetchPolicy
 import com.appactor.android.models.AppActorOptions
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorPackageType
@@ -281,19 +280,19 @@ class PluginRequestRouterTests {
     }
 
     @Test
-    fun `get offerings accepts canonical fetch policy wire values`() = runBlocking {
+    fun `get offerings accepts force refresh flag`() = runBlocking {
         mockkObject(AppActor)
         try {
             coEvery { AppActor.offerings(any()) } returns AppActorOfferings()
 
             val result = PluginRequestRouter.route(
                 "get_offerings",
-                """{"fetch_policy":"cacheOnly"}""",
+                """{"force_refresh":true}""",
             )
 
             assertTrue(result is PluginResult.Success)
             coVerify(exactly = 1) {
-                AppActor.offerings(AppActorOfferingsFetchPolicy.CacheOnly)
+                AppActor.offerings(forceRefresh = true)
             }
         } finally {
             unmockkObject(AppActor)
@@ -494,7 +493,7 @@ class PluginRequestRouterTests {
         mockkObject(AppActor)
         try {
             every { AppActor.cachedOfferings } returns offerings
-            coEvery { AppActor.purchase(any(), any<AppActorPackage>(), any()) } returns AppActorPurchaseResult.Cancelled
+            coEvery { AppActor.purchase(any(), any<AppActorPackage>(), any(), any(), any()) } returns AppActorPurchaseResult.Cancelled
 
             val result = PluginRequestRouter.route(
                 "purchase_package",
@@ -503,8 +502,46 @@ class PluginRequestRouterTests {
 
             assertTrue(result is PluginResult.Success)
             coVerify(exactly = 1) {
-                AppActor.purchase(activity, monthlyPackage, "paywall_hero")
+                AppActor.purchase(activity, monthlyPackage, "paywall_hero", null, null)
             }
+        } finally {
+            unmockkObject(AppActor)
+            AppActorPlugin.setActivity(null)
+        }
+    }
+
+    @Test
+    fun `purchase package maps queued result cleanly`() = runBlocking {
+        val activity = mockk<Activity>(relaxed = true)
+        AppActorPlugin.setActivity(activity)
+        val monthlyPackage = AppActorPackage(
+            id = "monthly",
+            packageType = AppActorPackageType.Monthly,
+            store = AppActorStore.PlayStore,
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+        )
+        val offerings = AppActorOfferings(
+            all = mapOf(
+                "main" to AppActorOffering(
+                    id = "main",
+                    packages = listOf(monthlyPackage),
+                )
+            ),
+        )
+        mockkObject(AppActor)
+        try {
+            every { AppActor.cachedOfferings } returns offerings
+            coEvery { AppActor.purchase(any(), any<AppActorPackage>(), any(), any(), any()) } returns
+                AppActorPurchaseResult.Queued(customerInfo = null, purchaseInfo = null)
+
+            val result = PluginRequestRouter.route(
+                "purchase_package",
+                """{"package_id":"monthly","offering_id":"main","old_purchase_token":"old_tok","replacement_mode":"deferred"}""",
+            )
+
+            assertTrue(result is PluginResult.Success)
+            assertTrue(result.jsonString.contains("\"status\":\"queued\""))
         } finally {
             unmockkObject(AppActor)
             AppActorPlugin.setActivity(null)

@@ -463,9 +463,11 @@ class AppActorStartupTests {
     }
 
     @Test
-    fun `configure returns after startup purchase sync has completed`() = runBlocking {
+    fun `configure returns immediately while startup purchase sync finishes asynchronously`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val purchaseSyncCalls = AtomicInteger(0)
+        val syncStarted = CountDownLatch(1)
+        val releaseSync = CountDownLatch(1)
         val fakeStoreAdapter = FakeStoreAdapter(
             activePurchases = listOf(
                 com.appactor.android.billing.AppActorStorePurchase(
@@ -490,6 +492,8 @@ class AppActorStartupTests {
             when (request.path?.substringBefore("?")) {
                 "/v1/payment/sync/google" -> {
                     purchaseSyncCalls.incrementAndGet()
+                    syncStarted.countDown()
+                    releaseSync.await(5, TimeUnit.SECONDS)
                     jsonResponse(
                         """
                             {
@@ -551,8 +555,11 @@ class AppActorStartupTests {
                 )
             )
 
-            assertEquals(1, purchaseSyncCalls.get())
+            // configure() returns non-blocking without waiting for startup network sync.
             assertEquals("user_android_123", AppActor.appUserId)
+            assertTrue(syncStarted.await(5, TimeUnit.SECONDS))
+            releaseSync.countDown()
+            assertEquals(1, purchaseSyncCalls.get())
         }
     }
 

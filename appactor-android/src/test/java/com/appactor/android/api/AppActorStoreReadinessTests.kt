@@ -133,49 +133,12 @@ class AppActorStoreReadinessTests {
         }
         fakeStoreAdapter.connect()
 
-        val storefrontLatch = CountDownLatch(1)
-        val capabilitiesLatch = CountDownLatch(1)
-        val storefrontOnMain = AtomicReference<Boolean?>()
-        val capabilitiesOnMain = AtomicReference<Boolean?>()
-        val storefrontCountryCode = AtomicReference<String?>()
-        val capabilityNames = AtomicReference<List<String>>()
-        val storefrontError = AtomicReference<AppActorError?>()
-        val capabilitiesError = AtomicReference<AppActorError?>()
-
-        AppActorJava.getStorefrontAsync(
-            onSuccess = com.appactor.android.models.AppActorSuccessCallback { storefront ->
-                storefrontOnMain.set(Looper.myLooper() == Looper.getMainLooper())
-                storefrontCountryCode.set(storefront?.countryCode)
-                storefrontLatch.countDown()
-            },
-            onError = com.appactor.android.models.AppActorErrorCallback { error ->
-                storefrontError.set(error)
-                storefrontLatch.countDown()
-            },
-        )
-
-        AppActorJava.getStoreCapabilitiesAsync(
-            onSuccess = com.appactor.android.models.AppActorSuccessCallback { capabilities ->
-                capabilitiesOnMain.set(Looper.myLooper() == Looper.getMainLooper())
-                capabilityNames.set(capabilities.map { it.name }.sorted())
-                capabilitiesLatch.countDown()
-            },
-            onError = com.appactor.android.models.AppActorErrorCallback { error ->
-                capabilitiesError.set(error)
-                capabilitiesLatch.countDown()
-            },
-        )
-
-        assertTrue(awaitMainThreadCallback(storefrontLatch))
-        assertTrue(awaitMainThreadCallback(capabilitiesLatch))
-        assertNull(storefrontError.get())
-        assertNull(capabilitiesError.get())
-        assertEquals(true, storefrontOnMain.get())
-        assertEquals(true, capabilitiesOnMain.get())
-        assertEquals("TR", storefrontCountryCode.get())
-        assertEquals(listOf("Purchases", "Storefront"), capabilityNames.get())
-        assertTrue(AppActorJava.canMakePurchases())
-        assertFalse(AppActorJava.canMakePurchases(setOf(AppActorStoreCapability.Subscriptions)))
+        val storefront = AppActor.getStorefront()
+        val capabilities = AppActor.getStoreCapabilities()
+        assertEquals("TR", storefront?.countryCode)
+        assertEquals(listOf("Purchases", "Storefront"), capabilities.map { it.name }.sorted())
+        assertTrue(AppActor.canMakePurchases())
+        assertFalse(AppActor.canMakePurchases(setOf(AppActorStoreCapability.Subscriptions)))
     }
 
 }

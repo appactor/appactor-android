@@ -255,7 +255,7 @@ class AppActorCacheStoreTests {
     }
 
     @Test
-    fun `legacy cache entry without verificationStatus falls back to responseVerified`() {
+    fun `legacy unsigned v1 cache entry is rejected and deleted`() {
         val directory = tempDirectory("cache-legacy")
         val diskStore = AppActorCacheDiskStore(context, directory)
         val resource = AppActorCacheResource.Offerings
@@ -266,25 +266,49 @@ class AppActorCacheStoreTests {
 
         val entry = diskStore.load(resource)
 
-        assertNotNull(entry)
-        assertNull("Legacy entry should have null verificationStatus", entry?.verificationStatus)
-        assertEquals(AppActorVerificationResult.Verified, entry?.resolvedStatus)
+        assertNull(entry)
+        assertFalse(File(directory, "${resource.cacheKey}.json").exists())
     }
 
     @Test
-    fun `legacy cache entry with responseVerified false resolves to Failed`() {
-        val directory = tempDirectory("cache-legacy-false")
+    fun `tampered cache entry hmac or timestamp is rejected and never yields Verified`() {
+        val directory = tempDirectory("cache-tampered-hmac")
         val diskStore = AppActorCacheDiskStore(context, directory)
+        val resource = AppActorCacheResource.Customer("user_tamper")
+
+        diskStore.save(
+            entry = AppActorCacheEntry(
+                payload = """{"customer":{}}""",
+                eTag = "\"etag_valid\"",
+                cachedAtMillis = System.currentTimeMillis(),
+                responseVerified = true,
+                verificationStatus = AppActorVerificationResult.Verified,
+            ),
+            resource = resource,
+        )
+        val file = File(directory, "${resource.cacheKey}.json")
+        val raw = file.readText()
+        file.writeText(raw.replace("etag_valid", "etag_evil"))
+
+        assertNull(diskStore.load(resource))
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun `default disk cache stores entries under noBackupFilesDir`() {
+        val diskStore = AppActorCacheDiskStore(context)
         val resource = AppActorCacheResource.Offerings
+        diskStore.save(
+            entry = AppActorCacheEntry(
+                payload = """{"hello":"world"}""",
+                cachedAtMillis = System.currentTimeMillis(),
+                responseVerified = true,
+            ),
+            resource = resource,
+        )
 
-        val legacyJson = """{"payload":"{\"data\":{}}","eTag":"\"etag_legacy\"","cachedAtMillis":${System.currentTimeMillis()},"responseVerified":false}"""
-        directory.mkdirs()
-        File(directory, "${resource.cacheKey}.json").writeText(legacyJson)
-
-        val entry = diskStore.load(resource)
-
-        assertNotNull(entry)
-        assertEquals(AppActorVerificationResult.Failed, entry?.resolvedStatus)
+        assertTrue(File(context.noBackupFilesDir, "appactor/http-cache/${resource.cacheKey}.json").exists())
+        diskStore.wipe()
     }
 
     @Test
