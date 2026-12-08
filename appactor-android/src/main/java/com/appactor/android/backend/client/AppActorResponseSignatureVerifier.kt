@@ -1,5 +1,6 @@
 package com.appactor.android.backend.client
 
+import com.appactor.android.internal.AppActorClock
 import com.google.crypto.tink.signature.Ed25519PublicKey
 import com.google.crypto.tink.subtle.Ed25519Verify
 import com.google.crypto.tink.util.Bytes
@@ -42,6 +43,7 @@ internal object AppActorResponseSignatureVerifier {
         requestPath: String,
         eTag: String,
         requestBinding: String?,
+        statusCode: Int? = null,
     ): VerificationResult {
         return verify(
             headers = headers,
@@ -50,11 +52,79 @@ internal object AppActorResponseSignatureVerifier {
             apiKey = apiKey,
             requestPath = requestPath,
             eTag = eTag,
-            requestBinding = requestBinding,
             v1PublicKey = decodeBase64(v1PublicKeyBase64),
             rootPublicKey = decodeBase64(rootPublicKeyBase64),
-            nowEpochSeconds = System.currentTimeMillis() / 1000.0,
+            nowEpochSeconds = AppActorClock.currentEpochSeconds(),
+            requestBinding = requestBinding,
+            statusCode = statusCode,
         )
+    }
+
+    internal fun verifyWithClockCalibration(
+        headers: AppActorResponseSignatureHeaders?,
+        body: String,
+        sentNonce: String?,
+        apiKey: String,
+        requestPath: String,
+        eTag: String,
+        requestBinding: String?,
+        statusCode: Int? = null,
+        httpDateHeader: String? = null,
+    ): VerificationResult {
+        val v1Key = decodeBase64(v1PublicKeyBase64)
+        val rootKey = decodeBase64(rootPublicKeyBase64)
+        val nowEpochSeconds = AppActorClock.currentEpochSeconds()
+        val result = verify(
+            headers = headers,
+            body = body,
+            sentNonce = sentNonce,
+            apiKey = apiKey,
+            requestPath = requestPath,
+            eTag = eTag,
+            v1PublicKey = v1Key,
+            rootPublicKey = rootKey,
+            nowEpochSeconds = nowEpochSeconds,
+            requestBinding = requestBinding,
+            statusCode = statusCode,
+        )
+        val httpDateEpochSeconds = AppActorClock.parseHttpDateEpochSeconds(httpDateHeader)
+        if (result == VerificationResult.Success) {
+            if (sentNonce != null && httpDateEpochSeconds != null) {
+                val signedTimestamp = headers?.signatureTimestamp?.toDoubleOrNull()?.takeIf { it.isFinite() }
+                if (signedTimestamp != null && abs(httpDateEpochSeconds - signedTimestamp) <= maxTimestampDriftSeconds) {
+                    AppActorClock.calibrateToEpochSeconds(httpDateEpochSeconds)
+                }
+            }
+            return VerificationResult.Success
+        }
+
+        val mayRecalibrate = sentNonce != null &&
+            httpDateEpochSeconds != null &&
+            (result == VerificationResult.TimestampOutOfRange ||
+                result == VerificationResult.IntermediateCertInvalid ||
+                result == VerificationResult.IntermediateKeyExpired)
+        if (!mayRecalibrate) {
+            return result
+        }
+        val verifiedAtServerDate = verify(
+            headers = headers,
+            body = body,
+            sentNonce = sentNonce,
+            apiKey = apiKey,
+            requestPath = requestPath,
+            eTag = eTag,
+            v1PublicKey = v1Key,
+            rootPublicKey = rootKey,
+            nowEpochSeconds = requireNotNull(httpDateEpochSeconds),
+            requestBinding = requestBinding,
+            statusCode = statusCode,
+        )
+        if (verifiedAtServerDate == VerificationResult.Success &&
+            AppActorClock.calibrateToEpochSeconds(httpDateEpochSeconds)
+        ) {
+            return VerificationResult.Success
+        }
+        return result
     }
 
     internal fun verify(
@@ -68,9 +138,13 @@ internal object AppActorResponseSignatureVerifier {
         rootPublicKey: ByteArray?,
         nowEpochSeconds: Double,
         requestBinding: String? = null,
+        statusCode: Int? = null,
     ): VerificationResult {
+        if (statusCode == 304 && body.isNotEmpty()) {
+            return VerificationResult.SignatureInvalid
+        }
         if (sentNonce != null) {
-            return verifyNonceBased(headers, body, sentNonce, apiKey, requestBinding, v1PublicKey, rootPublicKey, nowEpochSeconds)
+            return verifyNonceBased(headers, body, sentNonce, apiKey, requestBinding, statusCode, v1PublicKey, rootPublicKey, nowEpochSeconds)
         }
         return verifySaltBased(headers, body, apiKey, requestPath, eTag, v1PublicKey, rootPublicKey, nowEpochSeconds)
     }
@@ -83,6 +157,7 @@ internal object AppActorResponseSignatureVerifier {
         sentNonce: String,
         apiKey: String,
         requestBinding: String?,
+        statusCode: Int?,
         v1PublicKey: ByteArray?,
         rootPublicKey: ByteArray?,
         nowEpochSeconds: Double,
@@ -95,7 +170,7 @@ internal object AppActorResponseSignatureVerifier {
             return VerificationResult.NonceMismatch
         }
 
-        val payload = noncePayloadBytes(sentNonce, timestamp, apiKey, requestBinding, body)
+        val payload = noncePayloadBytes(sentNonce, timestamp, statusCode, apiKey, requestBinding, body)
         return validateTimestampAndDispatch(signatureBase64, timestamp, payload, v1PublicKey, rootPublicKey, nowEpochSeconds)
     }
 
@@ -223,12 +298,14 @@ internal object AppActorResponseSignatureVerifier {
     private fun noncePayloadBytes(
         sentNonce: String,
         timestamp: String,
+        statusCode: Int?,
         apiKey: String,
         requestBinding: String?,
         body: String,
     ): ByteArray {
+        val statusLine = statusCode?.let { "$it\n" }.orEmpty()
         val bound = requestBinding?.let { "$it\n" }.orEmpty()
-        return "$sentNonce\n$timestamp\n$apiKey\n$bound$body".toByteArray(Charsets.UTF_8)
+        return "$sentNonce\n$timestamp\n$statusLine$apiKey\n$bound$body".toByteArray(Charsets.UTF_8)
     }
 
     /**

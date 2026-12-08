@@ -614,9 +614,10 @@ internal class AppActorRestoreSyncCoordinator(
             appUserId,
             SOURCE_INTENT_RESTORE,
         ).copy(
-            shouldAcknowledge = purchase.productType == AppActorProductType.Subscription ||
-                purchase.productType == AppActorProductType.NonConsumable,
-            shouldConsume = purchase.productType == AppActorProductType.Consumable,
+            shouldAcknowledge = !purchase.isAcknowledged &&
+                (purchase.productType == AppActorProductType.Subscription ||
+                    purchase.productType == AppActorProductType.NonConsumable),
+            shouldConsume = false,
             phase = AppActorReceiptQueuePhase.NeedsFinish,
             nextRetryAtMillis = 0L,
             claimedAtMillis = null,

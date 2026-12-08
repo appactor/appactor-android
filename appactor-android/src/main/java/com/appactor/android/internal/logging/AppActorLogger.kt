@@ -19,9 +19,7 @@ internal object AppActorLogger {
 
     fun applyOverride(override: AppActorLogLevel?) {
         override ?: return
-        if (override.ordinal < level.ordinal) {
-            level = override
-        }
+        level = override
     }
 
     fun setLevel(newLevel: AppActorLogLevel) {

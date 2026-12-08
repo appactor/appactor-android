@@ -6,6 +6,11 @@ public sealed interface AppActorPurchaseResult {
         val purchaseInfo: AppActorPurchaseInfo? = null,
     ) : AppActorPurchaseResult
 
+    public data class Queued(
+        val customerInfo: AppActorCustomerInfo? = null,
+        val purchaseInfo: AppActorPurchaseInfo? = null,
+    ) : AppActorPurchaseResult
+
     public data object Pending : AppActorPurchaseResult
 
     public data object Cancelled : AppActorPurchaseResult

@@ -41,6 +41,7 @@ internal object AppActorAuthHeaderProvider {
         // API key, so another project's signed answer can't pass as this app's.
         builder.header(SIGNATURE_BINDING_HEADER, SIGNATURE_BINDING_REQUEST)
         builder.header("X-AppActor-Signature-Api-Key", "include")
+        builder.header("X-AppActor-Signature-Status", "include")
         return nonce
     }
 }

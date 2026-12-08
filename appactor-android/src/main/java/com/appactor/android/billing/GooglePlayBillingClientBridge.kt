@@ -49,17 +49,20 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.lang.ref.WeakReference
 import kotlin.coroutines.resume
 import kotlin.math.min
 
 internal class GooglePlayBillingClientBridge(
     context: Context,
     private val billingClientFactory: (Context, PurchasesUpdatedListener) -> BillingClient = ::createBillingClient,
+    private val purchaseFlowTimeoutMillis: Long = PURCHASE_FLOW_TIMEOUT_MS,
 ) : AppActorGoogleBillingClient {
 
     private companion object {
         const val BILLING_CONNECT_TIMEOUT_MS = 4_000L
         const val STOREFRONT_QUERY_TIMEOUT_MS = 1_500L
+        const val PURCHASE_FLOW_TIMEOUT_MS = 10L * 60L * 1_000L
         const val RECONNECT_DELAY_START_MS = 1_000L
         const val RECONNECT_DELAY_MAX_MS = 60_000L
     }
@@ -71,32 +74,36 @@ internal class GooglePlayBillingClientBridge(
     private val reconnectLock = Any()
     private val requestDrainLock = Any()
     private val purchaseUpdatesChannel = Channel<AppActorBillingPurchaseUpdate>(capacity = Channel.UNLIMITED)
+    private val purchaseSlotLock = Any()
+    private var activePurchaseSlot: PendingPurchaseSlot? = null
     private val purchasesUpdatedListener = PurchasesUpdatedListener { billingResult, purchases ->
-        val resolvedProductType = pendingPurchaseProductType ?: AppActorProductType.Unknown
+        val purchaseList = purchases.orEmpty()
+        val matchedSlot = takeMatchingPurchaseSlot(billingResult, purchaseList)
+        val resolvedProductType = matchedSlot?.productType ?: AppActorProductType.Unknown
         // A prepaid plan's Purchase carrying a pending top-up or plan change is the old purchase,
         // unchanged; the update arrives as a purchase of its own once it is paid. (A waiting
         // purchase flow still reports it as pending, below.)
-        val purchasePayloads = purchases.orEmpty()
+        val purchasePayloads = purchaseList
             .filter { it.pendingPurchaseUpdate == null }
             .map { it.toPayload(resolvedProductType) }
 
         val handledByContinuation = resumePurchaseContinuationIfActive(
-            takePurchaseContinuation(),
+            matchedSlot?.continuation,
             billingResult.toLaunchResult(
                 productType = resolvedProductType,
-                purchases = purchases.orEmpty(),
+                purchases = purchaseList,
             ),
         )
 
-        if (purchasePayloads.isNotEmpty() && !handledByContinuation) {
+        if (purchasePayloads.isNotEmpty() && !handledByContinuation && !isShutDown) {
             val sent = purchaseUpdatesChannel.trySend(
                 AppActorBillingPurchaseUpdate(
                     purchaseTokens = purchasePayloads.mapTo(linkedSetOf()) { it.purchaseToken },
                     purchases = purchasePayloads,
                 )
             )
-            if (sent.isFailure && sent.exceptionOrNull() == null) {
-                throw IllegalStateException("Billing purchase update was dropped before the SDK could process it.")
+            if (sent.isFailure && !sent.isClosed && !isShutDown) {
+                AppActorLogger.warn("[Billing] Dropped purchase update before delivery.")
             }
         }
     }
@@ -127,15 +134,18 @@ internal class GooglePlayBillingClientBridge(
     private var reconnectDelayMs: Long = RECONNECT_DELAY_START_MS
 
     @Volatile
-    private var purchaseContinuation: CancellableContinuation<AppActorBillingLaunchResult>? = null
-
-    @Volatile
-    private var pendingPurchaseProductType: AppActorProductType? = null
-    @Volatile
     private var storefront: AppActorStorefront? = null
     @Volatile
     private var capabilities: Set<AppActorStoreCapability> = emptySet()
     private val pendingRequests = ArrayDeque<QueuedBillingRequest>()
+
+    private class PendingPurchaseSlot(
+        val expectedProductId: String,
+        val productType: AppActorProductType,
+        val isReplacement: Boolean,
+        val continuation: CancellableContinuation<AppActorBillingLaunchResult>,
+        var timeoutJob: Job? = null,
+    )
 
     @OptIn(InternalCoroutinesApi::class)
     private fun resumePurchaseContinuationIfActive(
@@ -148,15 +158,40 @@ internal class GooglePlayBillingClientBridge(
         return true
     }
 
-    private fun takePurchaseContinuation(): CancellableContinuation<AppActorBillingLaunchResult>? =
-        purchaseContinuation.also { releasePurchaseContinuation(it) }
+    private fun takeMatchingPurchaseSlot(
+        billingResult: BillingResult,
+        purchases: List<Purchase>,
+    ): PendingPurchaseSlot? = synchronized(purchaseSlotLock) {
+        val current = activePurchaseSlot ?: return@synchronized null
+        val matchesPurchase = billingResult.responseCode != BillingResponseCode.OK ||
+            purchases.isEmpty() ||
+            current.isReplacement ||
+            purchases.any { purchase ->
+                current.expectedProductId in purchase.products ||
+                    purchase.pendingPurchaseUpdate?.products?.contains(current.expectedProductId) == true
+            }
+        if (!matchesPurchase) return@synchronized null
+        activePurchaseSlot = null
+        current.timeoutJob?.cancel()
+        current
+    }
 
-    // Clears the waiting purchase only while it is still [continuation].
-    private fun releasePurchaseContinuation(continuation: CancellableContinuation<AppActorBillingLaunchResult>?) {
-        if (continuation != null && purchaseContinuation === continuation) {
-            purchaseContinuation = null
-            pendingPurchaseProductType = null
+    private fun takeActivePurchaseSlot(): PendingPurchaseSlot? = synchronized(purchaseSlotLock) {
+        activePurchaseSlot?.also {
+            activePurchaseSlot = null
+            it.timeoutJob?.cancel()
         }
+    }
+
+    // Clears the waiting purchase only while it is still [slot].
+    private fun releasePurchaseSlot(slot: PendingPurchaseSlot?) {
+        if (slot == null) return
+        synchronized(purchaseSlotLock) {
+            if (activePurchaseSlot === slot) {
+                activePurchaseSlot = null
+            }
+        }
+        slot.timeoutJob?.cancel()
     }
 
     private fun shutDownPurchaseResult(): AppActorBillingLaunchResult =
@@ -183,7 +218,7 @@ internal class GooglePlayBillingClientBridge(
         markDisconnected()
         // A purchase waiting on the Play sheet would otherwise never return: nothing resumes it
         // once the listener is gone. What the user still buys there, the next session syncs.
-        resumePurchaseContinuationIfActive(takePurchaseContinuation(), shutDownPurchaseResult())
+        resumePurchaseContinuationIfActive(takeActivePurchaseSlot()?.continuation, shutDownPurchaseResult())
         synchronized(requestDrainLock) {
             requestDrainJob?.cancel()
             requestDrainJob = null
@@ -271,6 +306,7 @@ internal class GooglePlayBillingClientBridge(
         oldPurchaseToken: String?,
         replacementMode: Int?,
     ): AppActorBillingLaunchResult {
+        val activityRef = WeakReference(activity)
         connect()
         val resolvedProductDetails = productDetails ?: throw AppActorError.InvalidConfiguration(
             "Billing product details are unavailable for purchase launch."
@@ -303,25 +339,61 @@ internal class GooglePlayBillingClientBridge(
         // Google requires launchBillingFlow on the main thread. There the failure the library also
         // posts to the listener runs after this returns, instead of racing it.
         return withContext(Dispatchers.Main.immediate) {
+            val targetActivity = activityRef.get()
+                ?: throw AppActorError.PurchaseFailed("Activity is no longer available to launch purchase flow.")
             suspendCancellableCoroutine { continuation ->
-                purchaseContinuation = continuation
-                pendingPurchaseProductType = productType
-                // shutdown() sets isShutDown before it takes the continuation, so one of the two
-                // always sees the other: a purchase launched after that would never be resumed.
-                if (isShutDown) {
-                    releasePurchaseContinuation(continuation)
+                val slot = PendingPurchaseSlot(
+                    expectedProductId = resolvedProductDetails.productId,
+                    productType = productType,
+                    isReplacement = !oldPurchaseToken.isNullOrBlank(),
+                    continuation = continuation,
+                )
+                val replacedConflict = synchronized(purchaseSlotLock) {
+                    if (isShutDown) {
+                        null
+                    } else if (activePurchaseSlot != null) {
+                        true
+                    } else {
+                        activePurchaseSlot = slot
+                        false
+                    }
+                }
+                if (replacedConflict == null) {
                     resumePurchaseContinuationIfActive(continuation, shutDownPurchaseResult())
                     return@suspendCancellableCoroutine
                 }
-                continuation.invokeOnCancellation { releasePurchaseContinuation(continuation) }
-                val launchResult = billingClient.launchBillingFlow(activity, params)
+                if (replacedConflict) {
+                    resumePurchaseContinuationIfActive(
+                        continuation,
+                        AppActorBillingLaunchResult.Failed(AppActorError.PurchaseAlreadyInProgress),
+                    )
+                    return@suspendCancellableCoroutine
+                }
+                slot.timeoutJob = bridgeScope.launch {
+                    delay(purchaseFlowTimeoutMillis)
+                    val expired = synchronized(purchaseSlotLock) {
+                        if (activePurchaseSlot === slot) {
+                            activePurchaseSlot = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (expired) {
+                        resumePurchaseContinuationIfActive(
+                            slot.continuation,
+                            AppActorBillingLaunchResult.Failed(
+                                AppActorError.Network("Google Play purchase flow timed out.")
+                            ),
+                        )
+                    }
+                }
+                continuation.invokeOnCancellation { releasePurchaseSlot(slot) }
+                val launchResult = billingClient.launchBillingFlow(targetActivity, params)
                 if (launchResult.responseCode != BillingResponseCode.OK) {
-                    releasePurchaseContinuation(continuation)
+                    releasePurchaseSlot(slot)
                     var failure = launchResult
                     if (launchResult.responseCode == BillingResponseCode.SERVICE_DISCONNECTED) {
-                        // Below API 29 the library doesn't wait for its reconnect here. Connect again
-                        // for the next launch, and report a device without Play billing as such, not
-                        // as a network error.
                         markDisconnected()
                         scheduleReconnect()
                         lastSetupResult?.takeIf { isBillingUnavailable() }?.let { failure = it }
@@ -821,6 +893,7 @@ private fun Purchase.toPayload(productType: AppActorProductType): AppActorBillin
         obfuscatedAccountId = accountIdentifiers?.obfuscatedAccountId,
         rawPurchaseData = originalJson,
         purchaseSignature = signature,
+        quantity = quantity.coerceAtLeast(1),
     )
 }
 

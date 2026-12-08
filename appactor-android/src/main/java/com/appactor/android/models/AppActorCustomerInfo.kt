@@ -20,6 +20,9 @@ public data class AppActorCustomerInfo(
     public val activeEntitlements: Map<String, AppActorEntitlementInfo>
         get() = entitlements.filterValues { it.isActive }
 
+    public val activeSubscriptions: Map<String, AppActorSubscriptionInfo>
+        get() = subscriptions.filterValues { it.isActive }
+
     public val activeEntitlementKeys: Set<String>
         get() = activeEntitlements.keys
 

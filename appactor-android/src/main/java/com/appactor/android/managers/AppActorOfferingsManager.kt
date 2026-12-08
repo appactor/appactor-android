@@ -306,7 +306,28 @@ internal class AppActorOfferingsManager(
                     ) ?: cacheStore.loadLocaleCompatible(requestLocales)
                     memoryConfirmedBy(sentETag, cachedValue?.eTag, requestLocales, generation)
                         ?: offeringsWithoutPayload(cachedValue, generation)
-                        ?: throw IllegalStateException("Offerings cache missing for 304 response with no fallback.")
+                        ?: run {
+                            cacheStore.clear()
+                            val fresh = backendClient.getOfferings(eTag = null)
+                            val body = requireNotNull(fresh.body) {
+                                "Offerings response body was null."
+                            }
+                            val payload = AppActorBackendJson.instance.encodeToString(body)
+                            cacheStore.save(
+                                payload = payload,
+                                eTag = fresh.eTag,
+                                verified = fresh.signatureVerified,
+                                preferredLocales = requestLocales,
+                            )
+                            val seed = OfferingsSeed(
+                                dto = AppActorBackendJson.instance.decodeFromString<AppActorOfferingsEnvelopeDTO>(payload),
+                                cachedAtMillis = dateProviderMillis(),
+                                source = AppActorDiagnosticsDataSource.Network,
+                                verification = AppActorVerificationResult.from(fresh.signatureVerified),
+                                eTag = fresh.eTag,
+                            )
+                            enrichAndCache(seed, generation)
+                        }
                 }
 
                 else -> {
@@ -378,7 +399,27 @@ internal class AppActorOfferingsManager(
                     ) ?: cacheStore.loadLocaleCompatible(requestLocales)
                     cachedValue?.let(::seedOf)
                         ?: fallbackDTO?.let(::fallbackSeed)
-                        ?: throw IllegalStateException("Offerings cache missing for 304 response with no fallback.")
+                        ?: run {
+                            cacheStore.clear()
+                            val fresh = backendClient.getOfferings(eTag = null)
+                            val body = requireNotNull(fresh.body) {
+                                "Offerings response body was null."
+                            }
+                            val payload = AppActorBackendJson.instance.encodeToString(body)
+                            cacheStore.save(
+                                payload = payload,
+                                eTag = fresh.eTag,
+                                verified = fresh.signatureVerified,
+                                preferredLocales = requestLocales,
+                            )
+                            OfferingsSeed(
+                                dto = body,
+                                cachedAtMillis = dateProviderMillis(),
+                                source = AppActorDiagnosticsDataSource.Network,
+                                verification = AppActorVerificationResult.from(fresh.signatureVerified),
+                                eTag = fresh.eTag,
+                            )
+                        }
                 }
 
                 else -> {
@@ -604,6 +645,8 @@ internal class AppActorOfferingsManager(
     private fun shouldFallbackToCache(throwable: Throwable): Boolean {
         return when (throwable) {
             is AppActorBackendException.Network -> true
+            is com.appactor.android.backend.client.AppActorBackendException.Signature ->
+                throwable.result == com.appactor.android.backend.client.AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
             // A 304 the client refused (CACHE_INCONSISTENCY) falls back like iOS does.
             is AppActorBackendException.Http -> throwable.statusCode >= 500 || throwable.statusCode == 304
             else -> false

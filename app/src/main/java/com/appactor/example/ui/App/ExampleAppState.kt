@@ -243,6 +243,11 @@ class ExampleAppState(
                 log("purchase success -> ${pack.productId}", ExampleLogTone.Success)
             }
 
+            is AppActorPurchaseResult.Queued -> {
+                result.customerInfo?.let { publishCustomer(it, "purchase queued") }
+                log("purchase queued -> ${pack.productId}", ExampleLogTone.Warn)
+            }
+
             AppActorPurchaseResult.Pending -> {
                 log("purchase pending -> ${pack.productId}", ExampleLogTone.Warn)
             }

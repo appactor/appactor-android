@@ -1,10 +1,12 @@
 package com.appactor.android.cache
 
+import com.appactor.android.internal.AppActorClock
 import com.appactor.android.models.AppActorVerificationResult
 
 internal class AppActorETagManager(
     private val diskStore: AppActorCacheDiskStore,
     private val responseVerificationEnabled: Boolean = false,
+    private val dateProviderMillis: () -> Long = { AppActorClock.currentTimeMillis() },
 ) {
 
     fun eTag(
@@ -13,6 +15,10 @@ internal class AppActorETagManager(
     ): String? {
         if (forceRefresh) return null
         val entry = diskStore.load(resource) ?: return null
+        if (entry.payload.isBlank()) {
+            diskStore.clear(resource)
+            return null
+        }
         if (responseVerificationEnabled && entry.resolvedStatus == AppActorVerificationResult.Failed) {
             return null
         }
@@ -30,7 +36,7 @@ internal class AppActorETagManager(
             entry = AppActorCacheEntry(
                 payload = payload,
                 eTag = eTag,
-                cachedAtMillis = System.currentTimeMillis(),
+                cachedAtMillis = dateProviderMillis(),
                 responseVerified = verified,
                 verificationStatus = status,
             ),
@@ -43,6 +49,10 @@ internal class AppActorETagManager(
         rotatedETag: String? = null,
     ): AppActorCachedValue? {
         val entry = diskStore.updateTimestamp(resource, rotatedETag) ?: return null
+        if (entry.payload.isBlank()) {
+            diskStore.clear(resource)
+            return null
+        }
         if (responseVerificationEnabled && entry.resolvedStatus == AppActorVerificationResult.Failed) {
             return null
         }
@@ -56,6 +66,10 @@ internal class AppActorETagManager(
 
     fun cached(resource: AppActorCacheResource): AppActorCachedValue? {
         val entry = diskStore.load(resource) ?: return null
+        if (entry.payload.isBlank()) {
+            diskStore.clear(resource)
+            return null
+        }
         if (responseVerificationEnabled && entry.resolvedStatus == AppActorVerificationResult.Failed) {
             return null
         }
@@ -72,10 +86,16 @@ internal class AppActorETagManager(
         ttlMillis: Long,
     ): Boolean {
         val entry = diskStore.load(resource) ?: return false
+        if (entry.payload.isBlank()) return false
         if (responseVerificationEnabled && entry.resolvedStatus == AppActorVerificationResult.Failed) {
             return false
         }
-        return System.currentTimeMillis() - entry.cachedAtMillis < ttlMillis
+        val ageMillis = dateProviderMillis() - entry.cachedAtMillis
+        return ageMillis in -MAX_CLOCK_BACKWARD_DRIFT_MILLIS until ttlMillis
+    }
+
+    private companion object {
+        const val MAX_CLOCK_BACKWARD_DRIFT_MILLIS: Long = 5 * 60 * 1_000L
     }
 
     /**

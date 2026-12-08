@@ -462,6 +462,7 @@ public object AppActor {
         try {
             val currentAppUserId = currentRuntime.identityStore.currentAppUserId
             currentRuntime.paymentProcessor.onDeferredPurchaseResolved = null
+            currentRuntime.paymentProcessor.shutdown()
             currentRuntime.scope.cancel()
             callbackScope.cancel()
             callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -732,10 +733,20 @@ public object AppActor {
         baseCustomer: AppActorCustomerInfo,
         offlineKeys: Set<String>,
     ): AppActorCustomerInfo {
-        return AppActorCustomerInfo(
-            entitlements = baseCustomer.entitlements + offlineKeys.associateWith { key ->
+        val updatedEntitlements = baseCustomer.entitlements.mapValues { (key, existing) ->
+            if (key in offlineKeys) existing else existing.copy(isActive = false)
+        } + offlineKeys.associateWith { key ->
+            val existing = baseCustomer.entitlements[key]
+            if (existing != null && existing.isActive) {
+                existing
+            } else if (existing != null) {
+                existing.copy(isActive = true, expirationDate = null, gracePeriodExpiresAt = null)
+            } else {
                 AppActorEntitlementInfo(identifier = key, isActive = true)
-            },
+            }
+        }
+        return AppActorCustomerInfo(
+            entitlements = updatedEntitlements,
             subscriptions = baseCustomer.subscriptions,
             nonSubscriptions = baseCustomer.nonSubscriptions,
             consumableBalances = baseCustomer.consumableBalances,
@@ -781,6 +792,20 @@ public object AppActor {
             source = AppActorDiagnosticsDataSource.Offline,
             guard = { it.lastCustomerInfo == AppActorCustomerInfo.empty },
         )
+    }
+
+    internal fun isConfigured(): Boolean = synchronized(this) { runtime != null }
+
+    internal suspend fun drainPendingReceiptsForScheduler(): Boolean {
+        val snapshot = synchronized(this) {
+            runtime?.let { current ->
+                AppActorOperationSnapshot(
+                    runtime = current,
+                    appUserId = current.identityStore.currentAppUserId ?: return false,
+                )
+            }
+        } ?: return false
+        return snapshot.runtime.paymentProcessor.drainForScheduler()
     }
 
     public suspend fun activeEntitlementKeysOffline(): Set<String> {
@@ -1338,14 +1363,29 @@ public object AppActor {
         snapshot: AppActorOperationSnapshot,
         result: AppActorPurchaseResult,
     ) {
-        if (result is AppActorPurchaseResult.Success) {
-            if (persistCustomerInfoIfCurrent(snapshot, result.customerInfo)) {
-                publishCustomerInfoIfCurrent(
-                    snapshot = snapshot,
-                    info = result.customerInfo,
-                    source = AppActorDiagnosticsDataSource.Network,
-                )
+        when (result) {
+            is AppActorPurchaseResult.Success -> {
+                if (persistCustomerInfoIfCurrent(snapshot, result.customerInfo)) {
+                    publishCustomerInfoIfCurrent(
+                        snapshot = snapshot,
+                        info = result.customerInfo,
+                        source = AppActorDiagnosticsDataSource.Network,
+                    )
+                }
             }
+
+            is AppActorPurchaseResult.Queued -> {
+                val info = result.customerInfo ?: return
+                if (info != AppActorCustomerInfo.empty && persistCustomerInfoIfCurrent(snapshot, info)) {
+                    publishCustomerInfoIfCurrent(
+                        snapshot = snapshot,
+                        info = info,
+                        source = AppActorDiagnosticsDataSource.Offline,
+                    )
+                }
+            }
+
+            AppActorPurchaseResult.Pending, AppActorPurchaseResult.Cancelled -> Unit
         }
     }
 

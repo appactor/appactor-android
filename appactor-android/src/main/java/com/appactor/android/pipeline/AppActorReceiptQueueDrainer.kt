@@ -284,8 +284,12 @@ internal class AppActorReceiptQueueDrainer(
                 }
 
                 is AppActorPaymentProcessor.ReceiptPipelineStatus.PermanentError -> {
+                    val flaggedItem = normalizedItem.copy(
+                        shouldAcknowledge = result.acknowledgePurchase,
+                        shouldConsume = result.consumePurchase,
+                    )
                     deadLetter(
-                        item = normalizedItem,
+                        item = flaggedItem,
                         code = result.errorCode,
                         message = result.errorMessage,
                     )
@@ -299,13 +303,19 @@ internal class AppActorReceiptQueueDrainer(
             if (throwable is CancellationException) throw throwable
             val httpError = throwable as? AppActorBackendException.Http
             val isRateLimited = httpError?.statusCode == 429
-            // A 429 is the backend's rate limiter answering `retryable_error`, and a 408 its
-            // request timeout. Dead-lettering either would consume or acknowledge a purchase the
-            // backend never recorded.
-            val isTransient = isRateLimited || httpError?.statusCode == 408
+            // A 429 is the backend's rate limiter answering `retryable_error`, a 408 its
+            // request timeout, and an unsigned 4xx came from an intermediary (Cloudflare/WAF/proxy).
+            // Never dead-letter, acknowledge, or consume a purchase on an unverified 4xx.
+            val isTransient = isRateLimited ||
+                httpError?.statusCode == 408 ||
+                (httpError != null && !httpError.signatureVerified)
             if (httpError != null && httpError.statusCode in 400..499 && !isTransient) {
+                val rejectedItem = normalizedItem.copy(
+                    shouldAcknowledge = false,
+                    shouldConsume = false,
+                )
                 deadLetter(
-                    item = normalizedItem,
+                    item = rejectedItem,
                     code = httpError.error?.code ?: httpError.statusCode.toString(),
                     message = httpError.error?.message ?: httpError.message,
                 )
@@ -470,23 +480,16 @@ internal class AppActorReceiptQueueDrainer(
     private fun isRecordedByBackend(item: AppActorReceiptQueueItem): Boolean =
         !item.finishedOnDevice && isPurchasePosted(item)
 
+    // A dead-lettered purchase was NOT confirmed delivered by the backend, so consumables must NEVER
+    // be consumed and Play ack/consume flags are respected strictly (never inferred from productType).
     private suspend fun finalizeDeadLetteredPurchase(item: AppActorReceiptQueueItem): Boolean {
         if (item.finishedOnDevice) return true
-        val shouldConsume = item.shouldConsume || item.productType == AppActorProductType.Consumable.wireValue
-        val shouldAcknowledge = item.shouldAcknowledge ||
-            (item.productType == AppActorProductType.Subscription.wireValue ||
-                item.productType == AppActorProductType.NonConsumable.wireValue)
-
-        if (!shouldConsume && (!shouldAcknowledge || item.isAcknowledged)) {
-            return item.productType != AppActorProductType.Unknown.wireValue
+        if (!item.shouldAcknowledge || item.isAcknowledged) {
+            return true
         }
 
         return runCatching {
-            if (shouldConsume) {
-                storeAdapter.consumePurchase(item.purchaseToken)
-            } else if (!item.isAcknowledged) {
-                storeAdapter.acknowledgePurchase(item.purchaseToken)
-            }
+            storeAdapter.acknowledgePurchase(item.purchaseToken)
             true
         }.getOrElse { false }
     }

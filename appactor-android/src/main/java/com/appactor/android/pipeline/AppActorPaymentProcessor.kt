@@ -1,6 +1,7 @@
 package com.appactor.android.pipeline
 
 import android.app.Activity
+import java.lang.ref.WeakReference
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.internal.runtime.appActorBackgroundScope
@@ -120,6 +121,7 @@ internal class AppActorPaymentProcessor(
             }
             drained?.let { onRetryWakeDrained?.invoke(it) }
         },
+        context = configuration.applicationContext,
     )
 
     // Owns the receipt-queue drain / retry / dead-letter engine. The shared
@@ -386,6 +388,7 @@ internal class AppActorPaymentProcessor(
         appUserIdOverride: String? = null,
         placement: String? = null,
     ): AppActorPurchaseResult {
+        val activityRef = WeakReference(activity)
         val appUserId = appUserIdOverride
             ?.takeIf { it.isNotBlank() }
             ?: identityStore.currentAppUserId
@@ -403,7 +406,9 @@ internal class AppActorPaymentProcessor(
         var keepForegroundMarker = false
         pendingPurchaseRegistry.markForegroundPurchaseProduct(foregroundProductId, clientPurchaseContext = clientPurchaseContext)
         try {
-            return when (val launchResult = storeAdapter.launchPurchase(activity, resolvedRequest)) {
+            val targetActivity = activityRef.get()
+                ?: throw AppActorError.PurchaseFailed("Activity is no longer available to launch purchase flow.")
+            return when (val launchResult = storeAdapter.launchPurchase(targetActivity, resolvedRequest)) {
                 is AppActorStorePurchaseLaunchResult.Cancelled -> AppActorPurchaseResult.Cancelled
                 is AppActorStorePurchaseLaunchResult.Pending -> {
                     val now = dateProviderMillis()
@@ -461,24 +466,21 @@ internal class AppActorPaymentProcessor(
                             )
 
                             is ProcessingOutcome.Queued -> {
-                                // On top of the cached customer, so the user's other entitlements stay.
                                 val cached = customerManager.cachedInfo(appUserId)
-                                val offline = offlineCustomerInfoBuilder.buildOfflineCustomerInfo(
-                                    purchase = primaryPurchase,
-                                    appUserId = appUserId,
-                                    productEntitlements = productEntitlements,
-                                    baseCustomer = cached,
-                                ) ?: cached
-                                if (offline != null) {
-                                    AppActorPurchaseResult.Success(
-                                        customerInfo = offline,
-                                        purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
+                                val offline = if (primaryPurchase.productType != AppActorProductType.Consumable) {
+                                    offlineCustomerInfoBuilder.buildOfflineCustomerInfo(
+                                        purchase = primaryPurchase,
+                                        appUserId = appUserId,
+                                        productEntitlements = productEntitlements,
+                                        baseCustomer = cached,
                                     )
                                 } else {
-                                    throw AppActorError.ReceiptQueuedForRetry(
-                                        description = "Purchase succeeded but receipt is queued for retry.",
-                                    )
-                                }
+                                    null
+                                } ?: cached
+                                AppActorPurchaseResult.Queued(
+                                    customerInfo = offline,
+                                    purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
+                                )
                             }
 
                             is ProcessingOutcome.PermanentFailure -> throw AppActorError.Unknown(
@@ -562,6 +564,19 @@ internal class AppActorPaymentProcessor(
         }
         retryWakeScheduler.scheduleNextRetryWake(limit)
         return result
+    }
+
+    suspend fun drainForScheduler(limit: Int = 20): Boolean {
+        val drained = pipelineMutex.withLock {
+            receiptQueueDrainer.drainAllAssumingLocked(limit)
+        }
+        drained?.let { onRetryWakeDrained?.invoke(it) }
+        retryWakeScheduler.scheduleNextRetryWake(limit)
+        return queueStore.snapshot().any { it.phase != AppActorReceiptQueuePhase.DeadLettered }
+    }
+
+    fun shutdown() {
+        retryWakeScheduler.shutdown()
     }
 
     /**
@@ -1093,6 +1108,7 @@ private fun AppActorStorePurchase.toPurchaseInfo(
         originalTransactionId = purchaseToken,
         purchaseDate = purchaseDateString(),
         isSandbox = configuration.environment == AppActorEnvironment.Sandbox,
+        quantity = quantity,
     )
 }
 
