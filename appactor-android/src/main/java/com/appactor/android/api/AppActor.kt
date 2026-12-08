@@ -1026,50 +1026,13 @@ public object AppActor {
     public fun getRemoteConfigInt(key: String): Int? = getRemoteConfig(key)?.intValue
 
     /**
-     * Returns the cached standing for [experimentKey] synchronously without suspending or calling
-     * the network. Never returns `null`.
-     */
-    public fun cachedExperiment(experimentKey: String): AppActorExperiment {
-        val currentRuntime = currentRuntimeSnapshot()
-        val assignment = if (currentRuntime != null && experimentKey.isNotBlank()) {
-            currentRuntime.experimentManager.cached(
-                experimentKey = experimentKey,
-                appUserId = currentRuntime.identityStore.currentAppUserId,
-            )
-        } else {
-            null
-        }
-        return AppActorExperiment(experimentKey, assignment)
-    }
-
-    /**
-     * Resolves the user's standing in an experiment (via batch evaluation and cached assignments).
-     * Never `null`: when not enrolled, reports `isEnrolled == false`, `variantKey == null`, and
-     * typed getters return their defaults.
+     * Resolves the user's standing in an experiment (via cached 5-minute batch assignments, or
+     * evaluating active experiments on cache miss / expiry). Automatically reports deduped
+     * explicit exposures when served. Never `null`: when not enrolled, reports
+     * `isEnrolled == false`, `variantKey == null`, and typed getters return their defaults.
      */
     public suspend fun experiment(experimentKey: String): AppActorExperiment =
         AppActorExperiment(experimentKey, getExperimentAssignment(experimentKey))
-
-    /** Refreshes all active experiment assignments for the current user in one batch call. */
-    public suspend fun refreshExperiments() {
-        executeGuardedRead(resolveAppUserId = true) { snapshot ->
-            snapshot.runtime.experimentManager.refresh(snapshot.appUserId)
-            persistLastRequestIdIfCurrent(snapshot, snapshot.runtime.experimentManager.requestId())
-        }
-    }
-
-    /** Manually records an explicit exposure event for [experimentKey] (skipped for holdouts and deduped). */
-    public suspend fun logExperimentExposure(experimentKey: String) {
-        if (experimentKey.isBlank()) {
-            throw AppActorError.InvalidConfiguration("experimentKey must not be blank.")
-        }
-        executeGuardedRead(resolveAppUserId = true) { snapshot ->
-            snapshot.runtime.experimentManager.logExposure(
-                experimentKey = experimentKey,
-                appUserId = snapshot.appUserId,
-            )
-        }
-    }
 
     public suspend fun getExperimentAssignment(experimentKey: String): AppActorExperimentAssignment? {
         if (experimentKey.isBlank()) {

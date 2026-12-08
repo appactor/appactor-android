@@ -61,6 +61,10 @@ class PluginRequestRouterTests {
         assertTrue(methods.contains("update_attribution"))
         assertTrue(methods.contains("set_media_source"))
         assertTrue(methods.contains("set_campaign"))
+        assertTrue(methods.contains("get_experiment_assignment"))
+        assertFalse(methods.contains("get_cached_experiment_assignment"))
+        assertFalse(methods.contains("refresh_experiments"))
+        assertFalse(methods.contains("log_experiment_exposure"))
     }
 
     @Test

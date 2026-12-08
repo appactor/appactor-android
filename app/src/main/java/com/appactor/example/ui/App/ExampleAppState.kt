@@ -307,23 +307,6 @@ class ExampleAppState(
         )
     }
 
-    suspend fun refreshExperiments() {
-        AppActor.shared.refreshExperiments()
-        val key = experimentKeyInput.trim()
-        if (key.isNotEmpty()) {
-            val cached = AppActor.shared.cachedExperiment(key).assignment
-            recordExperiment(key, cached, "refresh")
-        }
-        log("experiments refreshed", ExampleLogTone.Success)
-    }
-
-    suspend fun logExperimentExposure() {
-        val key = experimentKeyInput.trim()
-        require(key.isNotEmpty()) { "Experiment key bos olamaz." }
-        AppActor.shared.logExperimentExposure(key)
-        log("experiment exposure logged -> $key", ExampleLogTone.Info)
-    }
-
     private suspend fun refreshStoreStatus() {
         storefront = AppActor.shared.getStorefront()
         storeCapabilities = AppActor.shared.getStoreCapabilities()

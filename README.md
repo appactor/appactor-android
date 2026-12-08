@@ -64,18 +64,15 @@ offerings.allOfferings                     // List<AppActorOffering>, current fi
 offerings["onboarding"]                    // by offeringKey
 val onboarding = AppActor.shared.getOffering("onboarding")   // fetch + lookup in one call
 
-// Synchronous cached lookup vs async evaluation & exposure reporting
-val cached = AppActor.shared.cachedExperiment("paywall_test")
+// Evaluate an experiment (uses 5-minute batch cache or fetches, auto-reporting explicit exposures)
 val paywall = AppActor.shared.experiment("paywall_test")
 if (paywall.isVariant("annual_first")) {
     showAnnualFirst()
-    AppActor.shared.logExperimentExposure("paywall_test")
 }
 paywall.variantKey                         // "control", "annual_first", … or null when not enrolled
 
 val showOnboarding = AppActor.shared.experiment("has_onboard").boolValue(defaultValue = true)
 val title = AppActor.shared.experiment("onboarding_flow")["title"]?.stringValue ?: "Welcome"
-AppActor.shared.refreshExperiments()       // batch evaluate all active experiments for the user
 ```
 
 ## Payment Restore & Retry Policy

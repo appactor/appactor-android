@@ -3,7 +3,6 @@ package com.appactor.android.api {
 
   public final class AppActor {
     method public suspend Object? activeEntitlementKeysOffline(kotlin.coroutines.Continuation<? super java.util.Set<? extends java.lang.String>>);
-    method public com.appactor.android.models.AppActorExperiment cachedExperiment(String experimentKey);
     method public boolean canMakePurchases(optional java.util.Set<? extends com.appactor.android.models.AppActorStoreCapability> requiredCapabilities);
     method public suspend Object? collectDeviceIdentifiers(kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? configure(android.content.Context context, String apiKey, optional String? appUserId, optional com.appactor.android.models.AppActorOptions options, kotlin.coroutines.Continuation<? super kotlin.Unit>);
@@ -33,14 +32,12 @@ package com.appactor.android.api {
     method public java.util.Set<com.appactor.android.models.AppActorStoreCapability> getStoreCapabilities();
     method public suspend Object? getStorefront(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorStorefront?>);
     method public boolean isAnonymous();
-    method public suspend Object? logExperimentExposure(String experimentKey, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? logIn(String newAppUserId, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
     method public suspend Object? logOut(kotlin.coroutines.Continuation<? super java.lang.Boolean>);
     method public suspend Object? offerings(boolean forceRefresh, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorOfferings>);
     method public suspend Object? offerings(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorOfferings>);
     method public suspend Object? purchase(android.app.Activity activity, com.appactor.android.models.AppActorPackage appActorPackage, optional String? placement, optional String? oldPurchaseToken, optional com.appactor.android.models.AppActorSubscriptionReplacementMode? replacementMode, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorPurchaseResult>);
     method @Deprecated public suspend Object? purchase(android.app.Activity activity, com.appactor.android.models.AppActorPurchaseParams params, optional String? placement, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorPurchaseResult>);
-    method public suspend Object? refreshExperiments(kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? reset(kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? restorePurchases(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
     method public suspend Object? setAd(String? ad, kotlin.coroutines.Continuation<? super kotlin.Unit>);

@@ -73,17 +73,15 @@ class AppActorExperimentManagerTests {
     }
 
     @Test
-    fun `experiment manager caches evaluated batch assignments and serves cached synchronously`() = runBlocking {
+    fun `experiment manager caches evaluated batch assignments across repeated reads`() = runBlocking {
         val mock = mockClient(response = successBatchResponse())
         val manager = createManager(mock)
 
         val first = manager.getAssignment("paywall_copy", "user_android_123")
         val second = manager.getAssignment("paywall_copy", "user_android_123")
-        val syncCached = manager.cached("paywall_copy", "user_android_123")
 
         assertEquals("variant_b", first?.variantKey)
         assertEquals("variant_b", second?.variantKey)
-        assertEquals("variant_b", syncCached?.variantKey)
         coVerify(exactly = 1) { mock.postExperimentsEvaluate("user_android_123", any(), any()) }
     }
 
@@ -130,7 +128,6 @@ class AppActorExperimentManagerTests {
 
         assertTrue(assignment != null)
         assertEquals("variant_b", assignment?.variantKey)
-        assertEquals("variant_b", manager.cached("paywall_copy", "user_android_A")?.variantKey)
     }
 
     @Test
@@ -216,7 +213,6 @@ class AppActorExperimentManagerTests {
         unblock.complete(Unit)
 
         assertTrue(failure.await() is CancellationException)
-        assertNull(manager.cached("paywall_copy"))
         assertNull(cacheStore.load("user_android_123"))
     }
 
@@ -237,7 +233,7 @@ class AppActorExperimentManagerTests {
     }
 
     @Test
-    fun `explicit exposure auto-reports once and manual logExposure dedups and skips holdout`() = runBlocking {
+    fun `explicit exposure auto-reports once on getAssignment and skips holdout`() = runBlocking {
         val mock = mockClient(
             response = AppActorBackendHttpResponse(
                 body = AppActorExperimentsEvaluateEnvelopeDTO(
@@ -295,10 +291,11 @@ class AppActorExperimentManagerTests {
         assertTrue(assigned?.target is AppActorExperimentTarget.Offering)
         assertEquals("off_exp_test", (assigned?.target as? AppActorExperimentTarget.Offering)?.offeringId)
         delay(50)
-        // Calling manual logExposure after auto-report is deduplicated.
-        manager.logExposure("explicit_exp", "user_exp_1")
-        // Calling logExposure on holdout variant is skipped cleanly.
-        manager.logExposure("holdout_exp", "user_exp_1")
+        // Second read serves cache and deduplicates explicit exposure reporting.
+        manager.getAssignment("explicit_exp", "user_exp_1")
+        // Reading holdout variant skips exposure reporting cleanly.
+        manager.getAssignment("holdout_exp", "user_exp_1")
+        delay(50)
 
         coVerify(exactly = 1) {
             mock.postExperimentExposure(
@@ -321,7 +318,7 @@ class AppActorExperimentManagerTests {
     }
 
     @Test
-    fun `logExposure skips assignment-mode and non-reportable experiments and refreshes offering overrides after TTL`() = runBlocking {
+    fun `getAssignment skips exposure on assignment-mode or non-reportable experiments and refreshes offering overrides after TTL`() = runBlocking {
         var nowMillis = 1_000_000L
         var evalCount = 0
         val mock = mockk<AppActorBackendClient>(relaxed = true)
@@ -408,9 +405,10 @@ class AppActorExperimentManagerTests {
         manager.refreshIfNeededForOfferingOverride("user_ttl_1")
         assertEquals("off_ttl_1", manager.activeOfferingOverrideId("user_ttl_1"))
 
-        // logExposure on assignment-mode or shouldReportExposure=false experiments must be a no-op.
-        manager.logExposure("assignment_only_exp", "user_ttl_1")
-        manager.logExposure("explicit_not_reportable", "user_ttl_1")
+        // getAssignment on assignment-mode or shouldReportExposure=false experiments must not report exposure.
+        manager.getAssignment("assignment_only_exp", "user_ttl_1")
+        manager.getAssignment("explicit_not_reportable", "user_ttl_1")
+        delay(50)
         coVerify(exactly = 0) { mock.postExperimentExposure(any(), any()) }
 
         // Within 5m TTL, refreshIfNeededForOfferingOverride skips backend call.

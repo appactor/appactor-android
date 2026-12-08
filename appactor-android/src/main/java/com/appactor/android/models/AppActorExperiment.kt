@@ -4,7 +4,7 @@ import kotlinx.serialization.json.JsonNull
 
 /**
  * A user's standing in one experiment — always returned, also when the user is not in it,
- * so callers never null-check. Use `AppActor.experiment(key)` or `AppActor.cachedExperiment(key)`.
+ * so callers never null-check. Use `AppActor.shared.experiment(key)`.
  */
 public data class AppActorExperiment(
     /** The developer-defined experiment key this was resolved for. */

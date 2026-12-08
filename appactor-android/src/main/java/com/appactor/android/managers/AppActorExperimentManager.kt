@@ -81,7 +81,6 @@ internal class AppActorExperimentManager(
     suspend fun getAssignment(
         experimentKey: String,
         appUserId: String,
-        autoReportExposure: Boolean = true,
     ): AppActorExperimentAssignment? {
         if (experimentKey.isBlank()) {
             throw AppActorError.InvalidConfiguration("experimentKey must not be blank.")
@@ -98,9 +97,7 @@ internal class AppActorExperimentManager(
         }
         if (cachedHit.first) {
             cachedHit.second?.let { assignment ->
-                if (autoReportExposure) {
-                    maybeAutoReportExposure(appUserId, assignment)
-                }
+                maybeAutoReportExposure(appUserId, assignment)
             }
             return cachedHit.second
         }
@@ -122,23 +119,10 @@ internal class AppActorExperimentManager(
             } ?: throw throwable.toAppActorError("Failed to evaluate experiments.")
         }
 
-        if (resolved != null && autoReportExposure) {
+        if (resolved != null) {
             maybeAutoReportExposure(appUserId, resolved)
         }
         return resolved
-    }
-
-    fun cached(
-        experimentKey: String,
-        appUserId: String? = null,
-    ): AppActorExperimentAssignment? {
-        if (experimentKey.isBlank()) return null
-        return stateLock.withLock {
-            if (appUserId != null) {
-                useAssignmentsOfLocked(appUserId)
-            }
-            cachedAssignments[experimentKey]?.assignment?.toPublic()
-        }
     }
 
     fun activeOfferingOverrideId(appUserId: String?): String? {
@@ -184,20 +168,6 @@ internal class AppActorExperimentManager(
                 }
         } ?: return
         maybeAutoReportExposure(appUserId, assignment)
-    }
-
-    suspend fun logExposure(
-        experimentKey: String,
-        appUserId: String,
-    ) {
-        if (experimentKey.isBlank()) {
-            throw AppActorError.InvalidConfiguration("experimentKey must not be blank.")
-        }
-        val assignment = cached(experimentKey, appUserId)
-            ?: getAssignment(experimentKey, appUserId, autoReportExposure = false)
-            ?: return
-        if (!isReportableExplicitExposure(assignment)) return
-        sendExposureOnce(appUserId, assignment)
     }
 
     private fun activeOfferingOverrideAssignmentLocked(appUserId: String): AppActorExperimentAssignment? {
