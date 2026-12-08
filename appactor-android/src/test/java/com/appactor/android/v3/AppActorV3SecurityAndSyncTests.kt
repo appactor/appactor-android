@@ -14,8 +14,11 @@ import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.client.AppActorHttpBackendClient
 import com.appactor.android.backend.client.AppActorResponseSignatureHeaders
 import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
+import com.appactor.android.backend.dto.AppActorBackendErrorDTO
 import com.appactor.android.backend.dto.AppActorCustomerDTO
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorGoogleBatchResultDTO
+import com.appactor.android.backend.dto.AppActorGoogleReceiptResponseDTO
 import com.appactor.android.backend.dto.AppActorGoogleSyncResponseDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
 import com.appactor.android.backend.dto.AppActorOfferingDTO
@@ -75,9 +78,12 @@ import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -784,5 +790,301 @@ class AppActorV3SecurityAndSyncTests {
             scheduler.shutdown()
             testScope.cancel()
         }
+    }
+
+    @Test
+    fun `dead letter without shouldAcknowledge leaves finishedOnDevice false and consumes when revived`() = runBlocking {
+        val queueStore = AppActorAtomicJsonReceiptQueueStore(context)
+        val storeAdapter = mockk<AppActorStoreAdapter>(relaxed = true)
+        val backendClient = mockk<AppActorBackendClient>(relaxed = true)
+        val customerManager = mockk<AppActorCustomerManager>(relaxed = true)
+        val identityStore = mockk<AppActorSharedPrefsIdentityStore>(relaxed = true)
+        every { identityStore.currentAppUserId } returns "user_revive_1"
+        coEvery { customerManager.cachedInfo("user_revive_1") } returns AppActorCustomerInfo(appUserId = "user_revive_1")
+
+        val drainer = AppActorReceiptQueueDrainer(
+            backendClient = backendClient,
+            storeAdapter = storeAdapter,
+            queueStore = queueStore,
+            customerManager = customerManager,
+            identityStore = identityStore,
+            offlineCustomerInfoBuilder = com.appactor.android.pipeline.AppActorOfflineCustomerInfoBuilder(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = "pk_test",
+                    options = AppActorConfiguration.Options(
+                        verifyResponseSignatures = false,
+                        requireResponseSignatures = false,
+                    ),
+                )
+            ),
+            onPipelineEvent = {},
+            dateProviderMillis = { System.currentTimeMillis() },
+            ensureProductEntitlements = { emptyMap() },
+            normalizeQueueItemForPosting = { item, _ -> item },
+            isPurchasePosted = { false },
+            markPurchasePosted = {},
+            finalizePostedPurchase = { finishItem ->
+                if (finishItem.finishedOnDevice) {
+                    true
+                } else {
+                    if (finishItem.shouldConsume) {
+                        storeAdapter.consumePurchase(finishItem.purchaseToken)
+                    } else if (finishItem.shouldAcknowledge && !finishItem.isAcknowledged) {
+                        storeAdapter.acknowledgePurchase(finishItem.purchaseToken)
+                    }
+                    true
+                }
+            },
+            resolveDeferredPurchaseCallbackIfNeeded = { _, _, _, _ -> null },
+            scheduleNextRetryWake = {},
+        )
+
+        val item = AppActorReceiptQueueItem(
+            key = "key_consumable_revive",
+            appUserId = "user_revive_1",
+            packageName = "com.appactor.test",
+            environment = "production",
+            productId = "coins_500",
+            productType = "consumable",
+            purchaseToken = "tok_coins_revive",
+            purchaseTime = "1710000000000",
+            purchaseState = "PURCHASED",
+            sourceIntent = "purchase",
+            idempotencyKey = "idem_revive_1",
+            phase = AppActorReceiptQueuePhase.Posting,
+            nextRetryAtMillis = 0L,
+            createdAtMillis = 1_000L,
+            lastUpdatedAtMillis = 1_000L,
+        )
+        queueStore.upsert(item)
+
+        coEvery { backendClient.postGoogleReceipt(any()) } returns AppActorBackendHttpResponse(
+            body = AppActorGoogleReceiptResponseDTO(
+                status = "permanent_error",
+                requestId = "req_perm_1",
+                error = AppActorBackendErrorDTO(code = "UNSUPPORTED_CONFIG", message = "Missing config"),
+                acknowledgePurchase = false,
+                consumePurchase = false,
+            ),
+            statusCode = 200,
+            requestId = "req_perm_1",
+            signatureVerified = true,
+        )
+        drainer.processClaimedItem(item, emptyMap())
+
+        val deadLettered = requireNotNull(queueStore.get(item.key))
+        assertEquals(AppActorReceiptQueuePhase.DeadLettered, deadLettered.phase)
+        assertFalse(deadLettered.finishedOnDevice)
+        assertTrue(deadLettered.lastError?.contains("not finalized locally") == true)
+        coVerify(exactly = 0) { storeAdapter.consumePurchase(any()) }
+        coVerify(exactly = 0) { storeAdapter.acknowledgePurchase(any()) }
+
+        // Revive dead letter after backend fix; backend confirms delivery with consumePurchase = true.
+        val revived = deadLettered.copy(phase = AppActorReceiptQueuePhase.Posting)
+        queueStore.upsert(revived)
+        coEvery { backendClient.postGoogleReceipt(any()) } returns AppActorBackendHttpResponse(
+            body = AppActorGoogleReceiptResponseDTO(
+                status = "ok",
+                requestId = "req_ok_revive",
+                customer = AppActorCustomerDTO(),
+                acknowledgePurchase = true,
+                consumePurchase = true,
+            ),
+            statusCode = 200,
+            requestId = "req_ok_revive",
+            signatureVerified = true,
+        )
+        drainer.processClaimedItem(revived, emptyMap())
+
+        coVerify(exactly = 1) { storeAdapter.consumePurchase("tok_coins_revive") }
+    }
+
+    @Test
+    fun `syncLifecyclePurchasesAssumingLocked preserves vanished snapshot when postGoogleSync returns retryable_error`() = runBlocking {
+        val snapshotStore = AppActorPlaySnapshotStore(context)
+        val queueStore = AppActorAtomicJsonReceiptQueueStore(context)
+        val backendClient = mockk<AppActorBackendClient>(relaxed = true)
+        val storeAdapter = mockk<AppActorStoreAdapter>(relaxed = true)
+        val customerManager = mockk<AppActorCustomerManager>(relaxed = true)
+        val identityStore = AppActorSharedPrefsIdentityStore(context).apply { setAppUserId("user_retry_sync") }
+
+        val offlineBuilder = com.appactor.android.pipeline.AppActorOfflineCustomerInfoBuilder(
+            AppActorConfiguration(
+                context = context,
+                apiKey = "pk_test",
+                options = AppActorConfiguration.Options(
+                    verifyResponseSignatures = false,
+                    requireResponseSignatures = false,
+                ),
+            )
+        )
+        val receiptDrainer = AppActorReceiptQueueDrainer(
+            backendClient = backendClient,
+            storeAdapter = storeAdapter,
+            queueStore = queueStore,
+            customerManager = customerManager,
+            identityStore = identityStore,
+            offlineCustomerInfoBuilder = offlineBuilder,
+            onPipelineEvent = {},
+            dateProviderMillis = { System.currentTimeMillis() },
+            ensureProductEntitlements = { emptyMap() },
+            normalizeQueueItemForPosting = { item, _ -> item },
+            isPurchasePosted = { false },
+            markPurchasePosted = {},
+            finalizePostedPurchase = { true },
+            resolveDeferredPurchaseCallbackIfNeeded = { _, _, _, _ -> null },
+            scheduleNextRetryWake = {},
+        )
+        val coordinator = AppActorRestoreSyncCoordinator(
+            backendClient = backendClient,
+            storeAdapter = storeAdapter,
+            queueStore = queueStore,
+            customerManager = customerManager,
+            identityStore = identityStore,
+            receiptQueueDrainer = receiptDrainer,
+            dateProviderMillis = { System.currentTimeMillis() },
+            ensureProductEntitlements = { emptyMap() },
+            enqueueAndProcess = { _, _, _, _, _ -> com.appactor.android.pipeline.ProcessingOutcome.Queued },
+            normalizePurchaseForPosting = { it },
+            resolveUnknownOneTimePurchase = { p, _ -> p },
+            consumePendingPurchaseUpdateContext = { null },
+            resolveDeferredPurchaseCallbackIfNeeded = { _, _, _, _ -> null },
+            markPurchasePosted = {},
+            finalizePostedPurchase = { true },
+            makeQueueItem = { p, u, s ->
+                AppActorReceiptQueueItem(
+                    key = "q_${p.purchaseToken}",
+                    appUserId = u ?: "user_retry_sync",
+                    packageName = "com.appactor.test",
+                    environment = "production",
+                    productId = p.productId,
+                    productType = p.productType.wireValue,
+                    purchaseToken = p.purchaseToken,
+                    purchaseTime = p.purchaseTimeMillis.toString(),
+                    purchaseState = "PURCHASED",
+                    sourceIntent = s,
+                    idempotencyKey = "idem_${p.purchaseToken}",
+                    phase = AppActorReceiptQueuePhase.NeedsPost,
+                    nextRetryAtMillis = 0L,
+                    createdAtMillis = 1_000L,
+                    lastUpdatedAtMillis = 1_000L,
+                )
+            },
+            queueItemForIncomingPurchase = { it },
+            playSnapshotStore = snapshotStore,
+        )
+
+        val subA = AppActorStorePurchase(
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+            purchaseToken = "tok_sub_vanished_a",
+            orderId = "GPA.A..0",
+            purchaseTimeMillis = 1_710_000_000_000L,
+            purchaseState = AppActorStorePurchaseState.Purchased,
+            basePlanId = "monthly001",
+            isAcknowledged = true,
+            isAutoRenewing = true,
+            obfuscatedAccountId = appActorGoogleObfuscatedAccountId("user_retry_sync"),
+        )
+        val subB = subA.copy(
+            productId = "com.appactor.pro.annual",
+            purchaseToken = "tok_sub_kept_b",
+            orderId = "GPA.B..0",
+            basePlanId = "annual001",
+        )
+        snapshotStore.saveSnapshot("user_retry_sync", listOf(subA, subB))
+        coEvery { storeAdapter.queryActivePurchases() } returns listOf(subB)
+
+        // Backend returns HTTP 200 with Loop-1 retryable_error on subB (so absent-token reconciliation was skipped).
+        coEvery { backendClient.postGoogleSync(any()) } returns AppActorBackendHttpResponse(
+            body = AppActorGoogleSyncResponseDTO(
+                appUserId = "user_retry_sync",
+                customer = AppActorCustomerDTO(),
+                syncedCount = 0,
+                results = listOf(
+                    AppActorGoogleBatchResultDTO(
+                        purchaseToken = "tok_sub_kept_b",
+                        productId = "com.appactor.pro.annual",
+                        basePlanId = "annual001",
+                        status = "retryable_error",
+                    )
+                ),
+                requestId = "req_sync_retryable",
+            ),
+            statusCode = 200,
+            requestId = "req_sync_retryable",
+            signatureVerified = true,
+        )
+        coordinator.syncLifecyclePurchasesAssumingLocked(
+            appUserIdOverride = "user_retry_sync",
+            trigger = AppActorRestoreSyncCoordinator.LifecycleSyncTrigger.Foreground,
+        )
+        // Vanished subA must STILL remain in snapshotStore for the next authoritative retry.
+        assertTrue(snapshotStore.loadSnapshot("user_retry_sync")?.entries?.containsKey("tok_sub_vanished_a") == true)
+
+        // Next sync succeeds -> authoritativeSnapshot = true still fires cleanly and removes subA.
+        coEvery { backendClient.postGoogleSync(any()) } returns AppActorBackendHttpResponse(
+            body = AppActorGoogleSyncResponseDTO(
+                appUserId = "user_retry_sync",
+                customer = AppActorCustomerDTO(),
+                syncedCount = 1,
+                results = listOf(
+                    AppActorGoogleBatchResultDTO(
+                        purchaseToken = "tok_sub_kept_b",
+                        productId = "com.appactor.pro.annual",
+                        basePlanId = "annual001",
+                        status = "synced",
+                    )
+                ),
+                requestId = "req_sync_ok",
+            ),
+            statusCode = 200,
+            requestId = "req_sync_ok",
+            signatureVerified = true,
+        )
+        coordinator.syncLifecyclePurchasesAssumingLocked(
+            appUserIdOverride = "user_retry_sync",
+            trigger = AppActorRestoreSyncCoordinator.LifecycleSyncTrigger.Foreground,
+        )
+        coVerify(exactly = 2) {
+            backendClient.postGoogleSync(match { it.authoritativeSnapshot == true })
+        }
+        assertFalse(snapshotStore.loadSnapshot("user_retry_sync")?.entries?.containsKey("tok_sub_vanished_a") == true)
+    }
+
+    @Test
+    fun `billing bridge executeWhenReady and queued drain fail promptly on shutdown without hanging`() = runBlocking {
+        val billingClient = mockk<BillingClient>(relaxed = true)
+        every { billingClient.isReady } returns false
+
+        // Case 1: calling queryPurchases after shutdown fails promptly without queuing forever.
+        val bridgePostShutdown = GooglePlayBillingClientBridge(
+            context = context,
+            billingClientFactory = { _, _ -> billingClient },
+        )
+        bridgePostShutdown.shutdown()
+        val postError = runCatching {
+            withTimeout(1_000L) {
+                bridgePostShutdown.queryPurchases(AppActorProductType.Subscription)
+            }
+        }.exceptionOrNull()
+        assertNotNull(postError)
+        assertTrue(postError is AppActorError.Unknown)
+
+        // Case 2: queued request racing with shutdown while startConnection is unresolved fails promptly.
+        val bridgeInFlight = GooglePlayBillingClientBridge(
+            context = context,
+            billingClientFactory = { _, _ -> billingClient },
+        )
+        val pendingCall = async {
+            runCatching {
+                bridgeInFlight.queryPurchases(AppActorProductType.Subscription)
+            }.exceptionOrNull()
+        }
+        yield()
+        bridgeInFlight.shutdown()
+        val inFlightError = withTimeout(1_000L) { pendingCall.await() }
+        assertNotNull(inFlightError)
     }
 }

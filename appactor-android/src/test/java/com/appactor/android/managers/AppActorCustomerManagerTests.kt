@@ -176,6 +176,23 @@ class AppActorCustomerManagerTests {
     }
 
     @Test
+    fun `isCustomerCacheFresh rejects backward clock drift exceeding five minutes`() = runBlocking {
+        var nowMillis = 10_000_000L
+        val mockClient = mockk<AppActorBackendClient>(relaxed = true)
+        coEvery { mockClient.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+        coEvery { mockClient.identify(any()) } returns freshCustomerResponse(
+            fixtureCustomer("fixtures/backend/customer_android_active.json")
+        )
+        val manager = createCustomerManager(mockClient, dateProviderMillis = { nowMillis })
+        manager.identify()
+        assertTrue(manager.isCustomerCacheFresh("user_android_123"))
+
+        // Rolling the device clock backward by 6 minutes must invalidate cache freshness.
+        nowMillis -= 6 * 60 * 1_000L
+        assertFalse(manager.isCustomerCacheFresh("user_android_123"))
+    }
+
+    @Test
     fun `active entitlement keys offline derives from active play purchases and offerings mapping`() = runBlocking {
         val mockClient = mockk<AppActorBackendClient>(relaxed = true)
         coEvery { mockClient.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())

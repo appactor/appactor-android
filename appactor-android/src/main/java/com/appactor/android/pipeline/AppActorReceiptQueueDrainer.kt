@@ -436,6 +436,7 @@ internal class AppActorReceiptQueueDrainer(
         // The posted ledger stays untouched: the backend never recorded this purchase, and the
         // startup revival must post it again once the backend accepts it.
         val finalized = finalizeDeadLetteredPurchase(item)
+        val localFinalizationSkipped = !finalized && !item.shouldAcknowledge
         val now = dateProviderMillis()
         val updated = item.copy(
             finishedOnDevice = finalized,
@@ -449,6 +450,7 @@ internal class AppActorReceiptQueueDrainer(
                 message = message,
                 retryCount = item.retryCount,
                 finalized = finalized,
+                localFinalizationSkipped = localFinalizationSkipped,
             ),
         )
         queueStore.update(updated)
@@ -482,10 +484,15 @@ internal class AppActorReceiptQueueDrainer(
 
     // A dead-lettered purchase was NOT confirmed delivered by the backend, so consumables must NEVER
     // be consumed and Play ack/consume flags are respected strictly (never inferred from productType).
+    // Returns true ONLY when the purchase is actually finalized on Play so revived items do not skip
+    // acknowledgePurchase / consumePurchase when later accepted by the backend.
     private suspend fun finalizeDeadLetteredPurchase(item: AppActorReceiptQueueItem): Boolean {
         if (item.finishedOnDevice) return true
-        if (!item.shouldAcknowledge || item.isAcknowledged) {
+        if (item.isAcknowledged && item.productType != AppActorProductType.Consumable.wireValue) {
             return true
+        }
+        if (!item.shouldAcknowledge) {
+            return false
         }
 
         return runCatching {
@@ -513,12 +520,15 @@ internal class AppActorReceiptQueueDrainer(
         message: String?,
         retryCount: Int,
         finalized: Boolean,
+        localFinalizationSkipped: Boolean,
     ): String? {
         val base = buildLastError(code, message, retryCount)
         return when {
             base == null && finalized -> "dead-letter finalized locally"
+            base == null && localFinalizationSkipped -> "dead-letter not finalized locally"
             base == null -> "dead-letter finalization failed"
             finalized -> "$base (finalized locally)"
+            localFinalizationSkipped -> "$base (not finalized locally)"
             else -> "$base (local finalization failed)"
         }
     }

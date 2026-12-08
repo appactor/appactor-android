@@ -230,9 +230,9 @@ internal class GooglePlayBillingClientBridge(
         // Failed rather than cancelled: whoever awaits it was not cancelled.
         activeConnectionAttempt?.completeExceptionally(shutDownError())
         activeConnectionAttempt = null
-        failPendingRequests(AppActorError.Unknown("Billing bridge was shut down before pending requests completed."))
         purchaseUpdatesChannel.close()
         bridgeScope.cancel()
+        failPendingRequests(shutDownError())
         billingClient.endConnection()
     }
 
@@ -709,7 +709,9 @@ internal class GooglePlayBillingClientBridge(
     private suspend fun <T> executeWhenReady(
         operation: suspend BillingClient.() -> T,
     ): T {
+        if (isShutDown) throw shutDownError()
         val queuedRequest = requestQueueMutex.withLock {
+            if (isShutDown) throw shutDownError()
             if (billingClient.isReady && pendingRequests.isEmpty() && requestDrainJob?.isActive != true) {
                 null
             } else {
@@ -718,6 +720,7 @@ internal class GooglePlayBillingClientBridge(
         }
 
         if (queuedRequest == null) {
+            if (isShutDown) throw shutDownError()
             return billingClient.operation()
         }
 
@@ -726,39 +729,83 @@ internal class GooglePlayBillingClientBridge(
     }
 
     private fun drainQueuedRequestsInBackground() {
+        if (isShutDown) return
         synchronized(requestDrainLock) {
-            if (requestDrainJob?.isActive == true) {
+            if (isShutDown || requestDrainJob?.isActive == true) {
                 return
             }
             requestDrainJob = bridgeScope.launch {
+                var inFlightRequest: QueuedBillingRequest? = null
                 try {
-                    while (isActive) {
+                    while (isActive && !isShutDown) {
                         val request = requestQueueMutex.withLock {
-                            if (pendingRequests.isEmpty()) null else pendingRequests.removeFirst()
+                            if (isShutDown || pendingRequests.isEmpty()) null else pendingRequests.removeFirst()
                         } ?: return@launch
+                        inFlightRequest = request
 
                         if (!billingClient.isReady) {
                             val connected = runCatching {
                                 awaitConnected(scheduleReconnectOnFailure = true)
                             }.isSuccess
+                            if (isShutDown) {
+                                inFlightRequest = null
+                                request.cancel(shutDownError())
+                                return@launch
+                            }
                             if (!connected || !billingClient.isReady) {
+                                var cancelledForShutdown = false
                                 requestQueueMutex.withLock {
-                                    pendingRequests.addFirst(request)
+                                    if (isShutDown) {
+                                        cancelledForShutdown = true
+                                    } else {
+                                        pendingRequests.addFirst(request)
+                                    }
+                                }
+                                inFlightRequest = null
+                                if (cancelledForShutdown) {
+                                    request.cancel(shutDownError())
                                 }
                                 return@launch
                             }
                         }
 
+                        if (isShutDown) {
+                            inFlightRequest = null
+                            request.cancel(shutDownError())
+                            return@launch
+                        }
+                        inFlightRequest = null
                         request.execute(billingClient)
                     }
                 } finally {
+                    inFlightRequest?.let { dangling ->
+                        if (isShutDown) {
+                            dangling.cancel(shutDownError())
+                        } else {
+                            runCatching {
+                                runBlocking {
+                                    requestQueueMutex.withLock {
+                                        if (isShutDown) {
+                                            dangling.cancel(shutDownError())
+                                        } else {
+                                            pendingRequests.addFirst(dangling)
+                                        }
+                                    }
+                                }
+                            }.onFailure {
+                                dangling.cancel(shutDownError())
+                            }
+                        }
+                    }
                     synchronized(requestDrainLock) {
                         requestDrainJob = null
                     }
-                    bridgeScope.launch {
-                        val hasPending = requestQueueMutex.withLock { pendingRequests.isNotEmpty() }
-                        if (billingClient.isReady && hasPending) {
-                            drainQueuedRequestsInBackground()
+                    if (!isShutDown) {
+                        bridgeScope.launch {
+                            val hasPending = requestQueueMutex.withLock { !isShutDown && pendingRequests.isNotEmpty() }
+                            if (billingClient.isReady && hasPending) {
+                                drainQueuedRequestsInBackground()
+                            }
                         }
                     }
                 }

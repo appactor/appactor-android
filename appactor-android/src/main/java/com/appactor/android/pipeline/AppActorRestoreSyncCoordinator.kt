@@ -452,6 +452,11 @@ internal class AppActorRestoreSyncCoordinator(
                         )
                     )
                     val body = requireNotNull(response.body) { "Google sync response body was null." }
+                    if (body.results.any { it.status == "retryable_error" }) {
+                        // Backend skips absent-token reconciliation on retryable Loop-1 errors, so
+                        // preserve playSnapshotStore until a clean snapshot confirms vanished subs.
+                        allChunksSucceeded = false
+                    }
                     val resolvedAppUserId = adoptResolvedAppUserId(
                         requestedAppUserId = syncAppUserId,
                         resolvedAppUserId = body.appUserId,

@@ -302,7 +302,8 @@ internal class AppActorCustomerManager(
     }
 
     private fun isCacheFresh(cachedAtMillis: Long): Boolean {
-        return dateProviderMillis() - cachedAtMillis < FOREGROUND_TTL_MILLIS
+        val ageMillis = dateProviderMillis() - cachedAtMillis
+        return ageMillis in -AppActorOfflineEntitlementManager.MAX_CLOCK_BACKWARD_DRIFT_MILLIS until FOREGROUND_TTL_MILLIS
     }
 
     private fun isWithinOfflineGrace(cachedAtMillis: Long): Boolean {
