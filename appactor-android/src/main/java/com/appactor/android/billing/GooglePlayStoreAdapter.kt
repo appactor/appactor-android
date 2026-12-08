@@ -855,6 +855,5 @@ private fun AppActorBillingPurchaseHistoryPayload.toHistoryRecord(
         obfuscatedAccountId = obfuscatedAccountId ?: request.obfuscatedAccountId,
         rawPurchaseData = rawPurchaseData,
         purchaseSignature = purchaseSignature,
-        quantity = quantity,
     )
 }

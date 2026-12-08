@@ -21,8 +21,6 @@ public data class AppActorPackage(
     val metadata: AppActorMetadata = emptyMap(),
     val tokenAmount: Int? = null,
     val position: Int? = null,
-    val oldPurchaseToken: String? = null,
-    val replacementMode: AppActorSubscriptionReplacementMode? = null,
     val offeringId: String? = null,
     /**
      * Ordered pricing phases of the resolved subscription offer (trial / intro phases first,

@@ -23,7 +23,6 @@ import com.appactor.android.internal.runtime.launchSharedRequest
 import com.appactor.android.internal.runtime.throwIfCancellation
 import com.appactor.android.models.AppActorDiagnosticsDataSource
 import com.appactor.android.models.AppActorError
-import com.appactor.android.models.AppActorOfferingsFetchPolicy
 import com.appactor.android.models.AppActorVerificationResult
 import com.appactor.android.models.AppActorMetadata
 import com.appactor.android.models.AppActorOffering
@@ -56,6 +55,7 @@ internal class AppActorOfferingsManager(
     private val storeAdapter: AppActorStoreAdapter,
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
     private val dateProviderMillis: () -> Long = { System.currentTimeMillis() },
+    private val offeringOverrideIdProvider: (() -> String?)? = null,
 ) {
 
     private val stateMutex = Mutex()
@@ -74,64 +74,40 @@ internal class AppActorOfferingsManager(
     @Volatile
     private var fallbackDTO: AppActorOfferingsEnvelopeDTO? = null
 
-    suspend fun getOfferings(
-        fetchPolicy: AppActorOfferingsFetchPolicy = AppActorOfferingsFetchPolicy.FreshIfStale,
-    ): AppActorOfferings {
+    suspend fun getOfferings(forceRefresh: Boolean = false): AppActorOfferings {
+        if (forceRefresh) {
+            return applyOfferingOverride(executeFetchOrAwait(forceRefresh = true))
+        }
         // Phase 1: Check state under lock, capture what to do, release lock immediately
         val action = stateMutex.withLock {
-            // Fresh cache → return immediately
+            // Fresh cache -> return immediately
             if (isMemoryCacheFreshLocked()) {
                 lastLoadSource = AppActorDiagnosticsDataSource.Cache
-                return requireNotNull(cachedOfferings)
+                return applyOfferingOverride(requireNotNull(cachedOfferings))
             }
 
-            when (fetchPolicy) {
-                AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh -> {
-                    suitableInMemoryCacheLocked()?.let { stale ->
-                        lastLoadSource = AppActorDiagnosticsDataSource.Cache
-                        if (inFlight == null) {
-                            val request = CompletableDeferred<AppActorOfferings>()
-                            inFlight = request
-                            launchBackgroundRefresh(request, cacheGeneration)
-                        }
-                        return stale
-                    }
-
-                    inFlight?.let { existing ->
-                        return@withLock OfferingsAction.Await(existing)
-                    }
-
-                    loadCachedPayloadForImmediateReturnLocked()
-                        ?.let { cachedValue ->
-                            // inFlight is null here: an existing one returned Await just above.
-                            return@withLock OfferingsAction.ReturnCachedPayload(
-                                cachedValue = cachedValue,
-                                generation = cacheGeneration,
-                                refreshRequest = CompletableDeferred<AppActorOfferings>().also { inFlight = it },
-                            )
-                        }
-                    }
-
-                AppActorOfferingsFetchPolicy.CacheOnly -> {
-                    suitableInMemoryCacheLocked()?.let { cached ->
-                        lastLoadSource = AppActorDiagnosticsDataSource.Cache
-                        return cached
-                    }
-
-                    loadCachedPayloadForImmediateReturnLocked()
-                        ?.let { cachedValue ->
-                            return@withLock OfferingsAction.ReturnCachedPayload(
-                                cachedValue = cachedValue,
-                                generation = cacheGeneration,
-                                refreshRequest = null,
-                            )
-                        }
-
-                    throw AppActorError.InvalidConfiguration("Offerings cache miss.")
+            suitableInMemoryCacheLocked()?.let { stale ->
+                lastLoadSource = AppActorDiagnosticsDataSource.Cache
+                if (inFlight == null) {
+                    val request = CompletableDeferred<AppActorOfferings>()
+                    inFlight = request
+                    launchBackgroundRefresh(request, cacheGeneration)
                 }
-
-                AppActorOfferingsFetchPolicy.FreshIfStale -> Unit
+                return applyOfferingOverride(stale)
             }
+
+            inFlight?.let { existing ->
+                return@withLock OfferingsAction.Await(existing)
+            }
+
+            loadCachedPayloadForImmediateReturnLocked()
+                ?.let { cachedValue ->
+                    return@withLock OfferingsAction.ReturnCachedPayload(
+                        cachedValue = cachedValue,
+                        generation = cacheGeneration,
+                        refreshRequest = CompletableDeferred<AppActorOfferings>().also { inFlight = it },
+                    )
+                }
 
             // Cold cache — join or start the fetch, awaited outside the lock
             OfferingsAction.Await(inFlight ?: startFetchLocked(forceRefresh = false))
@@ -139,23 +115,13 @@ internal class AppActorOfferingsManager(
 
         // Phase 2: Execute action WITHOUT holding the lock
         return when (action) {
-            is OfferingsAction.Await -> action.deferred.await()
+            is OfferingsAction.Await -> applyOfferingOverride(action.deferred.await())
             is OfferingsAction.ReturnCachedPayload -> try {
-                enrichAndCache(seedOf(action.cachedValue), action.generation)
+                applyOfferingOverride(enrichAndCache(seedOf(action.cachedValue), action.generation))
             } finally {
-                // The refresh is the only code that completes and clears the inFlight request
-                // planted in phase 1, so it must start even when enrichment throws or the caller
-                // is cancelled; otherwise every later offerings call awaits that request forever.
                 action.refreshRequest?.let { launchBackgroundRefresh(it, action.generation) }
             }
         }
-    }
-
-    suspend fun getOfferings(forceRefresh: Boolean): AppActorOfferings {
-        if (forceRefresh) {
-            return executeFetchOrAwait(forceRefresh = true)
-        }
-        return getOfferings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh)
     }
 
     suspend fun prefetchForBootstrap(): AppActorDiagnosticsDataSource? {
@@ -227,7 +193,7 @@ internal class AppActorOfferingsManager(
         return cachedValue
     }
 
-    fun cached(): AppActorOfferings? = cachedOfferings
+    fun cached(): AppActorOfferings? = cachedOfferings?.let(::applyOfferingOverride)
 
     fun lastLoadSource(): AppActorDiagnosticsDataSource? = lastLoadSource
 
@@ -610,11 +576,12 @@ internal class AppActorOfferingsManager(
         }
 
         val allOfferings = linkedMapOf<String, AppActorOffering>().apply {
-            offeringPairs.forEach { offering -> put(offering.id, offering) }
+            offeringPairs.forEach { offering -> put(offering.offeringKey, offering) }
         }
         val currentOfferingId = dto.data.currentOffering?.id
-        val currentOffering = currentOfferingId?.let(allOfferings::get)
-            ?: allOfferings.values.firstOrNull { it.isCurrent }
+        val currentOffering = currentOfferingId?.let { targetId ->
+            allOfferings.values.firstOrNull { it.id == targetId }
+        } ?: allOfferings.values.firstOrNull { it.isCurrent }
 
         if (allOfferings.isEmpty() && productRequests.isNotEmpty()) {
             val unresolvedSummary = droppedPackageRefs.ifEmpty {
@@ -640,6 +607,24 @@ internal class AppActorOfferingsManager(
             all = allOfferings,
             productEntitlements = dto.data.productEntitlements,
         )
+    }
+
+    private fun applyOfferingOverride(offerings: AppActorOfferings): AppActorOfferings {
+        val overrideId = offeringOverrideIdProvider?.invoke()?.takeIf { it.isNotBlank() }
+            ?: return offerings
+        val overridden = offerings.all.values.firstOrNull {
+            it.id == overrideId || it.offeringKey == overrideId
+        } ?: return offerings
+        if (offerings.current?.id == overridden.id) return offerings
+        val updatedCurrent = overridden.copy(isCurrent = true)
+        val updatedAll = offerings.all.mapValues { (_, offering) ->
+            when {
+                offering.id == updatedCurrent.id -> updatedCurrent
+                offering.isCurrent -> offering.copy(isCurrent = false)
+                else -> offering
+            }
+        }
+        return offerings.copy(current = updatedCurrent, all = updatedAll)
     }
 
     private fun shouldFallbackToCache(throwable: Throwable): Boolean {

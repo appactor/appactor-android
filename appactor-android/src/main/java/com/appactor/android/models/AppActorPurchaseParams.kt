@@ -37,12 +37,13 @@ internal fun AppActorPurchaseParams.toAppActorPackage(): AppActorPackage {
         basePlanId = basePlanId,
         offerId = offerId,
         metadata = metadata,
-        oldPurchaseToken = oldPurchaseToken,
-        replacementMode = replacementMode,
     )
 }
 
-internal fun AppActorPackage.toPurchaseParams(): AppActorPurchaseParams {
+internal fun AppActorPackage.toPurchaseParams(
+    oldPurchaseToken: String? = null,
+    replacementMode: AppActorSubscriptionReplacementMode? = null,
+): AppActorPurchaseParams {
     return AppActorPurchaseParams(
         productId = productId,
         storeProductId = storeProductId,

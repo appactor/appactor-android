@@ -1,20 +1,17 @@
 package com.appactor.plugin.requests
 
 import com.appactor.android.api.AppActor
-import com.appactor.android.models.AppActorOfferingsFetchPolicy
 import com.appactor.plugin.encoding.OfferingsSurrogate
 import com.appactor.plugin.infrastructure.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 internal class GetOfferingsRequest private constructor(
-    private val fetchPolicy: AppActorOfferingsFetchPolicy?,
+    private val forceRefresh: Boolean,
 ) : PluginRequest {
 
     override suspend fun execute(): PluginResult {
-        val offerings = AppActor.offerings(
-            fetchPolicy = fetchPolicy ?: AppActorOfferingsFetchPolicy.FreshIfStale,
-        )
+        val offerings = AppActor.offerings(forceRefresh = forceRefresh)
         return PluginResult.encoding(OfferingsSurrogate.serializer(), OfferingsSurrogate(offerings))
     }
 
@@ -27,17 +24,16 @@ internal class GetOfferingsRequest private constructor(
             } else {
                 PluginCoder.json.decodeFromString(Params.serializer(), json)
             }
-            return GetOfferingsRequest(
-                fetchPolicy = AppActorOfferingsFetchPolicy.fromWireValue(
-                    params.fetchPolicy ?: params.fetchPolicyAlias
-                )
-            )
+            val resolvedForceRefresh = params.forceRefresh
+                ?: params.forceRefreshAlias
+                ?: false
+            return GetOfferingsRequest(forceRefresh = resolvedForceRefresh)
         }
 
         @Serializable
         private data class Params(
-            @SerialName("fetch_policy") val fetchPolicy: String? = null,
-            @SerialName("fetchPolicy") val fetchPolicyAlias: String? = null,
+            @SerialName("force_refresh") val forceRefresh: Boolean? = null,
+            @SerialName("forceRefresh") val forceRefreshAlias: Boolean? = null,
         )
     }
 }

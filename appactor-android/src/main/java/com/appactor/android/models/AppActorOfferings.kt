@@ -10,18 +10,18 @@ public data class AppActorOfferings(
     public val allOfferings: List<AppActorOffering>
         get() = all.values.sortedWith(compareBy({ !it.isCurrent }, { it.offeringKey }))
 
-    /** Lookup by server `id` (the key of [all]). For the dashboard key use [getOffering]. */
-    public fun offering(id: String): AppActorOffering? = all[id]
+    /** Lookup by [AppActorOffering.offeringKey] (or fallback to server [AppActorOffering.id]). */
+    public fun offering(id: String): AppActorOffering? = getOffering(id)
 
     /**
-     * Returns the offering with the given [AppActorOffering.offeringKey], or `null`.
+     * Returns the offering with the given [AppActorOffering.offeringKey] (or fallback server `id`), or `null`.
      *
      * ```kotlin
      * val onboarding = offerings.getOffering("onboarding")
      * ```
      */
     public fun getOffering(offeringKey: String): AppActorOffering? =
-        all.values.firstOrNull { it.offeringKey == offeringKey }
+        all[offeringKey] ?: all.values.firstOrNull { it.id == offeringKey }
 
     /** `offerings["onboarding"]` — same as [getOffering]. */
     public operator fun get(offeringKey: String): AppActorOffering? = getOffering(offeringKey)

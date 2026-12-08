@@ -4,7 +4,7 @@ import kotlinx.serialization.json.JsonNull
 
 /**
  * A user's standing in one experiment — always returned, also when the user is not in it,
- * so callers never null-check. Use `AppActor.getExperiment(experimentKey)` to get one (examples there).
+ * so callers never null-check. Use `AppActor.experiment(key)` or `AppActor.cachedExperiment(key)`.
  */
 public data class AppActorExperiment(
     /** The developer-defined experiment key this was resolved for. */
@@ -23,6 +23,14 @@ public data class AppActorExperiment(
     /** The variant's payload; a JSON `null` value when not enrolled. */
     public val payload: AppActorConfigValue
         get() = assignment?.payload ?: NULL_VALUE
+
+    /** `true` when the user was placed in a holdout variant for this experiment. */
+    public val isHoldout: Boolean
+        get() = assignment?.isHoldout == true
+
+    /** Variant delivery target (offering, screen revision, or remote config), if configured. */
+    public val target: AppActorExperimentTarget?
+        get() = assignment?.target
 
     /** `true` when the user is enrolled in the variant with this key. */
     public fun isVariant(variantKey: String): Boolean = assignment?.variantKey == variantKey

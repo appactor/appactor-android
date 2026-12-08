@@ -44,9 +44,9 @@ import com.appactor.android.models.AppActorErrorCallback
 import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
-import com.appactor.android.models.AppActorOfferingsFetchPolicy
 import com.appactor.android.models.AppActorOptions
 import com.appactor.android.models.AppActorPackage
+import com.appactor.android.models.AppActorSubscriptionReplacementMode
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.models.AppActorPurchaseParams
 import com.appactor.android.models.AppActorPurchaseResult
@@ -392,16 +392,12 @@ public object AppActor {
     }
 
     internal suspend fun configure(configuration: AppActorConfiguration): Unit {
-        val startupRuntime = transitionMutex.withLock {
+        transitionMutex.withLock {
             if (resetWipe != null || runtime != null) {
-                return@withLock null
+                return@withLock
             }
             bumpIdentityEpochLocked()
             configureInternal(configuration)
-            runtime
-        }
-        if (startupRuntime != null) {
-            awaitStartupIfNeeded(startupRuntime)
         }
     }
 
@@ -411,9 +407,9 @@ public object AppActor {
         appUserId: String? = null,
         options: AppActorOptions = AppActorOptions(),
     ) {
-        val startupRuntime = lockedTransition("Failed to configure AppActor.") {
+        lockedTransition("Failed to configure AppActor.") {
             if (resetWipe != null || runtime != null) {
-                return@lockedTransition null
+                return@lockedTransition
             }
             bumpIdentityEpochLocked()
             configureInternal(
@@ -424,10 +420,6 @@ public object AppActor {
                     options = options.toLegacyOptions(),
                 ),
             )
-            runtime
-        }
-        if (startupRuntime != null) {
-            awaitStartupIfNeeded(startupRuntime)
         }
     }
 
@@ -631,15 +623,12 @@ public object AppActor {
     }
 
     public suspend fun offerings(): AppActorOfferings {
-        return offerings(fetchPolicy = AppActorOfferingsFetchPolicy.FreshIfStale)
+        return offerings(forceRefresh = false)
     }
 
-    public suspend fun offerings(
-        fetchPolicy: AppActorOfferingsFetchPolicy,
-    ): AppActorOfferings {
+    public suspend fun offerings(forceRefresh: Boolean): AppActorOfferings {
         val currentRuntime = requireConfiguredRuntime()
-        awaitStartupIfNeeded(currentRuntime)
-        return currentRuntime.offeringsManager.getOfferings(fetchPolicy = fetchPolicy).also {
+        return currentRuntime.offeringsManager.getOfferings(forceRefresh = forceRefresh).also {
             persistOfferingsSource(
                 runtimeSessionId = currentRuntime.sessionId,
                 source = currentRuntime.offeringsManager.lastLoadSource(),
@@ -655,26 +644,8 @@ public object AppActor {
      * AppActor.shared.getOffering("onboarding")?.annual?.let { AppActor.shared.purchase(activity, it) }
      * ```
      */
-    public suspend fun getOffering(
-        offeringKey: String,
-        fetchPolicy: AppActorOfferingsFetchPolicy = AppActorOfferingsFetchPolicy.FreshIfStale,
-    ): AppActorOffering? = offerings(fetchPolicy).getOffering(offeringKey)
-
-    internal suspend fun offerings(forceRefresh: Boolean = false): AppActorOfferings {
-        return if (forceRefresh) {
-            requireConfiguredRuntime().let { currentRuntime ->
-                awaitStartupIfNeeded(currentRuntime)
-                currentRuntime.offeringsManager.getOfferings(forceRefresh = true).also {
-                    persistOfferingsSource(
-                        runtimeSessionId = currentRuntime.sessionId,
-                        source = currentRuntime.offeringsManager.lastLoadSource(),
-                    )
-                }
-            }
-        } else {
-            offerings(fetchPolicy = AppActorOfferingsFetchPolicy.ReturnCachedThenRefresh)
-        }
-    }
+    public suspend fun getOffering(offeringKey: String): AppActorOffering? =
+        offerings().getOffering(offeringKey)
 
     /**
      * Sets bundled JSON as fallback offerings for first-launch offline scenarios: a saved
@@ -701,6 +672,15 @@ public object AppActor {
     }
 
     internal suspend fun getCustomerInfo(forceRefresh: Boolean = false): AppActorCustomerInfo {
+        val initialRuntime = currentRuntimeSnapshot()
+        if (!forceRefresh && initialRuntime != null) {
+            val currentUserId = initialRuntime.identityStore.currentAppUserId
+            val hasLocalCache = initialRuntime.lastCustomerInfo != AppActorCustomerInfo.empty ||
+                (currentUserId != null && initialRuntime.customerManager.cachedInfo(currentUserId) != null)
+            if (!hasLocalCache) {
+                awaitStartupIfNeeded(initialRuntime)
+            }
+        }
         return executeGuardedRead(resolveAppUserId = true) { snapshot ->
             val (info, source) = try {
                 snapshot.runtime.customerManager.getCustomerInfo(
@@ -804,6 +784,7 @@ public object AppActor {
             runtime?.let { current ->
                 AppActorOperationSnapshot(
                     runtime = current,
+                    epoch = identityEpoch,
                     appUserId = current.identityStore.currentAppUserId ?: return false,
                 )
             }
@@ -1033,6 +1014,52 @@ public object AppActor {
 
     public fun getRemoteConfigInt(key: String): Int? = getRemoteConfig(key)?.intValue
 
+    /**
+     * Returns the cached standing for [experimentKey] synchronously without suspending or calling
+     * the network. Never returns `null`.
+     */
+    public fun cachedExperiment(experimentKey: String): AppActorExperiment {
+        val currentRuntime = currentRuntimeSnapshot()
+        val assignment = if (currentRuntime != null && experimentKey.isNotBlank()) {
+            currentRuntime.experimentManager.cached(
+                experimentKey = experimentKey,
+                appUserId = currentRuntime.identityStore.currentAppUserId,
+            )
+        } else {
+            null
+        }
+        return AppActorExperiment(experimentKey, assignment)
+    }
+
+    /**
+     * Resolves the user's standing in an experiment (via batch evaluation and cached assignments).
+     * Never `null`: when not enrolled, reports `isEnrolled == false`, `variantKey == null`, and
+     * typed getters return their defaults.
+     */
+    public suspend fun experiment(experimentKey: String): AppActorExperiment =
+        AppActorExperiment(experimentKey, getExperimentAssignment(experimentKey))
+
+    /** Refreshes all active experiment assignments for the current user in one batch call. */
+    public suspend fun refreshExperiments() {
+        executeGuardedRead(resolveAppUserId = true) { snapshot ->
+            snapshot.runtime.experimentManager.refresh(snapshot.appUserId)
+            persistLastRequestIdIfCurrent(snapshot, snapshot.runtime.experimentManager.requestId())
+        }
+    }
+
+    /** Manually records an explicit exposure event for [experimentKey] (skipped for holdouts and deduped). */
+    public suspend fun logExperimentExposure(experimentKey: String) {
+        if (experimentKey.isBlank()) {
+            throw AppActorError.InvalidConfiguration("experimentKey must not be blank.")
+        }
+        executeGuardedRead(resolveAppUserId = true) { snapshot ->
+            snapshot.runtime.experimentManager.logExposure(
+                experimentKey = experimentKey,
+                appUserId = snapshot.appUserId,
+            )
+        }
+    }
+
     public suspend fun getExperimentAssignment(experimentKey: String): AppActorExperimentAssignment? {
         if (experimentKey.isBlank()) {
             throw AppActorError.InvalidConfiguration("experimentKey must not be blank.")
@@ -1048,22 +1075,10 @@ public object AppActor {
     }
 
     /**
-     * Resolves the user's standing in an experiment.
-     *
-     * Never `null`: when the user is not in the experiment the result reports
-     * `isEnrolled == false`, `variantKey == null`, and every typed getter returns its default.
-     * Same caching and errors as [getExperimentAssignment].
-     *
-     * ```kotlin
-     * val paywall = AppActor.shared.getExperiment("paywall_test")
-     * if (paywall.isVariant("annual_first")) showAnnualFirst()
-     *
-     * val showOnboarding = AppActor.shared.getExperiment("has_onboard").boolValue(defaultValue = true)
-     * val title = AppActor.shared.getExperiment("onboarding_flow")["title"]?.stringValue ?: "Welcome"
-     * ```
+     * Alias for [experiment]. Resolves the user's standing in an experiment.
      */
     public suspend fun getExperiment(experimentKey: String): AppActorExperiment =
-        AppActorExperiment(experimentKey, getExperimentAssignment(experimentKey))
+        experiment(experimentKey)
 
     public suspend fun getStorefront(): AppActorStorefront? {
         val currentRuntime = currentRuntimeSnapshot() ?: return null
@@ -1093,26 +1108,24 @@ public object AppActor {
     public suspend fun purchase(
         activity: Activity,
         appActorPackage: AppActorPackage,
-    ): AppActorPurchaseResult = purchase(
-        activity = activity,
-        appActorPackage = appActorPackage,
-        placement = null,
-    )
-
-    public suspend fun purchase(
-        activity: Activity,
-        appActorPackage: AppActorPackage,
-        placement: String?,
+        placement: String? = null,
+        oldPurchaseToken: String? = null,
+        replacementMode: AppActorSubscriptionReplacementMode? = null,
     ): AppActorPurchaseResult {
+        val activityRef = java.lang.ref.WeakReference(activity)
         val snapshot = captureOperationSnapshot(resolveAppUserId = true)
         require(appActorPackage.productId.isNotBlank()) {
             "purchase package must contain a non-blank productId."
         }
+        val targetActivity = activityRef.get()
+            ?: throw AppActorError.PurchaseFailed("Activity is no longer available to start purchase.")
         val result = snapshot.runtime.paymentProcessor.purchase(
-            activity = activity,
+            activity = targetActivity,
             appActorPackage = appActorPackage,
             appUserIdOverride = snapshot.appUserId,
             placement = placement,
+            oldPurchaseToken = oldPurchaseToken,
+            replacementMode = replacementMode,
         )
         handlePurchaseResult(snapshot, result)
         return result
@@ -1125,24 +1138,14 @@ public object AppActor {
     public suspend fun purchase(
         activity: Activity,
         params: AppActorPurchaseParams,
-    ): AppActorPurchaseResult = purchase(
-        activity = activity,
-        params = params,
-        placement = null,
-    )
-
-    @Deprecated(
-        message = "Prefer AppActor.purchase(activity, appActorPackage). " +
-            "AppActorPurchaseParams is only for explicit direct Play Store targets.",
-    )
-    public suspend fun purchase(
-        activity: Activity,
-        params: AppActorPurchaseParams,
-        placement: String?,
+        placement: String? = null,
     ): AppActorPurchaseResult {
+        val activityRef = java.lang.ref.WeakReference(activity)
         val snapshot = captureOperationSnapshot(resolveAppUserId = true)
+        val targetActivity = activityRef.get()
+            ?: throw AppActorError.PurchaseFailed("Activity is no longer available to start purchase.")
         val result = snapshot.runtime.paymentProcessor.purchase(
-            activity = activity,
+            activity = targetActivity,
             params = params,
             appUserIdOverride = snapshot.appUserId,
             placement = placement,
@@ -1481,7 +1484,7 @@ public object AppActor {
 
     private suspend fun captureOperationSnapshot(
         resolveAppUserId: Boolean,
-        awaitBootstrapCompletion: Boolean = true,
+        awaitBootstrapCompletion: Boolean = false,
     ): AppActorOperationSnapshot {
         val currentRuntime = currentRuntimeSnapshot()
         if (awaitBootstrapCompletion && currentRuntime != null) {

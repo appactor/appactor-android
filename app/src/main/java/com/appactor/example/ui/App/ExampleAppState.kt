@@ -298,12 +298,30 @@ class ExampleAppState(
     suspend fun getExperimentAssignment() {
         val key = experimentKeyInput.trim()
         require(key.isNotEmpty()) { "Experiment key bos olamaz." }
-        val assignment = AppActor.shared.getExperimentAssignment(key)
+        val experiment = AppActor.shared.experiment(key)
+        val assignment = experiment.assignment
         recordExperiment(key, assignment, "network")
         log(
             if (assignment == null) "experiment miss -> $key" else "experiment hit -> $key/${assignment.variantKey}",
             if (assignment == null) ExampleLogTone.Warn else ExampleLogTone.Success,
         )
+    }
+
+    suspend fun refreshExperiments() {
+        AppActor.shared.refreshExperiments()
+        val key = experimentKeyInput.trim()
+        if (key.isNotEmpty()) {
+            val cached = AppActor.shared.cachedExperiment(key).assignment
+            recordExperiment(key, cached, "refresh")
+        }
+        log("experiments refreshed", ExampleLogTone.Success)
+    }
+
+    suspend fun logExperimentExposure() {
+        val key = experimentKeyInput.trim()
+        require(key.isNotEmpty()) { "Experiment key bos olamaz." }
+        AppActor.shared.logExperimentExposure(key)
+        log("experiment exposure logged -> $key", ExampleLogTone.Info)
     }
 
     private suspend fun refreshStoreStatus() {

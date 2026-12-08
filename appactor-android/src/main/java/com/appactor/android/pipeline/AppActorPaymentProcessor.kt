@@ -246,6 +246,8 @@ internal class AppActorPaymentProcessor(
         appActorPackage: AppActorPackage,
         appUserIdOverride: String? = null,
         placement: String? = null,
+        oldPurchaseToken: String? = null,
+        replacementMode: AppActorSubscriptionReplacementMode? = null,
     ): AppActorPurchaseResult {
         if (!purchaseMutex.tryLock()) {
             throw AppActorError.PurchaseAlreadyInProgress
@@ -261,7 +263,11 @@ internal class AppActorPaymentProcessor(
                 ?: identityStore.ensureAppUserId()
             return purchaseWithTarget(
                 activity = activity,
-                target = appActorPackage.toResolvedPurchaseTarget(appUserId),
+                target = appActorPackage.toResolvedPurchaseTarget(
+                    appUserId = appUserId,
+                    oldPurchaseToken = oldPurchaseToken,
+                    replacementMode = replacementMode,
+                ),
                 appUserIdOverride = appUserId,
                 placement = placement,
             )
@@ -1074,6 +1080,8 @@ internal class AppActorPaymentProcessor(
             override val requestId: String?,
             val errorCode: String?,
             val errorMessage: String?,
+            val acknowledgePurchase: Boolean = false,
+            val consumePurchase: Boolean = false,
         ) : ReceiptPipelineStatus
     }
 
@@ -1125,6 +1133,8 @@ internal fun AppActorGoogleReceiptResponseDTO.toPipelineStatus(): AppActorPaymen
             requestId = requestId,
             errorCode = error?.code,
             errorMessage = error?.message,
+            acknowledgePurchase = acknowledgePurchase ?: false,
+            consumePurchase = consumePurchase ?: false,
         )
     }
 }

@@ -10,6 +10,17 @@ internal data class AppActorExperimentAssignmentEnvelopeDTO(
 ) : AppActorRequestIdCarrier
 
 @Serializable
+internal data class AppActorExperimentsEvaluateEnvelopeDTO(
+    val data: AppActorExperimentsEvaluateDataDTO,
+    override val requestId: String? = null,
+) : AppActorRequestIdCarrier
+
+@Serializable
+internal data class AppActorExperimentsEvaluateDataDTO(
+    val assignments: Map<String, AppActorExperimentAssignmentResponseDTO> = emptyMap(),
+)
+
+@Serializable
 internal data class AppActorExperimentAssignmentResponseDTO(
     val inExperiment: Boolean = false,
     val reason: String? = null,
@@ -22,6 +33,8 @@ internal data class AppActorExperimentAssignmentResponseDTO(
 internal data class AppActorExperimentDTO(
     val id: String,
     val key: String,
+    val exposureMode: String? = null,
+    val shouldReportExposure: Boolean? = null,
 )
 
 @Serializable
@@ -30,4 +43,31 @@ internal data class AppActorExperimentVariantDTO(
     val key: String,
     val valueType: String? = null,
     val payload: JsonElement,
+    val target: AppActorExperimentTargetDTO? = null,
+    val isHoldout: Boolean? = null,
+)
+
+@Serializable
+internal data class AppActorExperimentTargetDTO(
+    val type: String,
+    val offeringId: String? = null,
+    val screenRevisionId: String? = null,
+    val remoteConfigValueId: String? = null,
+)
+
+@Serializable
+internal data class AppActorExperimentExposureRequestDTO(
+    val experimentId: String,
+    val variantId: String,
+)
+
+@Serializable
+internal data class AppActorExperimentExposureEnvelopeDTO(
+    val data: AppActorExperimentExposureDataDTO? = null,
+    override val requestId: String? = null,
+) : AppActorRequestIdCarrier
+
+@Serializable
+internal data class AppActorExperimentExposureDataDTO(
+    val accepted: Boolean = true,
 )

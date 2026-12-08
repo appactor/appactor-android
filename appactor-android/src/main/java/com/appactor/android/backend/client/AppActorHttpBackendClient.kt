@@ -7,6 +7,9 @@ import com.appactor.android.backend.dto.AppActorBackendErrorDTO
 import com.appactor.android.backend.dto.AppActorBackendErrorEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
+import com.appactor.android.backend.dto.AppActorExperimentsEvaluateEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptResponseDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
@@ -150,6 +153,50 @@ internal class AppActorHttpBackendClient(
             .newBuilder()
             .also { builder -> AppActorAuthHeaderProvider.apply(builder, configuration, path) }
             .build()
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun postExperimentsEvaluate(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+    ): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "experiments", "evaluate"),
+            queryParameters = listOf(
+                "app_user_id" to appUserId,
+            ) + listOfNotNull(
+                appVersion?.takeIf { it.isNotBlank() }?.let { "app_version" to it },
+                country?.takeIf { it.isNotBlank() }?.let { "country" to it },
+            ),
+        )
+        val path = extractPath(url)
+        val httpRequest = Request.Builder()
+            .url(url)
+            .post(ByteArray(0).toRequestBody(null))
+            .header("Accept", "application/json")
+            .build()
+            .newBuilder()
+            .also { builder -> AppActorAuthHeaderProvider.apply(builder, configuration, path) }
+            .build()
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorExperimentExposureEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "experiments", "exposures"),
+            queryParameters = listOf("app_user_id" to appUserId),
+        )
+        val httpRequest = buildJsonRequest(
+            url = url,
+            method = "POST",
+            body = request,
+        )
         return executeRetryable(httpRequest)
     }
 
