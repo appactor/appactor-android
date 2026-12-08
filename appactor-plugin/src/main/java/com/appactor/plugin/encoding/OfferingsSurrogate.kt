@@ -66,37 +66,42 @@ internal data class PackageSurrogate(
     @SerialName("promotional_offers") val promotionalOffers: List<SubscriptionOfferSurrogate> = emptyList(),
     @SerialName("pricing_phases") val pricingPhases: List<PricingPhaseSurrogate> = emptyList(),
 ) {
-    constructor(from: AppActorPackage) : this(
-        id = from.id,
-        packageType = from.packageType.wireValue,
-        lookupKey = from.lookupKey?.trim()?.takeIf { it.isNotEmpty() },
-        productId = from.productId,
-        storeProductId = from.storeProductId,
-        productType = from.productType.wireValue,
-        store = from.store.wireValue,
-        basePlanId = from.basePlanId,
-        offerId = from.offerId,
-        localizedPriceString = from.localizedPriceString,
-        priceAmountMicros = from.priceAmountMicros,
-        price = from.price,
-        currencyCode = from.currencyCode,
-        displayName = from.displayName,
-        productName = from.productName,
-        productDescription = from.productDescription,
-        metadata = from.metadata.toStringMap(),
-        tokenAmount = from.tokenAmount,
-        position = from.position,
-        offeringId = from.offeringId,
-        subscriptionPeriod = SubscriptionPeriodSurrogate.from(from.fullPricePhase?.period),
-        introductoryOffer = (from.freePhase ?: from.introPhase)?.let { phase ->
-            SubscriptionPeriodSurrogate.from(phase.period)?.let { period ->
-                SubscriptionOfferSurrogate.introductory(offerId = from.offerId, phase = phase, period = period)
+    companion object {
+        operator fun invoke(from: AppActorPackage): PackageSurrogate {
+            val introductoryOffer = (from.freePhase ?: from.introPhase)?.let { phase ->
+                SubscriptionPeriodSurrogate.from(phase.period)?.let { period ->
+                    SubscriptionOfferSurrogate.introductory(offerId = from.offerId, phase = phase, period = period)
+                }
             }
-        },
-        isEligibleForIntroOffer = (from.freePhase ?: from.introPhase) != null,
-        promotionalOffers = emptyList(),
-        pricingPhases = from.pricingPhases.map(::PricingPhaseSurrogate),
-    )
+            return PackageSurrogate(
+                id = from.id,
+                packageType = from.packageType.wireValue,
+                lookupKey = from.lookupKey?.trim()?.takeIf { it.isNotEmpty() },
+                productId = from.productId,
+                storeProductId = from.storeProductId,
+                productType = from.productType.wireValue,
+                store = from.store.wireValue,
+                basePlanId = from.basePlanId,
+                offerId = from.offerId,
+                localizedPriceString = from.localizedPriceString,
+                priceAmountMicros = from.priceAmountMicros,
+                price = from.price,
+                currencyCode = from.currencyCode,
+                displayName = from.displayName,
+                productName = from.productName,
+                productDescription = from.productDescription,
+                metadata = from.metadata.toStringMap(),
+                tokenAmount = from.tokenAmount,
+                position = from.position,
+                offeringId = from.offeringId,
+                subscriptionPeriod = SubscriptionPeriodSurrogate.from(from.fullPricePhase?.period),
+                introductoryOffer = introductoryOffer,
+                isEligibleForIntroOffer = introductoryOffer != null,
+                promotionalOffers = emptyList(),
+                pricingPhases = from.pricingPhases.map(::PricingPhaseSurrogate),
+            )
+        }
+    }
 }
 
 @Serializable

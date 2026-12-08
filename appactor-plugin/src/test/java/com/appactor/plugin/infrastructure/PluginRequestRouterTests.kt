@@ -817,4 +817,48 @@ class PluginRequestRouterTests {
         assertEquals("free_trial", phases[0].jsonObject.getValue("payment_mode").jsonPrimitive.content)
         assertEquals("infinite_recurring", phases[1].jsonObject.getValue("recurrence_mode").jsonPrimitive.content)
     }
+
+    @Test
+    fun `package surrogate marks is_eligible_for_intro_offer false when intro phase billing period is unparseable`() {
+        val pkg = AppActorPackage(
+            id = "pkg_unparseable_intro",
+            packageType = AppActorPackageType.Monthly,
+            store = AppActorStore.PlayStore,
+            productId = "com.appactor.pro.monthly",
+            productType = AppActorProductType.Subscription,
+            pricingPhases = listOf(
+                AppActorPricingPhase(
+                    billingPeriod = "INVALID",
+                    formattedPrice = "$0.00",
+                    priceAmountMicros = 0L,
+                    currencyCode = "USD",
+                    billingCycleCount = 1,
+                    recurrenceMode = AppActorRecurrenceMode.FiniteRecurring,
+                ),
+                AppActorPricingPhase(
+                    billingPeriod = "P1M",
+                    formattedPrice = "$9.99",
+                    priceAmountMicros = 9_990_000L,
+                    currencyCode = "USD",
+                    billingCycleCount = null,
+                    recurrenceMode = AppActorRecurrenceMode.InfiniteRecurring,
+                ),
+            ),
+        )
+        val encoded = PluginCoder.json.encodeToString(
+            OfferingsSurrogate.serializer(),
+            OfferingsSurrogate(
+                AppActorOfferings(
+                    current = AppActorOffering(id = "main", packages = listOf(pkg)),
+                    all = mapOf("main" to AppActorOffering(id = "main", packages = listOf(pkg))),
+                )
+            ),
+        )
+        val pkgJson = PluginCoder.json.parseToJsonElement(encoded).jsonObject
+            .getValue("current").jsonObject
+            .getValue("packages").jsonArray[0].jsonObject
+
+        assertTrue(pkgJson["introductory_offer"] is JsonNull)
+        assertEquals("false", pkgJson.getValue("is_eligible_for_intro_offer").jsonPrimitive.content)
+    }
 }
