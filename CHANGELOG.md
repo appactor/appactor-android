@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.5
+
+- Changed: `AppActorEntitlementInfo.isActive` and `AppActorSubscriptionInfo.isActive` compute dynamically against calibrated clock; offline disk cache moves to `noBackupFilesDir` with HMAC-SHA256 authentication, preserves 3-day grace across `resetFreshness`, enforces `obfuscatedAccountId` isolation, and resolves active Play `basePlanId`.
+- Fixed: strict `acknowledgePurchase` / `consumePurchase` gating (`permanent_error` / unsigned 4xx no longer destroys consumables or auto-acknowledges), `AppActorPurchaseResult.Queued`, HTTP `Date` clock calibration, `X-AppActor-Signature-Status: include`, 304 empty-body guard, `GooglePlayBillingClientBridge` shutdown/channel races, and OS `JobScheduler` receipt retry wakeups.
+- Added: webhook-less launch and foreground Play `queryActivePurchases()` snapshot diffing (`orderId`, `isAutoRenewing`, `authoritativeSnapshot`), `Paused`/`OnHold` statuses, non-blocking `AppActor.shared.configure(...)`, and `appactor-plugin` `PackageSurrogate` offer/trial/pricing-phase metadata parity.
+- Changed: `AppActorOfferings.all` is keyed by `offeringKey` (with fallback lookup by `offeringKey` or `id`); removed `AppActorBridge`, `AppActorJava`, and `AppActorOfferingsFetchPolicy`, and moved upgrade params (`oldPurchaseToken`, `replacementMode`) onto `AppActor.purchase(...)`.
+- Added: batch `POST /v1/experiments/evaluate`, automatic `offerings()` experiment overrides preserving holdouts, and simplified cache-first `AppActor.shared.experiment(...)` / `getExperiment(...)` / `getExperimentAssignment(...)` with deduplicated `explicit` exposures.
+
 ## 2.4.4
 
 - Added: `AppActorPackage.lookupKey` (`String? = null`) carries the backend's package lookup key end-to-end from `AppActorPackageDTO` through mappers and Play-enriched offerings (`AppActorOfferingsManager`). Values are trimmed and blank/absent keys normalize to `null` (never falling back to `id`, `identifier`, `packageType`, or `productId`). Public API signature (`appactor-android/api.txt`) updated accordingly. (Plan 8-13)
