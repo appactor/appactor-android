@@ -7,9 +7,13 @@ import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.billing.AppActorStorePurchaseState
+import com.appactor.android.models.AppActorAttributeValue
+import com.appactor.android.models.AppActorAttribution
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.internal.runtime.runtimeTestPurchase
 import com.appactor.android.pipeline.AppActorClientPurchaseContext
+import com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore
+import okhttp3.mockwebserver.MockResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -975,6 +979,84 @@ class AppActorIdentityTransitionTests {
 
     private fun approvedPendingPurchase(): AppActorStorePurchase =
         runtimeTestPurchase(productId = PENDING_PRODUCT_ID, purchaseToken = PENDING_TOKEN, obfuscatedAccountId = null)
+
+    @Test
+    fun `anonymous login clears target user stale offline attribution instead of overwriting newer attribution`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val failWrites = AtomicBoolean(true)
+        val attributionPosts = CopyOnWriteArrayList<Pair<String, String>>()
+        val attributePaths = CopyOnWriteArrayList<String>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+
+        TestBackendServer { request ->
+            val path = request.path?.substringBefore("?") ?: ""
+            when {
+                path == "/v1/payment/identify" -> jsonResponse(
+                    customerEnvelope(requestId = "req_identify_s5_4", appUserId = identifyAppUserId(request, "user_b")),
+                )
+                path == "/v1/payment/offerings" -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                path == "/v1/payment/login" -> jsonResponse(loginEnvelope(requestId = "req_login_s5_4", appUserId = "user_b"))
+                path.startsWith("/v1/payment/users/") && path.endsWith("/attributes") -> {
+                    if (failWrites.get()) {
+                        jsonResponse("""{"error":{"code":"AUTH_ERROR","message":"Unavailable"}}""", 401)
+                    } else {
+                        attributePaths += path
+                        jsonResponse("""{"requestId":"req_attr"}""")
+                    }
+                }
+                path.startsWith("/v1/payment/users/") && path.endsWith("/attribution") -> {
+                    if (failWrites.get()) {
+                        jsonResponse("""{"error":{"code":"AUTH_ERROR","message":"Unavailable"}}""", 401)
+                    } else {
+                        attributionPosts += path to request.body.readUtf8()
+                        MockResponse().setResponseCode(204)
+                    }
+                }
+                else -> jsonResponse("{}", 404)
+            }
+        }.use { backend ->
+            AppActor.configure(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = "pk_test_123",
+                    appUserId = "user_b",
+                    baseUrl = backend.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                )
+            )
+            AppActor.awaitBootstrapForTests()
+
+            // user_b queues stale attribution while failing writes and logs out.
+            runCatching {
+                AppActor.shared.updateAttribution(AppActorAttribution(provider = "custom", campaign = "winter"))
+            }
+            assertEquals("winter", AppActorSharedPrefsAttributeQueueStore(context).load("user_b")?.attribution?.campaign)
+            assertTrue(AppActor.shared.logOut())
+            val anonId = AppActor.shared.appUserId.orEmpty()
+            assertTrue(anonId.startsWith("appactor-anon-"))
+
+            // Device comes back online; anonymous user delivers newer attribution, then logs back into user_b.
+            failWrites.set(false)
+            AppActor.shared.updateAttribution(AppActorAttribution(provider = "custom", campaign = "summer"))
+
+            val info = withTimeout(5_000L) { AppActor.shared.logIn("user_b") }
+            assertEquals("user_b", info.appUserId)
+
+            // Wait for post-login automatic profile context sync to flush user_b's bucket, then trigger another write.
+            withTimeout(5_000L) {
+                while (attributePaths.none { it == "/v1/payment/users/user_b/attributes" }) {
+                    delay(25)
+                }
+            }
+            AppActor.shared.setAttribute("tier", AppActorAttributeValue.string("gold"))
+
+            assertEquals(1, attributionPosts.size)
+            assertEquals("/v1/payment/users/$anonId/attribution", attributionPosts.single().first)
+            assertTrue(attributionPosts.single().second.contains("\"campaign\":\"summer\""))
+            assertNull(AppActorSharedPrefsAttributeQueueStore(context).load("user_b"))
+            assertTrue(AppActorSharedPrefsAttributeQueueStore(context).loadDeliveredAttributionUserIds().isEmpty())
+        }
+    }
 
     private companion object {
         const val ANONYMOUS_BUYER = "appactor-anon-pending-buyer"

@@ -58,9 +58,14 @@ class PluginRequestRouterTests {
         assertTrue(methods.contains("quiet_sync_purchases"))
         assertTrue(methods.contains("drain_receipt_queue_and_refresh_customer"))
         assertTrue(methods.contains("set_attributes"))
+        assertTrue(methods.contains("set_integration_identifier"))
         assertTrue(methods.contains("update_attribution"))
-        assertTrue(methods.contains("set_media_source"))
-        assertTrue(methods.contains("set_campaign"))
+        assertFalse(methods.contains("set_media_source"))
+        assertFalse(methods.contains("set_campaign"))
+        assertFalse(methods.contains("set_ad_group"))
+        assertFalse(methods.contains("set_ad"))
+        assertFalse(methods.contains("set_keyword"))
+        assertFalse(methods.contains("set_creative"))
         assertTrue(methods.contains("get_experiment_assignment"))
         assertFalse(methods.contains("get_cached_experiment_assignment"))
         assertFalse(methods.contains("refresh_experiments"))
@@ -635,25 +640,17 @@ class PluginRequestRouterTests {
     }
 
     @Test
-    fun `attribution helper requests route to native helper methods`() = runBlocking {
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.setMediaSource(any()) } returns Unit
-            coEvery { AppActor.setMediaSource(null) } returns Unit
-            coEvery { AppActor.setCampaign(any()) } returns Unit
-
-            val mediaSource = PluginRequestRouter.route("set_media_source", """{"value":"facebook"}""")
-            val campaign = PluginRequestRouter.route("set_campaign", """{"value":"spring_sale"}""")
-            val clearMediaSource = PluginRequestRouter.route("set_media_source", """{"value":null}""")
-
-            assertTrue(mediaSource is PluginResult.Success)
-            assertTrue(campaign is PluginResult.Success)
-            assertTrue(clearMediaSource is PluginResult.Success)
-            coVerify(exactly = 1) { AppActor.setMediaSource("facebook") }
-            coVerify(exactly = 1) { AppActor.setMediaSource(null) }
-            coVerify(exactly = 1) { AppActor.setCampaign("spring_sale") }
-        } finally {
-            unmockkObject(AppActor)
+    fun `removed attribution helper methods return unknown method error`() = runBlocking {
+        listOf(
+            "set_media_source",
+            "set_campaign",
+            "set_ad_group",
+            "set_ad",
+            "set_keyword",
+            "set_creative",
+        ).forEach { method ->
+            val result = PluginRequestRouter.route(method, """{"value":"test"}""")
+            assertEquals(PluginError.UNKNOWN_METHOD, (result as PluginResult.Error).error.code)
         }
     }
 

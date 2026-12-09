@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0
+
+- Removed (Breaking): removed the 6 integration ID shortcut helpers (`setAppsflyerID`, `setAppsFlyerID`, `setAdjustID`, `setBranchID`, `setFirebaseAppInstanceID`, `setOneSignalID`) and 6 single-field attribution shortcut helpers (`setMediaSource`, `setCampaign`, `setAdGroup`, `setAd`, `setKeyword`, `setCreative`) from `AppActor` and `appactor-plugin` (`api.txt` updated); use `setIntegrationIdentifier(...)` and `updateAttribution(...)` instead.
+- Removed: removed internal `updateCustomAttribution`, `mergeCustomAttribution`, `AppActorCustomAttributionField`, and `SNAPSHOT_PREFIX` custom attribution snapshot state.
+- Fixed: reconciled queued and already-delivered anonymous attribution (`moveQueuedMutations` + `delivered_attribution_users`) across anonymous-to-identified `logIn(...)` folds so older queued attribution on the destination account cannot overwrite newer attribution from the folded anonymous user.
+
 ## 2.4.5
 
 - Changed: `AppActorEntitlementInfo.isActive` and `AppActorSubscriptionInfo.isActive` compute dynamically against calibrated clock; offline disk cache moves to `noBackupFilesDir` with HMAC-SHA256 authentication, preserves 3-day grace across `resetFreshness`, enforces `obfuscatedAccountId` isolation, and resolves active Play `basePlanId`.

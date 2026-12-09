@@ -241,24 +241,92 @@ internal class AppActorAttributesManager(
         enqueueAttributionRequest(appUserId, attribution.toRequestDTO())
     }
 
-    suspend fun updateCustomAttribution(
-        appUserId: String,
-        patch: AppActorAttribution,
-        clearFields: Set<AppActorCustomAttributionField> = emptySet(),
-    ) {
-        val patchRequest = patch.toRequestDTO()
-        enqueue(appUserId) { existing ->
-            existing.copy(attribution = mergeCustomAttribution(appUserId, existing.attribution, patchRequest, clearFields))
-        }
-        flushPending(appUserId)
-    }
-
     suspend fun enqueueAttributionRequest(
         appUserId: String,
         request: AppActorAttributionRequestDTO,
     ) {
-        enqueue(appUserId) { existing -> existing.copy(attribution = request) }
+        withOpenQueue {
+            val existing = queueStore.load(appUserId) ?: AppActorQueuedAttributeMutation()
+            val updated = existing.copy(attribution = request).takeBounded()
+            queueStore.save(appUserId, updated)
+            val deliveredUsers = queueStore.loadDeliveredAttributionUserIds()
+            if (appUserId in deliveredUsers) {
+                queueStore.saveDeliveredAttributionUserIds(deliveredUsers - appUserId)
+            }
+        }
         flushPending(appUserId)
+    }
+
+    /**
+     * Moves queued attribute mutations and any delivered-attribution marker from [fromAppUserId]
+     * to [toAppUserId] when an anonymous user folds into a logged-in user, clearing any stale
+     * queued attribution on [toAppUserId] when [fromAppUserId] already sent or queued a newer one.
+     */
+    suspend fun moveQueuedMutations(
+        fromAppUserId: String,
+        toAppUserId: String,
+    ) {
+        if (fromAppUserId == toAppUserId) return
+        withOpenQueue {
+            val moved = queueStore.load(fromAppUserId)
+            val deliveredUsers = queueStore.loadDeliveredAttributionUserIds()
+            val wasDelivered = fromAppUserId in deliveredUsers
+            if (moved == null && !wasDelivered) return@withOpenQueue
+
+            val target = queueStore.load(toAppUserId)
+            val nextAttributes = if (moved != null) {
+                ((target?.attributes ?: emptyMap()) - moved.unsetAttributes.toSet()) + moved.attributes
+            } else {
+                target?.attributes ?: emptyMap()
+            }
+            val nextUnsetAttributes = if (moved != null) {
+                (((target?.unsetAttributes ?: emptyList()) - moved.attributes.keys) + moved.unsetAttributes)
+                    .distinct()
+            } else {
+                target?.unsetAttributes ?: emptyList()
+            }
+            val nextIntegrationIds = if (moved != null) {
+                ((target?.integrationIdentifiers ?: emptyMap()) - moved.unsetIntegrationIdentifiers.toSet()) +
+                    moved.integrationIdentifiers
+            } else {
+                target?.integrationIdentifiers ?: emptyMap()
+            }
+            val nextUnsetIntegrationIds = if (moved != null) {
+                (((target?.unsetIntegrationIdentifiers ?: emptyList()) - moved.integrationIdentifiers.keys) +
+                    moved.unsetIntegrationIdentifiers).distinct()
+            } else {
+                target?.unsetIntegrationIdentifiers ?: emptyList()
+            }
+            val nextAttribution = when {
+                moved?.attribution != null -> moved.attribution
+                wasDelivered -> null
+                else -> target?.attribution
+            }
+            val merged = AppActorQueuedAttributeMutation(
+                attributes = nextAttributes,
+                unsetAttributes = nextUnsetAttributes,
+                integrationIdentifiers = nextIntegrationIds,
+                unsetIntegrationIdentifiers = nextUnsetIntegrationIds,
+                attribution = nextAttribution,
+            ).takeBounded()
+
+            queueStore.save(toAppUserId, merged.takeUnless { it.isEmpty() })
+            queueStore.save(fromAppUserId, null)
+
+            val anyOtherQueuedAttribution = hasAnyQueuedAttribution(excludeAppUserId = toAppUserId)
+            val anyQueuedAttributionAnywhere = anyOtherQueuedAttribution || merged.attribution != null
+            val nextDelivered = when {
+                !anyQueuedAttributionAnywhere -> emptySet()
+                moved?.attribution != null -> deliveredUsers - fromAppUserId - toAppUserId
+                wasDelivered -> (deliveredUsers - fromAppUserId).let {
+                    if (anyOtherQueuedAttribution) it + toAppUserId else emptySet()
+                }
+                else -> deliveredUsers - fromAppUserId
+            }
+            if (nextDelivered != deliveredUsers) {
+                queueStore.saveDeliveredAttributionUserIds(nextDelivered)
+            }
+        }
     }
 
     /**
@@ -421,18 +489,28 @@ internal class AppActorAttributesManager(
     ) {
         if (flushed.isEmpty()) return
         withOpenQueue {
-            queueStore.save(appUserId, queueStore.load(appUserId)?.removeFlushed(flushed))
-            // The server replaces the whole attribution on every post, so the helpers merge over
-            // the last one it accepted. A rejected one must not stay that base; an install from
-            // before this change may have saved it there when it was queued.
-            val attribution = flushed.attribution ?: return@withOpenQueue
-            if (attributionDelivered) {
-                queueStore.saveAttributionSnapshot(appUserId, attribution)
-            } else if (queueStore.loadAttributionSnapshot(appUserId) == attribution) {
-                queueStore.saveAttributionSnapshot(appUserId, null)
+            val remaining = queueStore.load(appUserId)?.removeFlushed(flushed)
+            queueStore.save(appUserId, remaining)
+
+            if (flushed.attribution == null) return@withOpenQueue
+            val currentDelivered = queueStore.loadDeliveredAttributionUserIds()
+            val anyOtherQueuedAttribution = hasAnyQueuedAttribution(excludeAppUserId = appUserId)
+            val anyQueuedAttributionAnywhere = anyOtherQueuedAttribution || remaining?.attribution != null
+            val nextDelivered = when {
+                !anyQueuedAttributionAnywhere -> emptySet()
+                attributionDelivered && anyOtherQueuedAttribution -> currentDelivered + appUserId
+                else -> currentDelivered
+            }
+            if (nextDelivered != currentDelivered) {
+                queueStore.saveDeliveredAttributionUserIds(nextDelivered)
             }
         }
     }
+
+    private fun hasAnyQueuedAttribution(excludeAppUserId: String? = null): Boolean =
+        queueStore.pendingAppUserIds().any { id ->
+            id != excludeAppUserId && queueStore.load(id)?.attribution != null
+        }
 
     /**
      * Flushes every user's queue. One user's failure doesn't hold back the others, and the first
@@ -599,44 +677,6 @@ internal class AppActorAttributesManager(
         return entries.toList().takeLast(max).associate { it.key to it.value }
     }
 
-    private fun mergeCustomAttribution(
-        appUserId: String,
-        queuedAttribution: AppActorAttributionRequestDTO?,
-        patch: AppActorAttributionRequestDTO,
-        clearFields: Set<AppActorCustomAttributionField>,
-    ): AppActorAttributionRequestDTO {
-        // Merge over the attribution still waiting to be sent, else over the last one delivered.
-        val existing = queuedAttribution ?: queueStore.loadAttributionSnapshot(appUserId)
-        return AppActorAttributionRequestDTO(
-            provider = patch.provider,
-            status = patch.status ?: existing?.status,
-            providerName = if (AppActorCustomAttributionField.MediaSource in clearFields) null else patch.providerName ?: existing?.providerName,
-            campaignId = patch.campaignId ?: existing?.campaignId,
-            campaignName = if (AppActorCustomAttributionField.Campaign in clearFields) null else patch.campaignName ?: existing?.campaignName,
-            adGroupId = patch.adGroupId ?: existing?.adGroupId,
-            adGroupName = if (AppActorCustomAttributionField.AdGroup in clearFields) null else patch.adGroupName ?: existing?.adGroupName,
-            adId = patch.adId ?: existing?.adId,
-            adName = if (AppActorCustomAttributionField.Ad in clearFields) null else patch.adName ?: existing?.adName,
-            creativeId = patch.creativeId ?: existing?.creativeId,
-            creativeName = if (AppActorCustomAttributionField.Creative in clearFields) null else patch.creativeName ?: existing?.creativeName,
-            keywordId = patch.keywordId ?: existing?.keywordId,
-            network = if (AppActorCustomAttributionField.MediaSource in clearFields) null else patch.network ?: existing?.network,
-            campaign = if (AppActorCustomAttributionField.Campaign in clearFields) null else patch.campaign ?: existing?.campaign,
-            adGroup = if (AppActorCustomAttributionField.AdGroup in clearFields) null else patch.adGroup ?: existing?.adGroup,
-            ad = if (AppActorCustomAttributionField.Ad in clearFields) null else patch.ad ?: existing?.ad,
-            creative = if (AppActorCustomAttributionField.Creative in clearFields) null else patch.creative ?: existing?.creative,
-            keyword = if (AppActorCustomAttributionField.Keyword in clearFields) null else patch.keyword ?: existing?.keyword,
-            source = if (AppActorCustomAttributionField.MediaSource in clearFields) null else patch.source ?: existing?.source,
-            medium = patch.medium ?: existing?.medium,
-            clickId = patch.clickId ?: existing?.clickId,
-            identifiers = (existing?.identifiers ?: emptyMap()) + patch.identifiers,
-            metadata = (existing?.metadata ?: emptyMap()) + patch.metadata,
-            attributedAt = patch.attributedAt ?: existing?.attributedAt,
-            observedAt = patch.observedAt ?: existing?.observedAt,
-            sdkVersion = patch.sdkVersion ?: existing?.sdkVersion,
-        )
-    }
-
     private fun <T> Iterable<T>.takeLastBounded(max: Int): List<T> {
         val list = toList()
         if (list.size <= max) return list
@@ -675,13 +715,4 @@ private val ALPHA_2_COUNTRY = Regex("^[A-Z]{2}$")
 internal fun normalizeAlpha2Country(raw: String?): String? {
     val normalized = raw?.trim()?.uppercase(Locale.US).orEmpty()
     return normalized.takeIf { ALPHA_2_COUNTRY.matches(it) }
-}
-
-internal enum class AppActorCustomAttributionField {
-    MediaSource,
-    Campaign,
-    AdGroup,
-    Ad,
-    Keyword,
-    Creative,
 }

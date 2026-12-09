@@ -20,7 +20,7 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```kotlin
 dependencies {
-    implementation("com.appactor:appactor-android:2.4.5")
+    implementation("com.appactor:appactor-android:3.0.0")
 }
 ```
 
@@ -115,8 +115,8 @@ custom attributes list. `collectDeviceIdentifiers()` remains opt-in for
 additional identifiers.
 
 Integration identifiers and acquisition attribution have dedicated routes. Use
-`setIntegrationIdentifier()` or helpers such as `setAppsFlyerID()` for IDs, and
-`updateAttribution()` or helpers such as `setMediaSource()` for attribution.
+`AppActor.shared.setIntegrationIdentifier()` for integration IDs, and
+`AppActor.shared.updateAttribution()` for acquisition attribution.
 `enableInstallReferrer()` also uses the attribution route and stores only a
 hashed referrer marker locally.
 

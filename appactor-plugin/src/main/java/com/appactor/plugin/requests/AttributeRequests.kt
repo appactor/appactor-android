@@ -310,9 +310,6 @@ internal class UpdateAttributionRequest private constructor(
     }
 }
 
-@Serializable
-private data class AttributionHelperParams(val value: String?)
-
 private object ReservedAttributeHelperParsing {
     fun value(
         json: String,
@@ -333,114 +330,6 @@ private object ReservedAttributeHelperParsing {
             "$method value must be a string or null."
         }
         return primitive.content
-    }
-}
-
-internal class SetMediaSourceRequest private constructor(
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setMediaSource(value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_media_source"
-        override fun create(json: String): PluginRequest {
-            val p = PluginCoder.json.decodeFromString(AttributionHelperParams.serializer(), json)
-            return SetMediaSourceRequest(p.value)
-        }
-    }
-}
-
-internal class SetCampaignRequest private constructor(
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setCampaign(value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_campaign"
-        override fun create(json: String): PluginRequest {
-            val p = PluginCoder.json.decodeFromString(AttributionHelperParams.serializer(), json)
-            return SetCampaignRequest(p.value)
-        }
-    }
-}
-
-internal class SetAdGroupRequest private constructor(
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setAdGroup(value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_ad_group"
-        override fun create(json: String): PluginRequest {
-            val p = PluginCoder.json.decodeFromString(AttributionHelperParams.serializer(), json)
-            return SetAdGroupRequest(p.value)
-        }
-    }
-}
-
-internal class SetAdRequest private constructor(
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setAd(value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_ad"
-        override fun create(json: String): PluginRequest {
-            val p = PluginCoder.json.decodeFromString(AttributionHelperParams.serializer(), json)
-            return SetAdRequest(p.value)
-        }
-    }
-}
-
-internal class SetKeywordRequest private constructor(
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setKeyword(value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_keyword"
-        override fun create(json: String): PluginRequest {
-            val p = PluginCoder.json.decodeFromString(AttributionHelperParams.serializer(), json)
-            return SetKeywordRequest(p.value)
-        }
-    }
-}
-
-internal class SetCreativeRequest private constructor(
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setCreative(value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_creative"
-        override fun create(json: String): PluginRequest {
-            val p = PluginCoder.json.decodeFromString(AttributionHelperParams.serializer(), json)
-            return SetCreativeRequest(p.value)
-        }
     }
 }
 
