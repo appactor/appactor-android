@@ -156,7 +156,6 @@ class AppActorInstallReferrerManagerTests {
 
     private class InMemoryAttributeQueueStore : AppActorAttributeQueueStore {
         private val mutations = linkedMapOf<String, AppActorQueuedAttributeMutation>()
-        private val snapshots = linkedMapOf<String, AppActorAttributionRequestDTO>()
 
         override fun load(appUserId: String): AppActorQueuedAttributeMutation? = mutations[appUserId]
 
@@ -173,20 +172,6 @@ class AppActorInstallReferrerManagerTests {
 
         override fun pendingAppUserIds(): List<String> = mutations.keys.sorted()
 
-        override fun loadAttributionSnapshot(appUserId: String): com.appactor.android.backend.dto.AppActorAttributionRequestDTO? =
-            snapshots[appUserId]
-
-        override fun saveAttributionSnapshot(
-            appUserId: String,
-            attribution: com.appactor.android.backend.dto.AppActorAttributionRequestDTO?,
-        ) {
-            if (attribution == null) {
-                snapshots.remove(appUserId)
-            } else {
-                snapshots[appUserId] = attribution
-            }
-        }
-
         override fun loadProfileContextFingerprint(appUserId: String): String? = fingerprints[appUserId]
 
         override fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?) {
@@ -195,7 +180,6 @@ class AppActorInstallReferrerManagerTests {
 
         override fun clearAll() {
             mutations.clear()
-            snapshots.clear()
             fingerprints.clear()
         }
 

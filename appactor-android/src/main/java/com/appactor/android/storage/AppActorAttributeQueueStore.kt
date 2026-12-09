@@ -11,8 +11,6 @@ internal interface AppActorAttributeQueueStore {
     fun load(appUserId: String): AppActorQueuedAttributeMutation?
     fun save(appUserId: String, mutation: AppActorQueuedAttributeMutation?)
     fun pendingAppUserIds(): List<String>
-    fun loadAttributionSnapshot(appUserId: String): AppActorAttributionRequestDTO?
-    fun saveAttributionSnapshot(appUserId: String, attribution: AppActorAttributionRequestDTO?)
     /** Fingerprint of the last successfully delivered automatic device-attribute bucket. */
     fun loadProfileContextFingerprint(appUserId: String): String?
     fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?)
@@ -67,24 +65,6 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             .sorted()
     }
 
-    override fun loadAttributionSnapshot(appUserId: String): AppActorAttributionRequestDTO? {
-        val payload = preferences.getString(snapshotKey(appUserId), null) ?: return null
-        return runCatching {
-            AppActorBackendJson.instance.decodeFromString<AppActorAttributionRequestDTO>(payload)
-        }.getOrNull()
-    }
-
-    override fun saveAttributionSnapshot(appUserId: String, attribution: AppActorAttributionRequestDTO?) {
-        preferences.edit().apply {
-            if (attribution == null) {
-                remove(snapshotKey(appUserId))
-            } else {
-                putString(snapshotKey(appUserId), AppActorBackendJson.instance.encodeToString(attribution))
-            }
-            trimToMaxUsers(this, keepAppUserId = appUserId, willHaveRecord = attribution != null)
-        }.apply()
-    }
-
     override fun loadProfileContextFingerprint(appUserId: String): String? =
         preferences.getString(fingerprintKey(appUserId), null)
 
@@ -105,8 +85,6 @@ internal class AppActorSharedPrefsAttributeQueueStore(
 
     private fun key(appUserId: String): String = "$KEY_PREFIX$appUserId"
 
-    private fun snapshotKey(appUserId: String): String = "$SNAPSHOT_PREFIX$appUserId"
-
     private fun fingerprintKey(appUserId: String): String = "$FINGERPRINT_PREFIX$appUserId"
 
     private fun trimToMaxUsers(
@@ -124,7 +102,7 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         }
         val overflow = userIds.size - MAX_USERS
         if (overflow <= 0) return
-        // Evict users WITHOUT a pending mutation first (fingerprint/snapshot-only), so a
+        // Evict users WITHOUT a pending mutation first (fingerprint-only), so a
         // lingering fingerprint never pushes out a not-yet-delivered pending bucket.
         val pendingUserIds = preferences.all.keys
             .filter { it.startsWith(KEY_PREFIX) }
@@ -136,7 +114,6 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             .take(overflow)
             .forEach { appUserId ->
                 editor.remove(key(appUserId))
-                editor.remove(snapshotKey(appUserId))
                 editor.remove(fingerprintKey(appUserId))
             }
     }
@@ -144,7 +121,6 @@ internal class AppActorSharedPrefsAttributeQueueStore(
     private fun appUserIdForStoredKey(key: String): String? {
         return when {
             key.startsWith(KEY_PREFIX) -> key.removePrefix(KEY_PREFIX)
-            key.startsWith(SNAPSHOT_PREFIX) -> key.removePrefix(SNAPSHOT_PREFIX)
             key.startsWith(FINGERPRINT_PREFIX) -> key.removePrefix(FINGERPRINT_PREFIX)
             else -> null
         }
@@ -153,7 +129,6 @@ internal class AppActorSharedPrefsAttributeQueueStore(
     private companion object {
         const val PREFS_NAME = "appactor_attribute_queue"
         const val KEY_PREFIX = "pending:"
-        const val SNAPSHOT_PREFIX = "attribution_snapshot:"
         const val FINGERPRINT_PREFIX = "profile_fp:"
         const val MAX_USERS = 8
     }

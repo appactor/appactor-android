@@ -1,5 +1,12 @@
 package com.appactor.android.managers
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.appactor.android.api.AppActor
+import com.appactor.android.api.TestBackendServer
+import com.appactor.android.api.jsonResponse
+import com.appactor.android.api.resetApiTestState
+import com.appactor.android.api.testOptionsForLocalBackend
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
@@ -22,6 +29,8 @@ import com.appactor.android.backend.dto.AppActorRemoteConfigsEnvelopeDTO
 import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.android.models.AppActorAttribution
+import com.appactor.android.models.AppActorConfiguration
+import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.storage.AppActorAttributeQueueStore
 import com.appactor.android.storage.AppActorIdentityStore
@@ -32,12 +41,14 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.mockwebserver.MockResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.CopyOnWriteArrayList
 
 // Robolectric, because the paths that drop a rejected write log a warning through android.util.Log.
 @RunWith(RobolectricTestRunner::class)
@@ -250,6 +261,72 @@ class AppActorAttributesManagerTests {
     }
 
     @Test
+    fun `setIntegrationIdentifier supports enum and string types and clears on null`() = runBlocking {
+        resetApiTestState()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val integrationCalls = CopyOnWriteArrayList<Triple<String, String, String>>()
+        try {
+            TestBackendServer { request ->
+                val path = request.path.orEmpty()
+                when {
+                    path.contains("/integration-identifiers") -> {
+                        integrationCalls += Triple(
+                            request.method.orEmpty(),
+                            path,
+                            request.body.readUtf8(),
+                        )
+                        MockResponse().setResponseCode(204)
+                    }
+                    path.contains("/attributes") -> {
+                        jsonResponse("""{"requestId":"req_attr"}""")
+                    }
+                    else -> {
+                        MockResponse()
+                            .setResponseCode(401)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"error":{"code":"AUTH_ERROR","message":"Invalid API key"}}""")
+                    }
+                }
+            }.use { backend ->
+                AppActor.configure(
+                    AppActorConfiguration(
+                        context = context,
+                        apiKey = "pk_test_integration_ids",
+                        appUserId = "user_int",
+                        baseUrl = backend.baseUrl,
+                        options = testOptionsForLocalBackend(),
+                    )
+                )
+                AppActor.awaitBootstrapForTests()
+
+                AppActor.shared.setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, "af_123")
+                AppActor.shared.setIntegrationIdentifier("custom_partner_id", "cp_456")
+                AppActor.shared.setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, null)
+                AppActor.shared.unsetIntegrationIdentifier("custom_partner_id")
+            }
+        } finally {
+            resetApiTestState()
+        }
+
+        assertEquals(4, integrationCalls.size)
+        assertEquals("POST", integrationCalls[0].first)
+        assertEquals("/v1/payment/users/user_int/integration-identifiers", integrationCalls[0].second)
+        assertEquals(true, integrationCalls[0].third.contains("\"type\":\"appsflyer_id\""))
+        assertEquals(true, integrationCalls[0].third.contains("\"value\":\"af_123\""))
+
+        assertEquals("POST", integrationCalls[1].first)
+        assertEquals("/v1/payment/users/user_int/integration-identifiers", integrationCalls[1].second)
+        assertEquals(true, integrationCalls[1].third.contains("\"type\":\"custom_partner_id\""))
+        assertEquals(true, integrationCalls[1].third.contains("\"value\":\"cp_456\""))
+
+        assertEquals("DELETE", integrationCalls[2].first)
+        assertEquals("/v1/payment/users/user_int/integration-identifiers/appsflyer_id", integrationCalls[2].second)
+
+        assertEquals("DELETE", integrationCalls[3].first)
+        assertEquals("/v1/payment/users/user_int/integration-identifiers/custom_partner_id", integrationCalls[3].second)
+    }
+
+    @Test
     fun `attribution request keeps custom provider with canonical acquisition fields`() = runBlocking {
         val backend = FakeAttributesBackendClient()
         val manager = manager(backend, InMemoryAttributeQueueStore())
@@ -271,162 +348,6 @@ class AppActorAttributesManagerTests {
         assertEquals("facebook", request.providerName)
         assertEquals("facebook", request.network)
         assertEquals("facebook", request.source)
-        assertEquals("spring_sale", request.campaignName)
-        assertEquals("spring_sale", request.campaign)
-    }
-
-    @Test
-    fun `custom attribution helper updates merge into the current payload`() = runBlocking {
-        val backend = FakeAttributesBackendClient()
-        val manager = manager(backend, InMemoryAttributeQueueStore())
-
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(
-                provider = "custom",
-                providerName = "facebook",
-                network = "facebook",
-                source = "facebook",
-            ),
-        )
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(provider = "custom", campaignName = "spring_sale", campaign = "spring_sale"),
-        )
-
-        val request = backend.attributionRequests.last().second
-        assertEquals("custom", request.provider)
-        assertEquals("facebook", request.providerName)
-        assertEquals("facebook", request.network)
-        assertEquals("facebook", request.source)
-        assertEquals("spring_sale", request.campaignName)
-        assertEquals("spring_sale", request.campaign)
-    }
-
-    @Test
-    fun `custom attribution helper null clears the selected fields`() = runBlocking {
-        val backend = FakeAttributesBackendClient()
-        val manager = manager(backend, InMemoryAttributeQueueStore())
-
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(
-                provider = "custom",
-                providerName = "facebook",
-                network = "facebook",
-                source = "facebook",
-                campaignName = "spring_sale",
-                campaign = "spring_sale",
-            ),
-        )
-        manager.updateCustomAttribution(
-            appUserId = "user_a",
-            patch = AppActorAttribution(provider = "custom"),
-            clearFields = setOf(AppActorCustomAttributionField.MediaSource),
-        )
-
-        val request = backend.attributionRequests.last().second
-        assertEquals("custom", request.provider)
-        assertNull(request.providerName)
-        assertNull(request.network)
-        assertNull(request.source)
-        assertEquals("spring_sale", request.campaignName)
-        assertEquals("spring_sale", request.campaign)
-    }
-
-    @Test
-    fun `direct attribution update refreshes custom helper snapshot`() = runBlocking {
-        val backend = FakeAttributesBackendClient()
-        val manager = manager(backend, InMemoryAttributeQueueStore())
-
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(
-                provider = "custom",
-                providerName = "facebook",
-                network = "facebook",
-                source = "facebook",
-            ),
-        )
-        manager.updateAttribution(
-            "user_a",
-            AppActorAttribution(
-                provider = "custom",
-                providerName = "tiktok",
-                network = "tiktok",
-                source = "tiktok",
-            ),
-        )
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(provider = "custom", campaignName = "spring_sale", campaign = "spring_sale"),
-        )
-
-        val request = backend.attributionRequests.last().second
-        assertEquals("custom", request.provider)
-        assertEquals("tiktok", request.providerName)
-        assertEquals("tiktok", request.network)
-        assertEquals("tiktok", request.source)
-        assertEquals("spring_sale", request.campaignName)
-        assertEquals("spring_sale", request.campaign)
-    }
-
-    @Test
-    fun `custom attribution helper reloads snapshot after successful flush`() = runBlocking {
-        val backend = FakeAttributesBackendClient()
-        val store = InMemoryAttributeQueueStore()
-        val manager = manager(backend, store)
-
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(
-                provider = "custom",
-                providerName = "facebook",
-                network = "facebook",
-                source = "facebook",
-            ),
-        )
-        assertNull(store.load("user_a"))
-
-        val relaunchedManager = manager(backend, store)
-        relaunchedManager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(provider = "custom", campaignName = "spring_sale", campaign = "spring_sale"),
-        )
-
-        val request = backend.attributionRequests.last().second
-        assertEquals("custom", request.provider)
-        assertEquals("facebook", request.providerName)
-        assertEquals("facebook", request.network)
-        assertEquals("facebook", request.source)
-        assertEquals("spring_sale", request.campaignName)
-        assertEquals("spring_sale", request.campaign)
-    }
-
-    @Test
-    fun `custom attribution helper state is isolated per app user id`() = runBlocking {
-        val backend = FakeAttributesBackendClient()
-        val manager = manager(backend, InMemoryAttributeQueueStore())
-
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(
-                provider = "custom",
-                providerName = "facebook",
-                network = "facebook",
-                source = "facebook",
-            ),
-        )
-        manager.updateCustomAttribution(
-            "user_b",
-            AppActorAttribution(provider = "custom", campaignName = "spring_sale", campaign = "spring_sale"),
-        )
-
-        val request = backend.attributionRequests.last().second
-        assertEquals("custom", request.provider)
-        assertNull(request.providerName)
-        assertNull(request.network)
-        assertNull(request.source)
         assertEquals("spring_sale", request.campaignName)
         assertEquals("spring_sale", request.campaign)
     }
@@ -531,49 +452,29 @@ class AppActorAttributesManagerTests {
     }
 
     @Test
-    fun `a rejected attribution is dropped and helpers merge over the last delivered one`() = runBlocking {
-        val backend = FakeAttributesBackendClient()
-        val store = InMemoryAttributeQueueStore()
-        val manager = manager(backend, store)
-
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(provider = "custom", providerName = "facebook", network = "facebook", source = "facebook"),
-        )
-        backend.attributionFailures += 400
-        manager.updateCustomAttribution("user_a", AppActorAttribution(provider = "custom", adName = "rejected_ad"))
-        assertNull(store.load("user_a"))
-
-        manager.updateCustomAttribution(
-            "user_a",
-            AppActorAttribution(provider = "custom", campaignName = "spring_sale", campaign = "spring_sale"),
-        )
-
-        val request = backend.attributionRequests.last().second
-        assertEquals("facebook", request.source)
-        assertEquals("spring_sale", request.campaign)
-        assertNull(request.adName)
-    }
-
-    @Test
-    fun `a rejected attribution saved as the merge base before this version is cleared`() = runBlocking {
+    fun `updateAttribution drops permanently rejected payload and keeps queue unblocked`() = runBlocking {
         val backend = FakeAttributesBackendClient().apply { attributionFailures += 400 }
         val store = InMemoryAttributeQueueStore()
-        // Older versions saved the snapshot when an attribution was queued, not when delivered.
-        val rejected = AppActorAttributionRequestDTO(provider = "custom", adName = "rejected_ad")
-        store.save("user_a", AppActorQueuedAttributeMutation(attribution = rejected))
-        store.saveAttributionSnapshot("user_a", rejected)
         val manager = manager(backend, store)
 
-        manager.flushPending("user_a")
-        manager.updateCustomAttribution(
+        manager.updateAttribution(
             "user_a",
-            AppActorAttribution(provider = "custom", campaignName = "spring_sale", campaign = "spring_sale"),
+            AppActorAttribution(provider = "custom", adName = "rejected_ad"),
+        )
+
+        assertNull(store.load("user_a"))
+        assertEquals(0, backend.attributionRequests.size)
+
+        manager.updateAttribution(
+            "user_a",
+            AppActorAttribution(provider = "custom", source = "facebook", campaign = "spring_sale"),
         )
 
         val request = backend.attributionRequests.single().second
+        assertEquals("custom", request.provider)
+        assertEquals("facebook", request.source)
         assertEquals("spring_sale", request.campaign)
-        assertNull(request.adName)
+        assertNull(store.load("user_a"))
     }
 
     @Test
@@ -586,7 +487,6 @@ class AppActorAttributesManagerTests {
         manager.updateAttribution("user_a", AppActorAttribution(provider = "custom", source = "facebook"))
 
         assertNull(store.load("user_a"))
-        assertNull(store.loadAttributionSnapshot("user_a"))
     }
 
     @Test
@@ -688,20 +588,6 @@ class AppActorAttributesManagerTests {
 
         override fun pendingAppUserIds(): List<String> = mutations.keys.sorted()
 
-        override fun loadAttributionSnapshot(appUserId: String): AppActorAttributionRequestDTO? =
-            snapshots[appUserId]
-
-        override fun saveAttributionSnapshot(
-            appUserId: String,
-            attribution: AppActorAttributionRequestDTO?,
-        ) {
-            if (attribution == null) {
-                snapshots.remove(appUserId)
-            } else {
-                snapshots[appUserId] = attribution
-            }
-        }
-
         override fun loadProfileContextFingerprint(appUserId: String): String? = fingerprints[appUserId]
 
         override fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?) {
@@ -710,11 +596,9 @@ class AppActorAttributesManagerTests {
 
         override fun clearAll() {
             mutations.clear()
-            snapshots.clear()
             fingerprints.clear()
         }
 
-        private val snapshots = linkedMapOf<String, AppActorAttributionRequestDTO>()
         private val fingerprints = linkedMapOf<String, String>()
     }
 

@@ -24,7 +24,6 @@ import com.appactor.android.internal.runtime.AppActorStartupCoordinator
 import com.appactor.android.internal.runtime.AppActorStartupCoordinatorHost
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.managers.AppActorCustomerManager
-import com.appactor.android.managers.AppActorCustomAttributionField
 import com.appactor.android.managers.normalizeAlpha2Country
 import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributeValue
@@ -908,30 +907,6 @@ public object AppActor {
         unsetIntegrationIdentifier(type.wireValue)
     }
 
-    public suspend fun setAppsflyerID(appsflyerID: String?) {
-        setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, appsflyerID)
-    }
-
-    public suspend fun setAppsFlyerID(appsFlyerID: String?) {
-        setAppsflyerID(appsFlyerID)
-    }
-
-    public suspend fun setAdjustID(adjustID: String?) {
-        setIntegrationIdentifier(AppActorIntegrationIdentifier.AdjustId, adjustID)
-    }
-
-    public suspend fun setBranchID(branchID: String?) {
-        setIntegrationIdentifier(AppActorIntegrationIdentifier.BranchId, branchID)
-    }
-
-    public suspend fun setFirebaseAppInstanceID(firebaseAppInstanceID: String?) {
-        setIntegrationIdentifier(AppActorIntegrationIdentifier.FirebaseAppInstanceId, firebaseAppInstanceID)
-    }
-
-    public suspend fun setOneSignalID(oneSignalID: String?) {
-        setIntegrationIdentifier(AppActorIntegrationIdentifier.OneSignalId, oneSignalID)
-    }
-
     /**
      * Sends acquisition attribution on the attribution endpoint.
      */
@@ -940,63 +915,6 @@ public object AppActor {
             snapshot.runtime.attributesManager.updateAttribution(
                 appUserId = snapshot.appUserId,
                 attribution = attribution,
-            )
-        }
-    }
-
-    public suspend fun setMediaSource(mediaSource: String?) {
-        updateCustomAttribution(AppActorAttribution(
-            provider = "custom",
-            providerName = mediaSource,
-            network = mediaSource,
-            source = mediaSource,
-        ), clearFields = if (mediaSource == null) setOf(AppActorCustomAttributionField.MediaSource) else emptySet())
-    }
-
-    public suspend fun setCampaign(campaign: String?) {
-        updateCustomAttribution(
-            AppActorAttribution(provider = "custom", campaignName = campaign, campaign = campaign),
-            clearFields = if (campaign == null) setOf(AppActorCustomAttributionField.Campaign) else emptySet(),
-        )
-    }
-
-    public suspend fun setAdGroup(adGroup: String?) {
-        updateCustomAttribution(
-            AppActorAttribution(provider = "custom", adGroupName = adGroup, adGroup = adGroup),
-            clearFields = if (adGroup == null) setOf(AppActorCustomAttributionField.AdGroup) else emptySet(),
-        )
-    }
-
-    public suspend fun setAd(ad: String?) {
-        updateCustomAttribution(
-            AppActorAttribution(provider = "custom", adName = ad, ad = ad),
-            clearFields = if (ad == null) setOf(AppActorCustomAttributionField.Ad) else emptySet(),
-        )
-    }
-
-    public suspend fun setKeyword(keyword: String?) {
-        updateCustomAttribution(
-            AppActorAttribution(provider = "custom", keyword = keyword),
-            clearFields = if (keyword == null) setOf(AppActorCustomAttributionField.Keyword) else emptySet(),
-        )
-    }
-
-    public suspend fun setCreative(creative: String?) {
-        updateCustomAttribution(
-            AppActorAttribution(provider = "custom", creativeName = creative, creative = creative),
-            clearFields = if (creative == null) setOf(AppActorCustomAttributionField.Creative) else emptySet(),
-        )
-    }
-
-    private suspend fun updateCustomAttribution(
-        attribution: AppActorAttribution,
-        clearFields: Set<AppActorCustomAttributionField> = emptySet(),
-    ) {
-        executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.updateCustomAttribution(
-                appUserId = snapshot.appUserId,
-                patch = attribution,
-                clearFields = clearFields,
             )
         }
     }

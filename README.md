@@ -115,8 +115,8 @@ custom attributes list. `collectDeviceIdentifiers()` remains opt-in for
 additional identifiers.
 
 Integration identifiers and acquisition attribution have dedicated routes. Use
-`setIntegrationIdentifier()` or helpers such as `setAppsFlyerID()` for IDs, and
-`updateAttribution()` or helpers such as `setMediaSource()` for attribution.
+`AppActor.shared.setIntegrationIdentifier()` for integration IDs, and
+`AppActor.shared.updateAttribution()` for acquisition attribution.
 `enableInstallReferrer()` also uses the attribution route and stores only a
 hashed referrer marker locally.
 
