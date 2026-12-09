@@ -35,6 +35,7 @@ import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.storage.AppActorAttributeQueueStore
 import com.appactor.android.storage.AppActorIdentityStore
 import com.appactor.android.storage.AppActorQueuedAttributeMutation
+import com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
@@ -45,6 +46,7 @@ import okhttp3.mockwebserver.MockResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -552,9 +554,158 @@ class AppActorAttributesManagerTests {
         assertNull(store.load("user_a"))
     }
 
+    @Test
+    fun `moveQueuedMutations clears target stale attribution after anonymous delivery across relaunch`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefsStore = AppActorSharedPrefsAttributeQueueStore(context)
+        prefsStore.clearAll()
+        try {
+            val backend = FakeAttributesBackendClient(failMutations = true)
+            val firstLaunchManager = manager(backend, prefsStore)
+
+            // user_b queues stale attribution while offline, and logs out.
+            firstLaunchManager.updateAttribution(
+                "user_b",
+                AppActorAttribution(provider = "custom", campaign = "winter"),
+            )
+            assertEquals("winter", prefsStore.load("user_b")?.attribution?.campaign)
+
+            // Device comes online as anon_a and delivers newer attribution.
+            backend.failMutations = false
+            firstLaunchManager.updateAttribution(
+                "anon_a",
+                AppActorAttribution(provider = "custom", campaign = "summer"),
+            )
+            assertEquals(setOf("anon_a"), prefsStore.loadDeliveredAttributionUserIds())
+
+            // App relaunches and anon_a folds into user_b.
+            val relaunchedManager = manager(backend, AppActorSharedPrefsAttributeQueueStore(context))
+            relaunchedManager.moveQueuedMutations(fromAppUserId = "anon_a", toAppUserId = "user_b")
+
+            assertNull(prefsStore.load("user_b"))
+            assertNull(prefsStore.load("anon_a"))
+            assertTrue(prefsStore.loadDeliveredAttributionUserIds().isEmpty())
+
+            val countBeforeFlush = backend.attributionRequests.size
+            relaunchedManager.flushPendingForAllUsers()
+            assertEquals(countBeforeFlush, backend.attributionRequests.size)
+        } finally {
+            prefsStore.clearAll()
+        }
+    }
+
+    @Test
+    fun `moveQueuedMutations preserves target attribution when anonymous attribution was permanently rejected`() = runBlocking {
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+
+        manager.updateAttribution(
+            "user_b",
+            AppActorAttribution(provider = "custom", campaign = "winter"),
+        )
+
+        backend.failMutations = false
+        backend.attributionFailures += 400
+        manager.updateAttribution(
+            "anon_a",
+            AppActorAttribution(provider = "custom", adName = "rejected_ad"),
+        )
+        assertTrue(store.loadDeliveredAttributionUserIds().isEmpty())
+
+        manager.moveQueuedMutations(fromAppUserId = "anon_a", toAppUserId = "user_b")
+
+        assertEquals("winter", store.load("user_b")?.attribution?.campaign)
+        manager.flushPending("user_b")
+        assertEquals("winter", backend.attributionRequests.single().second.campaign)
+        assertNull(store.load("user_b"))
+    }
+
+    @Test
+    fun `moveQueuedMutations propagates delivered attribution across multi-hop folds and prunes when empty`() = runBlocking {
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+
+        manager.updateAttribution(
+            "user_c",
+            AppActorAttribution(provider = "custom", campaign = "autumn"),
+        )
+
+        backend.failMutations = false
+        manager.updateAttribution(
+            "anon_a",
+            AppActorAttribution(provider = "custom", campaign = "summer"),
+        )
+        assertEquals(setOf("anon_a"), store.loadDeliveredAttributionUserIds())
+
+        // Hop 1: anon_a -> user_b (user_c still holds queued autumn).
+        manager.moveQueuedMutations(fromAppUserId = "anon_a", toAppUserId = "user_b")
+        assertEquals(setOf("user_b"), store.loadDeliveredAttributionUserIds())
+
+        // Hop 2: user_b -> user_c clears autumn and prunes deliveredAttributionUserIds.
+        manager.moveQueuedMutations(fromAppUserId = "user_b", toAppUserId = "user_c")
+        assertNull(store.load("user_c"))
+        assertTrue(store.loadDeliveredAttributionUserIds().isEmpty())
+    }
+
+    @Test
+    fun `delivered attribution marker is pruned automatically when queued attributions drain`() = runBlocking {
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+
+        manager.updateAttribution(
+            "user_b",
+            AppActorAttribution(provider = "custom", campaign = "winter"),
+        )
+
+        backend.failMutations = false
+        manager.updateAttribution(
+            "anon_a",
+            AppActorAttribution(provider = "custom", campaign = "summer"),
+        )
+        assertEquals(setOf("anon_a"), store.loadDeliveredAttributionUserIds())
+
+        manager.flushPending("user_b")
+        assertTrue(store.loadDeliveredAttributionUserIds().isEmpty())
+    }
+
+    @Test
+    fun `moveQueuedMutations merges attributes and integration identifiers with folded user precedence`() = runBlocking {
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+
+        manager.setAttribute("user_b", "tier", AppActorAttributeValue.string("gold"))
+        manager.setAttribute("user_b", "remove_me", AppActorAttributeValue.string("old"))
+        manager.unsetAttribute("user_b", "re_added")
+        manager.setIntegrationIdentifier("user_b", "appsflyer_id", "af_old")
+        manager.unsetIntegrationIdentifier("user_b", "adjust_adid")
+
+        manager.setAttribute("anon_a", "tier", AppActorAttributeValue.string("platinum"))
+        manager.unsetAttribute("anon_a", "remove_me")
+        manager.setAttribute("anon_a", "re_added", AppActorAttributeValue.string("fresh"))
+        manager.setIntegrationIdentifier("anon_a", "appsflyer_id", "af_new")
+        manager.setIntegrationIdentifier("anon_a", "adjust_adid", "adj_new")
+        manager.unsetIntegrationIdentifier("anon_a", "branch_id")
+
+        manager.moveQueuedMutations(fromAppUserId = "anon_a", toAppUserId = "user_b")
+
+        val merged = store.load("user_b")
+        assertNotNull(merged)
+        assertNull(store.load("anon_a"))
+        assertEquals(JsonPrimitive("platinum"), merged?.attributes?.get("tier"))
+        assertEquals(JsonPrimitive("fresh"), merged?.attributes?.get("re_added"))
+        assertNull(merged?.attributes?.get("remove_me"))
+        assertEquals(listOf("remove_me"), merged?.unsetAttributes)
+        assertEquals(mapOf("appsflyer_id" to "af_new", "adjust_adid" to "adj_new"), merged?.integrationIdentifiers)
+        assertEquals(listOf("branch_id"), merged?.unsetIntegrationIdentifiers)
+    }
+
     private fun manager(
         backend: FakeAttributesBackendClient,
-        store: InMemoryAttributeQueueStore,
+        store: AppActorAttributeQueueStore,
         countryProvider: () -> String? = { "TR" },
     ): AppActorAttributesManager {
         val identityStore = mockk<AppActorIdentityStore>(relaxed = true)
@@ -588,6 +739,12 @@ class AppActorAttributesManagerTests {
 
         override fun pendingAppUserIds(): List<String> = mutations.keys.sorted()
 
+        override fun loadDeliveredAttributionUserIds(): Set<String> = deliveredAttributionUserIds
+
+        override fun saveDeliveredAttributionUserIds(userIds: Set<String>) {
+            deliveredAttributionUserIds = userIds
+        }
+
         override fun loadProfileContextFingerprint(appUserId: String): String? = fingerprints[appUserId]
 
         override fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?) {
@@ -597,9 +754,11 @@ class AppActorAttributesManagerTests {
         override fun clearAll() {
             mutations.clear()
             fingerprints.clear()
+            deliveredAttributionUserIds = emptySet()
         }
 
         private val fingerprints = linkedMapOf<String, String>()
+        private var deliveredAttributionUserIds: Set<String> = emptySet()
     }
 
     private class FakeAttributesBackendClient(

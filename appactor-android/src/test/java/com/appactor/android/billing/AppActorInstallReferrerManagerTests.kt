@@ -172,6 +172,12 @@ class AppActorInstallReferrerManagerTests {
 
         override fun pendingAppUserIds(): List<String> = mutations.keys.sorted()
 
+        override fun loadDeliveredAttributionUserIds(): Set<String> = deliveredAttributionUserIds
+
+        override fun saveDeliveredAttributionUserIds(userIds: Set<String>) {
+            deliveredAttributionUserIds = userIds
+        }
+
         override fun loadProfileContextFingerprint(appUserId: String): String? = fingerprints[appUserId]
 
         override fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?) {
@@ -181,8 +187,10 @@ class AppActorInstallReferrerManagerTests {
         override fun clearAll() {
             mutations.clear()
             fingerprints.clear()
+            deliveredAttributionUserIds = emptySet()
         }
 
         private val fingerprints = linkedMapOf<String, String>()
+        private var deliveredAttributionUserIds: Set<String> = emptySet()
     }
 }

@@ -516,7 +516,7 @@ public object AppActor {
             val callbacks = mutableListOf<Triple<((AppActorCustomerInfo) -> Unit)?, AppActorCustomerInfo, Long>>()
             var transitionResults = emptyList<AppActorPurchaseUpdateProcessingResult>()
             currentRuntime.paymentProcessor.beginIdentityTransition()
-            val info = try {
+            val (info, targetAppUserId) = try {
                 currentRuntime.paymentProcessor.drainAll()
                 flushOutgoingUserAttributes(currentRuntime, currentAppUserId)
                 val info = currentRuntime.customerManager.logIn(
@@ -524,8 +524,18 @@ public object AppActor {
                     newAppUserId = newAppUserId,
                 )
                 val source = currentRuntime.customerManager.lastLoadSource()
-                // Only once the login has succeeded: a failed one leaves the user as they were,
-                // caches included.
+                val loginTargetUserId = currentRuntime.identityStore.currentAppUserId
+                    ?: info.appUserId
+                    ?: newAppUserId
+                // Only once the login has succeeded: move/reconcile queued writes from an
+                // anonymous user into the target identity before any post-login flush runs.
+                if (isAnonymousAppUserId(currentAppUserId) && loginTargetUserId != currentAppUserId) {
+                    currentRuntime.attributesManager.moveQueuedMutations(
+                        fromAppUserId = currentAppUserId,
+                        toAppUserId = loginTargetUserId,
+                    )
+                }
+                // A failed login leaves the user as they were, caches included.
                 if (currentAppUserId != currentRuntime.identityStore.currentAppUserId) {
                     currentRuntime.customerManager.clearCache(currentAppUserId)
                 }
@@ -541,16 +551,13 @@ public object AppActor {
                     info,
                     identityEpoch,
                 )
-                info
+                info to loginTargetUserId
             } finally {
                 transitionResults = currentRuntime.paymentProcessor.endIdentityTransition()
             }
             transitionResults.forEach { result ->
                 purchaseUpdatePublishCallbackIfCurrentLocked(currentRuntime, result)?.let(callbacks::add)
             }
-            val targetAppUserId = currentRuntime.identityStore.currentAppUserId
-                ?: info.appUserId
-                ?: newAppUserId
             Triple(info, callbacks, currentRuntime to targetAppUserId)
         }
         callbacks.forEach { (callback, callbackInfo, epoch) ->

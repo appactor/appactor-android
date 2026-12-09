@@ -11,6 +11,8 @@ internal interface AppActorAttributeQueueStore {
     fun load(appUserId: String): AppActorQueuedAttributeMutation?
     fun save(appUserId: String, mutation: AppActorQueuedAttributeMutation?)
     fun pendingAppUserIds(): List<String>
+    fun loadDeliveredAttributionUserIds(): Set<String>
+    fun saveDeliveredAttributionUserIds(userIds: Set<String>)
     /** Fingerprint of the last successfully delivered automatic device-attribute bucket. */
     fun loadProfileContextFingerprint(appUserId: String): String?
     fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?)
@@ -54,7 +56,13 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             } else {
                 putString(pendingKey, AppActorBackendJson.instance.encodeToString(mutation))
             }
-            trimToMaxUsers(this, keepAppUserId = appUserId, willHaveRecord = isSavingMutation)
+            trimToMaxUsers(
+                editor = this,
+                keepAppUserId = appUserId,
+                willHaveRecord = isSavingMutation,
+                updatingPendingKey = true,
+                keepHasAttribution = isSavingMutation && mutation?.attribution != null,
+            )
         }.apply()
     }
 
@@ -63,6 +71,23 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             .filter { it.startsWith(KEY_PREFIX) }
             .map { it.removePrefix(KEY_PREFIX) }
             .sorted()
+    }
+
+    override fun loadDeliveredAttributionUserIds(): Set<String> {
+        val payload = preferences.getString(DELIVERED_ATTRIBUTION_USERS_KEY, null) ?: return emptySet()
+        return runCatching {
+            AppActorBackendJson.instance.decodeFromString<List<String>>(payload).toSet()
+        }.getOrElse { emptySet() }
+    }
+
+    override fun saveDeliveredAttributionUserIds(userIds: Set<String>) {
+        preferences.edit().apply {
+            if (userIds.isEmpty()) {
+                remove(DELIVERED_ATTRIBUTION_USERS_KEY)
+            } else {
+                putString(DELIVERED_ATTRIBUTION_USERS_KEY, AppActorBackendJson.instance.encodeToString(userIds.sorted()))
+            }
+        }.apply()
     }
 
     override fun loadProfileContextFingerprint(appUserId: String): String? =
@@ -75,7 +100,13 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             } else {
                 putString(fingerprintKey(appUserId), fingerprint)
             }
-            trimToMaxUsers(this, keepAppUserId = appUserId, willHaveRecord = fingerprint != null)
+            trimToMaxUsers(
+                editor = this,
+                keepAppUserId = appUserId,
+                willHaveRecord = fingerprint != null,
+                updatingPendingKey = false,
+                keepHasAttribution = null,
+            )
         }.apply()
     }
 
@@ -91,6 +122,8 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         editor: SharedPreferences.Editor,
         keepAppUserId: String,
         willHaveRecord: Boolean,
+        updatingPendingKey: Boolean,
+        keepHasAttribution: Boolean?,
     ) {
         val userIds = preferences.all.keys
             .mapNotNull(::appUserIdForStoredKey)
@@ -108,14 +141,56 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             .filter { it.startsWith(KEY_PREFIX) }
             .map { it.removePrefix(KEY_PREFIX) }
             .toSet()
-        userIds
+        val evicted = userIds
             .filterNot { it == keepAppUserId }
             .sortedWith(compareBy({ it in pendingUserIds }, { it }))
             .take(overflow)
-            .forEach { appUserId ->
-                editor.remove(key(appUserId))
-                editor.remove(fingerprintKey(appUserId))
+        evicted.forEach { appUserId ->
+            editor.remove(key(appUserId))
+            editor.remove(fingerprintKey(appUserId))
+        }
+        pruneDeliveredAttributionUsersAfterEviction(
+            editor = editor,
+            evicted = evicted.toSet(),
+            pendingUserIds = pendingUserIds + if (updatingPendingKey && keepHasAttribution == true) setOf(keepAppUserId) else emptySet(),
+            keepAppUserId = keepAppUserId,
+            updatingPendingKey = updatingPendingKey,
+            keepHasAttribution = keepHasAttribution,
+        )
+    }
+
+    private fun pruneDeliveredAttributionUsersAfterEviction(
+        editor: SharedPreferences.Editor,
+        evicted: Set<String>,
+        pendingUserIds: Set<String>,
+        keepAppUserId: String,
+        updatingPendingKey: Boolean,
+        keepHasAttribution: Boolean?,
+    ) {
+        if (!preferences.contains(DELIVERED_ATTRIBUTION_USERS_KEY)) return
+        val anyRemainingHasAttribution = (pendingUserIds - evicted).any { id ->
+            if (updatingPendingKey && id == keepAppUserId) {
+                keepHasAttribution == true
+            } else {
+                load(id)?.attribution != null
             }
+        }
+        if (!anyRemainingHasAttribution) {
+            editor.remove(DELIVERED_ATTRIBUTION_USERS_KEY)
+            return
+        }
+        val currentDelivered = loadDeliveredAttributionUserIds()
+        val nextDelivered = currentDelivered - evicted
+        if (nextDelivered != currentDelivered) {
+            if (nextDelivered.isEmpty()) {
+                editor.remove(DELIVERED_ATTRIBUTION_USERS_KEY)
+            } else {
+                editor.putString(
+                    DELIVERED_ATTRIBUTION_USERS_KEY,
+                    AppActorBackendJson.instance.encodeToString(nextDelivered.sorted()),
+                )
+            }
+        }
     }
 
     private fun appUserIdForStoredKey(key: String): String? {
@@ -130,6 +205,7 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         const val PREFS_NAME = "appactor_attribute_queue"
         const val KEY_PREFIX = "pending:"
         const val FINGERPRINT_PREFIX = "profile_fp:"
+        const val DELIVERED_ATTRIBUTION_USERS_KEY = "delivered_attribution_users"
         const val MAX_USERS = 8
     }
 }

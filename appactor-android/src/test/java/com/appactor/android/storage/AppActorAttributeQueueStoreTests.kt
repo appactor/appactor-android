@@ -2,10 +2,12 @@ package com.appactor.android.storage
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -104,5 +106,52 @@ class AppActorAttributeQueueStoreTests {
             assertNotNull(store.load("user_%02d".format(index)))
         }
         assertEquals((1..8).map { "user_%02d".format(it) }, store.pendingAppUserIds())
+    }
+
+    @Test
+    fun `delivered attribution users key does not count toward user limit or evict pending users`() {
+        store.saveDeliveredAttributionUserIds(setOf("anon_1", "anon_2", "anon_3"))
+        assertEquals(setOf("anon_1", "anon_2", "anon_3"), store.loadDeliveredAttributionUserIds())
+
+        (1..8).forEach { index ->
+            store.save(
+                appUserId = "user_%02d".format(index),
+                mutation = AppActorQueuedAttributeMutation(
+                    attribution = AppActorAttributionRequestDTO(provider = "custom", campaign = "camp_$index"),
+                ),
+            )
+        }
+
+        assertEquals((1..8).map { "user_%02d".format(it) }, store.pendingAppUserIds())
+        assertEquals(setOf("anon_1", "anon_2", "anon_3"), store.loadDeliveredAttributionUserIds())
+
+        // Clearing delivered users removes the SharedPreferences entry cleanly.
+        store.saveDeliveredAttributionUserIds(emptySet())
+        val prefs = context.getSharedPreferences("appactor_attribute_queue", Context.MODE_PRIVATE)
+        assertTrue(store.loadDeliveredAttributionUserIds().isEmpty())
+        assertEquals(false, prefs.contains("delivered_attribution_users"))
+    }
+
+    @Test
+    fun `trimming prunes delivered attribution users when the last queued attribution is evicted`() {
+        store.save(
+            appUserId = "user_00",
+            mutation = AppActorQueuedAttributeMutation(
+                attribution = AppActorAttributionRequestDTO(provider = "custom", campaign = "winter"),
+            ),
+        )
+        store.saveDeliveredAttributionUserIds(setOf("anon_a"))
+
+        (1..8).forEach { index ->
+            store.save(
+                appUserId = "user_%02d".format(index),
+                mutation = AppActorQueuedAttributeMutation(
+                    attributes = mapOf("tier" to JsonPrimitive("tier_$index")),
+                ),
+            )
+        }
+
+        assertNull(store.load("user_00"))
+        assertTrue(store.loadDeliveredAttributionUserIds().isEmpty())
     }
 }
