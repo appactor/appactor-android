@@ -11,6 +11,26 @@ internal object AppActorBackendJson {
     }
 }
 
+internal object AppActorExperimentStickyHeader {
+    const val HEADER_NAME: String = "X-AppActor-Experiment-Sticky"
+    const val MAX_LENGTH: Int = 4096
+
+    /**
+     * Validates a sticky A/B assignment token for safe HTTP header transport and disk storage:
+     * non-empty after trim, printable ASCII (`0x20..0x7E`), and `<= 4096` chars.
+     * Raw token contents must never be logged.
+     */
+    fun sanitize(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.isEmpty() || trimmed.length > MAX_LENGTH) return null
+        for (index in 0 until trimmed.length) {
+            val code = trimmed[index].code
+            if (code < 0x20 || code > 0x7E) return null
+        }
+        return trimmed
+    }
+}
+
 internal data class AppActorResponseSignatureHeaders(
     val requestNonce: String? = null,
     val signature: String? = null,
@@ -45,6 +65,7 @@ internal data class AppActorBackendHttpResponse<T>(
     val signatureHeaders: AppActorResponseSignatureHeaders? = null,
     val signatureVerified: Boolean = false,
     val remoteConfigRequiresUserContext: Boolean? = null,
+    val experimentStickyToken: String? = null,
 )
 
 internal sealed class AppActorBackendException(

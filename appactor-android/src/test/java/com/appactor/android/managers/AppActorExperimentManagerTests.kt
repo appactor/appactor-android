@@ -15,6 +15,7 @@ import com.appactor.android.backend.dto.AppActorExperimentVariantDTO
 import com.appactor.android.backend.dto.AppActorExperimentsEvaluateDataDTO
 import com.appactor.android.backend.dto.AppActorExperimentsEvaluateEnvelopeDTO
 import com.appactor.android.cache.AppActorCacheDiskStore
+import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.cache.AppActorETagManager
 import com.appactor.android.cache.AppActorExperimentCacheStore
 import com.appactor.android.models.AppActorExperimentTarget
@@ -436,6 +437,160 @@ class AppActorExperimentManagerTests {
         manager.refreshIfNeededForOfferingOverride("user_ttl_1")
         assertEquals(2, evalCount)
         assertEquals("off_ttl_2", manager.activeOfferingOverrideId("user_ttl_1"))
+    }
+
+    @Test
+    fun `experiment manager persists sticky token from evaluate and propagates it on subsequent evaluate and exposure calls`() = runBlocking {
+        var nowMillis = 2_000_000L
+        val evaluateStickyTokens = mutableListOf<String?>()
+        val exposureStickyTokens = mutableListOf<String?>()
+        val cacheStore = createCacheStore("experiment-sticky-prop-${UUID.randomUUID()}")
+        val mock = mockk<AppActorBackendClient>(relaxed = true)
+
+        coEvery { mock.postExperimentsEvaluate(any(), any(), any(), any()) } answers {
+            val incoming = arg<String?>(3)
+            evaluateStickyTokens += incoming
+            val nextToken = if (evaluateStickyTokens.size == 1) "v1.tok.first" else "v1.tok.second"
+            AppActorBackendHttpResponse(
+                body = AppActorExperimentsEvaluateEnvelopeDTO(
+                    data = AppActorExperimentsEvaluateDataDTO(
+                        assignments = mapOf(
+                            "paywall_exp" to AppActorExperimentAssignmentResponseDTO(
+                                inExperiment = true,
+                                experiment = AppActorExperimentDTO(
+                                    id = "exp_sticky_1",
+                                    key = "paywall_exp",
+                                    exposureMode = "explicit",
+                                    shouldReportExposure = true,
+                                ),
+                                variant = AppActorExperimentVariantDTO(
+                                    id = "var_sticky_1",
+                                    key = "treat",
+                                    valueType = "string",
+                                    payload = JsonPrimitive("hero"),
+                                ),
+                                assignedAt = "2026-12-11T10:00:00Z",
+                            ),
+                        ),
+                    ),
+                    requestId = "req_sticky_eval_${evaluateStickyTokens.size}",
+                ),
+                statusCode = 200,
+                requestId = "req_sticky_eval_${evaluateStickyTokens.size}",
+                signatureVerified = true,
+                experimentStickyToken = nextToken,
+            )
+        }
+        coEvery { mock.postExperimentExposure(any(), any(), any()) } answers {
+            exposureStickyTokens += arg<String?>(2)
+            AppActorBackendHttpResponse(
+                body = AppActorExperimentExposureEnvelopeDTO(data = AppActorExperimentExposureDataDTO(accepted = true)),
+                statusCode = 200,
+                requestId = "req_sticky_exp",
+                signatureVerified = true,
+            )
+        }
+
+        val manager = createManager(mock, cacheStore = cacheStore, dateProviderMillis = { nowMillis })
+        val first = manager.getAssignment("paywall_exp", "user_sticky_1")
+        assertEquals("treat", first?.variantKey)
+        delay(50)
+
+        assertEquals(listOf<String?>(null), evaluateStickyTokens)
+        assertEquals(listOf<String?>("v1.tok.first"), exposureStickyTokens)
+        assertEquals("v1.tok.first", manager.stickyTokenFor("user_sticky_1"))
+
+        // Advance past 5m TTL -> next evaluate must send persisted v1.tok.first and update to v1.tok.second.
+        nowMillis += 6 * 60_000L
+        manager.getAssignment("paywall_exp", "user_sticky_1")
+        assertEquals(listOf(null, "v1.tok.first"), evaluateStickyTokens)
+        assertEquals("v1.tok.second", manager.stickyTokenFor("user_sticky_1"))
+
+        // Fresh manager backed by same cache store loads sticky token from disk.
+        val reloadedManager = createManager(mock, cacheStore = cacheStore, dateProviderMillis = { nowMillis })
+        assertEquals("v1.tok.second", reloadedManager.stickyTokenFor("user_sticky_1"))
+    }
+
+    @Test
+    fun `sticky token storage is isolated per apiKey and appUserId and fails open by deleting invalid entries`() {
+        val dir = File(context.cacheDir, "tests/sticky-scope-${UUID.randomUUID()}")
+        val eTagManager = AppActorETagManager(
+            diskStore = AppActorCacheDiskStore(context, dir),
+            responseVerificationEnabled = false,
+        )
+        val storeAppA = AppActorExperimentCacheStore(eTagManager, apiKeyHash = AppActorCacheResource.apiKeyScopeHash("pk_app_a"))
+        val storeAppB = AppActorExperimentCacheStore(eTagManager, apiKeyHash = AppActorCacheResource.apiKeyScopeHash("pk_app_b"))
+
+        storeAppA.saveStickyToken("user_1", "v1.appA.user1", verified = true)
+        storeAppA.saveStickyToken("user_2", "v1.appA.user2", verified = true)
+        storeAppB.saveStickyToken("user_1", "v1.appB.user1", verified = true)
+
+        assertEquals("v1.appA.user1", storeAppA.loadStickyToken("user_1"))
+        assertEquals("v1.appA.user2", storeAppA.loadStickyToken("user_2"))
+        assertEquals("v1.appB.user1", storeAppB.loadStickyToken("user_1"))
+
+        // Corrupt/oversized or non-ASCII entries on disk are deleted fail-open on load.
+        val oversizedResource = AppActorCacheResource.ExperimentSticky(
+            apiKeyHash = AppActorCacheResource.apiKeyScopeHash("pk_app_a"),
+            appUserId = "user_corrupt_len",
+        )
+        eTagManager.storeFresh(oversizedResource, "z".repeat(4097), eTag = null, verified = true)
+        assertNull(storeAppA.loadStickyToken("user_corrupt_len"))
+        assertNull(eTagManager.cached(oversizedResource))
+
+        val nonAsciiResource = AppActorCacheResource.ExperimentSticky(
+            apiKeyHash = AppActorCacheResource.apiKeyScopeHash("pk_app_a"),
+            appUserId = "user_corrupt_ascii",
+        )
+        eTagManager.storeFresh(nonAsciiResource, "v1.bad.é", eTag = null, verified = true)
+        assertNull(storeAppA.loadStickyToken("user_corrupt_ascii"))
+        assertNull(eTagManager.cached(nonAsciiResource))
+
+        // Clearing one user leaves others intact; clearAllStickyTokens removes all.
+        storeAppA.clearStickyToken("user_1")
+        assertNull(storeAppA.loadStickyToken("user_1"))
+        assertEquals("v1.appA.user2", storeAppA.loadStickyToken("user_2"))
+
+        storeAppA.clearAllStickyTokens()
+        assertNull(storeAppA.loadStickyToken("user_2"))
+        assertNull(storeAppB.loadStickyToken("user_1"))
+    }
+
+    @Test
+    fun `clearCache during in-flight evaluate prevents stale sticky token overwrite via cacheGeneration guard`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val unblock = CompletableDeferred<Unit>()
+        val cacheStore = createCacheStore("experiment-sticky-gen-${UUID.randomUUID()}")
+        val mock = mockk<AppActorBackendClient>(relaxed = true)
+        coEvery { mock.postExperimentsEvaluate(any(), any(), any(), any()) } coAnswers {
+            started.complete(Unit)
+            unblock.await()
+            AppActorBackendHttpResponse(
+                body = AppActorExperimentsEvaluateEnvelopeDTO(
+                    data = AppActorExperimentsEvaluateDataDTO(
+                        assignments = mapOf("paywall_copy" to sampleAssignmentDto()),
+                    ),
+                    requestId = "req_stale_sticky",
+                ),
+                statusCode = 200,
+                requestId = "req_stale_sticky",
+                signatureVerified = true,
+                experimentStickyToken = "v1.stale.must_not_persist",
+            )
+        }
+        val manager = createManager(mock, cacheStore = cacheStore)
+
+        val failure = async {
+            runCatching { manager.getAssignment("paywall_copy", "user_race_1") }.exceptionOrNull()
+        }
+
+        started.await()
+        manager.clearCache("user_race_1")
+        unblock.complete(Unit)
+
+        assertTrue(failure.await() is CancellationException)
+        assertNull(manager.stickyTokenFor("user_race_1"))
+        assertNull(cacheStore.loadStickyToken("user_race_1"))
     }
 
     private fun successBatchResponse(): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {

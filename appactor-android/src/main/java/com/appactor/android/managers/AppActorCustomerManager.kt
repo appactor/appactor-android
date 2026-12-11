@@ -92,15 +92,35 @@ internal class AppActorCustomerManager(
         )
     }
 
+    internal data class LoginOutcome(
+        val customerInfo: AppActorCustomerInfo,
+        val experimentStickyToken: String?,
+        val signatureVerified: Boolean,
+    )
+
     suspend fun logIn(
         currentAppUserId: String,
         newAppUserId: String,
+        stickyToken: String? = null,
     ): AppActorCustomerInfo {
+        return logInWithSticky(
+            currentAppUserId = currentAppUserId,
+            newAppUserId = newAppUserId,
+            stickyToken = stickyToken,
+        ).customerInfo
+    }
+
+    suspend fun logInWithSticky(
+        currentAppUserId: String,
+        newAppUserId: String,
+        stickyToken: String? = null,
+    ): LoginOutcome {
         val response = backendClient.login(
-            AppActorLoginRequestDTO(
+            request = AppActorLoginRequestDTO(
                 currentAppUserId = currentAppUserId,
                 newAppUserId = newAppUserId,
-            )
+            ),
+            stickyToken = stickyToken,
         )
         val body = requireNotNull(response.body) { "Login response body was null." }
         val finalAppUserId = body.appUserId.ifBlank { newAppUserId }
@@ -120,10 +140,15 @@ internal class AppActorCustomerManager(
             verified = response.signatureVerified,
         )
         lastLoadSource = AppActorDiagnosticsDataSource.Network
-        return mapped.copy(
+        val customerInfo = mapped.copy(
             appUserId = finalAppUserId,
             requestId = response.requestId ?: mapped.requestId,
             verification = AppActorVerificationResult.from(response.signatureVerified),
+        )
+        return LoginOutcome(
+            customerInfo = customerInfo,
+            experimentStickyToken = response.experimentStickyToken,
+            signatureVerified = response.signatureVerified,
         )
     }
 

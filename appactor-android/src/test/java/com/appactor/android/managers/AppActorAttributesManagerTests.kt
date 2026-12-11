@@ -843,7 +843,10 @@ class AppActorAttributesManagerTests {
         override suspend fun identify(request: AppActorIdentifyRequestDTO): AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO> =
             unused()
 
-        override suspend fun login(request: AppActorLoginRequestDTO): AppActorBackendHttpResponse<AppActorLoginResponseDTO> =
+        override suspend fun login(
+            request: AppActorLoginRequestDTO,
+            stickyToken: String?,
+        ): AppActorBackendHttpResponse<AppActorLoginResponseDTO> =
             unused()
 
         override suspend fun getOfferings(eTag: String?): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> =
@@ -866,6 +869,7 @@ class AppActorAttributesManagerTests {
             appUserId: String,
             appVersion: String?,
             country: String?,
+            stickyToken: String?,
         ): AppActorBackendHttpResponse<AppActorExperimentAssignmentEnvelopeDTO> = unused()
 
         override suspend fun postGoogleReceipt(

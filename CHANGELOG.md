@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.1
+
+- Added: stateless HMAC-signed `X-AppActor-Experiment-Sticky` sticky A/B assignment token persistence, propagation, and lifecycle management across `POST /v1/experiments/evaluate`, `POST /v1/experiments/:key/assignments`, `POST /v1/experiments/exposures`, and anonymous-to-identified `POST /v1/payment/login` handoffs (with JSON `stickyToken` fallback, strict printable-ASCII + 4096-char fail-open validation, `(apiKey, appUserId)` HMAC-authenticated disk scoping, `cacheGeneration` race protection, clean `logOut()`/`reset()` clearing, zero carryover on identified-to-identified switches, and zero header attachment on CDN-cacheable `offerings` / `remote-config` routes).
+- Fixed: `AppActorHttpBackendClient` now parses `Retry-After` on `5xx` responses (`500..599`), populating `retryAfterSeconds` on `AppActorBackendException.Http` / `AppActorError.Server` and respecting server-requested retry delays (matching `429` handling and iOS parity).
+
 ## 3.0.0
 
 - Removed (Breaking): removed the 6 integration ID shortcut helpers (`setAppsflyerID`, `setAppsFlyerID`, `setAdjustID`, `setBranchID`, `setFirebaseAppInstanceID`, `setOneSignalID`) and 6 single-field attribution shortcut helpers (`setMediaSource`, `setCampaign`, `setAdGroup`, `setAd`, `setKeyword`, `setCreative`) from `AppActor` and `appactor-plugin` (`api.txt` updated); use `setIntegrationIdentifier(...)` and `updateAttribution(...)` instead.

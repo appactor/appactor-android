@@ -18,6 +18,7 @@ internal data class AppActorExperimentsEvaluateEnvelopeDTO(
 @Serializable
 internal data class AppActorExperimentsEvaluateDataDTO(
     val assignments: Map<String, AppActorExperimentAssignmentResponseDTO> = emptyMap(),
+    val stickyToken: String? = null,
 )
 
 @Serializable
@@ -27,6 +28,7 @@ internal data class AppActorExperimentAssignmentResponseDTO(
     val experiment: AppActorExperimentDTO? = null,
     val variant: AppActorExperimentVariantDTO? = null,
     val assignedAt: String? = null,
+    val stickyToken: String? = null,
 )
 
 @Serializable

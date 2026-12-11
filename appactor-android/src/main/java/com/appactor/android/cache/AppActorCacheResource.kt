@@ -19,11 +19,20 @@ internal sealed class AppActorCacheResource(
         val appUserId: String,
     ) : AppActorCacheResource("experiments_${hash(appUserId)}")
 
+    data class ExperimentSticky(
+        val apiKeyHash: String,
+        val appUserId: String,
+    ) : AppActorCacheResource("${EXPERIMENT_STICKY_PREFIX}${hash(apiKeyHash)}_${hash(appUserId)}")
+
     data class Customer(
         val appUserId: String,
     ) : AppActorCacheResource("customer_${hash(appUserId)}")
 
     companion object {
+        const val EXPERIMENT_STICKY_PREFIX: String = "experiment_sticky_"
+
+        fun apiKeyScopeHash(apiKey: String): String = hash(apiKey)
+
         fun remoteConfigsPrefix(appUserId: String?): String {
             return appUserId
                 ?.takeIf { it.isNotBlank() }

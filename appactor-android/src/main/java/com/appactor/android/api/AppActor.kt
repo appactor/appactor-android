@@ -463,7 +463,7 @@ public object AppActor {
             currentRuntime.storeAdapter.shutdown()
             currentRuntime.scope.coroutineContext[Job]?.join()
             currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
-            currentRuntime.experimentManager.clearCache(currentAppUserId)
+            currentRuntime.experimentManager.clearCache(null)
             currentRuntime.attributesManager.clearQueue()
             currentRuntime.identityStore.clearIdentity()
             // Through the session's own stores, which drop every later write: a restore, sync or
@@ -519,17 +519,25 @@ public object AppActor {
             val (info, targetAppUserId) = try {
                 currentRuntime.paymentProcessor.drainAll()
                 flushOutgoingUserAttributes(currentRuntime, currentAppUserId)
-                val info = currentRuntime.customerManager.logIn(
+                val isCurrentAnonymous = isAnonymousAppUserId(currentAppUserId)
+                val incomingAnonymousStickyToken = if (isCurrentAnonymous) {
+                    currentRuntime.experimentManager.stickyTokenFor(currentAppUserId)
+                } else {
+                    null
+                }
+                val loginOutcome = currentRuntime.customerManager.logInWithSticky(
                     currentAppUserId = currentAppUserId,
                     newAppUserId = newAppUserId,
+                    stickyToken = incomingAnonymousStickyToken,
                 )
+                val info = loginOutcome.customerInfo
                 val source = currentRuntime.customerManager.lastLoadSource()
                 val loginTargetUserId = currentRuntime.identityStore.currentAppUserId
                     ?: info.appUserId
                     ?: newAppUserId
                 // Only once the login has succeeded: move/reconcile queued writes from an
                 // anonymous user into the target identity before any post-login flush runs.
-                if (isAnonymousAppUserId(currentAppUserId) && loginTargetUserId != currentAppUserId) {
+                if (isCurrentAnonymous && loginTargetUserId != currentAppUserId) {
                     currentRuntime.attributesManager.moveQueuedMutations(
                         fromAppUserId = currentAppUserId,
                         toAppUserId = loginTargetUserId,
@@ -540,7 +548,19 @@ public object AppActor {
                     currentRuntime.customerManager.clearCache(currentAppUserId)
                 }
                 currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
-                currentRuntime.experimentManager.clearCache(currentAppUserId)
+                currentRuntime.experimentManager.clearCache(
+                    appUserId = currentAppUserId,
+                    clearStickyToken = isCurrentAnonymous || currentAppUserId != loginTargetUserId,
+                )
+                if (isCurrentAnonymous) {
+                    loginOutcome.experimentStickyToken?.let { resignedToken ->
+                        currentRuntime.experimentManager.adoptStickyToken(
+                            appUserId = loginTargetUserId,
+                            token = resignedToken,
+                            verified = loginOutcome.signatureVerified,
+                        )
+                    }
+                }
                 persistCustomerInfoLocked(currentRuntime, info)
                 callbacks += Triple(
                     publishCustomerInfoLocked(

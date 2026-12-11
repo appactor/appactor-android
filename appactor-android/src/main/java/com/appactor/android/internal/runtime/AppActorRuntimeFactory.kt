@@ -4,6 +4,7 @@ import android.content.Context
 import com.appactor.android.backend.client.AppActorHttpBackendClient
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.cache.AppActorCacheDiskStore
+import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.cache.AppActorCustomerCacheStore
 import com.appactor.android.cache.AppActorETagManager
 import com.appactor.android.cache.AppActorExperimentCacheStore
@@ -58,7 +59,10 @@ internal class AppActorRuntimeFactory(
         val offlineProductCatalogStore = AppActorOfflineProductCatalogStore(eTagManager)
         val customerCacheStore = AppActorCustomerCacheStore(eTagManager)
         val remoteConfigsCacheStore = AppActorRemoteConfigsCacheStore(eTagManager)
-        val experimentCacheStore = AppActorExperimentCacheStore(eTagManager)
+        val experimentCacheStore = AppActorExperimentCacheStore(
+            eTagManager = eTagManager,
+            apiKeyHash = AppActorCacheResource.apiKeyScopeHash(configuration.apiKey),
+        )
         val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(configuration.applicationContext)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + appActorBackgroundExceptionHandler)
         var experimentManagerRef: AppActorExperimentManager? = null

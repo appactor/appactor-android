@@ -1058,6 +1058,225 @@ class AppActorIdentityTransitionTests {
         }
     }
 
+    @Test
+    fun `anonymous login carries over and adopts resigned sticky token while logout and reset clear sticky state and CDN routes omit header`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val loginStickyHeaders = CopyOnWriteArrayList<String?>()
+        val evaluateStickyByUser = CopyOnWriteArrayList<Pair<String?, String?>>()
+        val cdnStickyHeaders = CopyOnWriteArrayList<Pair<String, String?>>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+
+        TestBackendServer { request ->
+            val path = request.path?.substringBefore("?") ?: ""
+            val sticky = request.getHeader("X-AppActor-Experiment-Sticky")
+            val queryUser = request.requestUrl?.queryParameter("app_user_id")
+            when (path) {
+                "/v1/payment/identify" -> {
+                    val userId = identifyAppUserId(request, "appactor-anon-init")
+                    jsonResponse(customerEnvelope(requestId = "req_id", appUserId = userId))
+                }
+                "/v1/payment/offerings" -> {
+                    cdnStickyHeaders += path to sticky
+                    jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                }
+                "/v1/remote-config" -> {
+                    cdnStickyHeaders += path to sticky
+                    jsonResponse(remoteConfigEnvelope(requestId = "req_rc", key = "flag", value = "on"))
+                }
+                "/v1/experiments/evaluate" -> {
+                    evaluateStickyByUser += queryUser to sticky
+                    val responseSticky = when {
+                        queryUser?.startsWith("appactor-anon-") == true -> "v1.anon.sticky_1"
+                        queryUser == "customer_42" -> "v1.target.sticky_2"
+                        else -> null
+                    }
+                    val resp = jsonResponse(
+                        """
+                            {
+                              "requestId": "req_eval",
+                              "data": {
+                                "assignments": {
+                                  "paywall_test": {
+                                    "inExperiment": true,
+                                    "experiment": { "id": "exp_1", "key": "paywall_test" },
+                                    "variant": { "id": "var_1", "key": "treat", "valueType": "string", "payload": "hero" },
+                                    "assignedAt": "2026-12-11T10:00:00Z"
+                                  }
+                                }
+                              }
+                            }
+                        """.trimIndent(),
+                    )
+                    if (responseSticky != null) {
+                        resp.addHeader("X-AppActor-Experiment-Sticky", responseSticky)
+                    } else {
+                        resp
+                    }
+                }
+                "/v1/payment/login" -> {
+                    loginStickyHeaders += sticky
+                    jsonResponse(loginEnvelope(requestId = "req_login_sticky", appUserId = "customer_42"))
+                        .addHeader("X-AppActor-Experiment-Sticky", "v1.target.sticky_2")
+                }
+                else -> {
+                    if (path.startsWith("/v1/customers/")) {
+                        val userId = path.removePrefix("/v1/customers/")
+                        jsonResponse(customerEnvelope(requestId = "req_cust", appUserId = userId))
+                    } else if (path.endsWith("/attributes")) {
+                        MockResponse().setResponseCode(204)
+                    } else {
+                        jsonResponse("{}", 404)
+                    }
+                }
+            }
+        }.use { backend ->
+            // 1. Anonymous session evaluates experiment and receives v1.anon.sticky_1.
+            AppActor.configure(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = "pk_test_sticky",
+                    appUserId = null,
+                    baseUrl = backend.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                ),
+            )
+            AppActor.awaitBootstrapForTests()
+            val anonAssignment = AppActor.shared.getExperimentAssignment("paywall_test")
+            assertEquals("treat", anonAssignment?.variantKey)
+
+            // 2. Anonymous -> identified logIn must send v1.anon.sticky_1 and adopt v1.target.sticky_2.
+            val loggedIn = AppActor.shared.logIn("customer_42")
+            assertEquals("customer_42", loggedIn.appUserId)
+            assertEquals(listOf<String?>("v1.anon.sticky_1"), loginStickyHeaders)
+
+            val targetAssignment = AppActor.shared.getExperimentAssignment("paywall_test")
+            assertEquals("treat", targetAssignment?.variantKey)
+            assertTrue(
+                "Expected customer_42 evaluate to send resigned sticky token v1.target.sticky_2, got $evaluateStickyByUser",
+                evaluateStickyByUser.any { it.first == "customer_42" && it.second == "v1.target.sticky_2" },
+            )
+
+            // 3. CDN-cacheable routes (offerings & remote-config) must NEVER carry sticky header.
+            AppActor.shared.offerings(forceRefresh = true)
+            AppActor.shared.getRemoteConfigs()
+            assertTrue(cdnStickyHeaders.isNotEmpty())
+            assertTrue(
+                "CDN routes must never send X-AppActor-Experiment-Sticky, got $cdnStickyHeaders",
+                cdnStickyHeaders.all { it.second == null },
+            )
+
+            // 4. logOut clears customer_42's sticky token; new anonymous user starts clean.
+            assertTrue(AppActor.shared.logOut())
+            val postLogoutAnonId = AppActor.shared.appUserId.orEmpty()
+            assertTrue(postLogoutAnonId.startsWith("appactor-anon-"))
+            evaluateStickyByUser.clear()
+            AppActor.shared.getExperimentAssignment("paywall_test")
+            assertTrue(
+                "New anonymous user after logout must not inherit previous sticky token, got $evaluateStickyByUser",
+                evaluateStickyByUser.any { it.first == postLogoutAnonId && it.second == null },
+            )
+        }
+    }
+
+    @Test
+    fun `identified to identified login NEVER carries over sticky token and reset wipes all sticky tokens`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val loginStickyHeaders = CopyOnWriteArrayList<String?>()
+        val evaluateStickyByUser = CopyOnWriteArrayList<Pair<String?, String?>>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+
+        TestBackendServer { request ->
+            val path = request.path?.substringBefore("?") ?: ""
+            val sticky = request.getHeader("X-AppActor-Experiment-Sticky")
+            val queryUser = request.requestUrl?.queryParameter("app_user_id")
+            when (path) {
+                "/v1/payment/identify" -> {
+                    val userId = identifyAppUserId(request, "user_a")
+                    jsonResponse(customerEnvelope(requestId = "req_id", appUserId = userId))
+                }
+                "/v1/payment/offerings" -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                "/v1/experiments/evaluate" -> {
+                    evaluateStickyByUser += queryUser to sticky
+                    jsonResponse(
+                        """
+                            {
+                              "requestId": "req_eval",
+                              "data": {
+                                "assignments": {
+                                  "paywall_test": {
+                                    "inExperiment": true,
+                                    "experiment": { "id": "exp_1", "key": "paywall_test" },
+                                    "variant": { "id": "var_1", "key": "treat", "valueType": "string", "payload": "hero" },
+                                    "assignedAt": "2026-12-11T10:00:00Z"
+                                  }
+                                }
+                              }
+                            }
+                        """.trimIndent(),
+                    ).addHeader("X-AppActor-Experiment-Sticky", "v1.token_for_${queryUser}.sig")
+                }
+                "/v1/payment/login" -> {
+                    loginStickyHeaders += sticky
+                    jsonResponse(loginEnvelope(requestId = "req_login_switch", appUserId = "user_b"))
+                        // Even if a buggy intermediary echoed a header, identified->identified must never adopt it.
+                        .addHeader("X-AppActor-Experiment-Sticky", "v1.should_be_ignored.sig")
+                }
+                else -> {
+                    if (path.startsWith("/v1/customers/")) {
+                        val userId = path.removePrefix("/v1/customers/")
+                        jsonResponse(customerEnvelope(requestId = "req_cust", appUserId = userId))
+                    } else if (path.endsWith("/attributes")) {
+                        MockResponse().setResponseCode(204)
+                    } else {
+                        jsonResponse("{}", 404)
+                    }
+                }
+            }
+        }.use { backend ->
+            AppActor.configure(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = "pk_test_switch",
+                    appUserId = "user_a",
+                    baseUrl = backend.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                ),
+            )
+            AppActor.awaitBootstrapForTests()
+            AppActor.shared.getExperimentAssignment("paywall_test")
+
+            // Identified user_a -> identified user_b must NEVER send or adopt sticky token.
+            AppActor.shared.logIn("user_b")
+            assertEquals(listOf<String?>(null), loginStickyHeaders)
+
+            evaluateStickyByUser.clear()
+            AppActor.shared.getExperimentAssignment("paywall_test")
+            assertTrue(
+                "Expected user_b first evaluate to send null sticky token (zero carryover), got $evaluateStickyByUser",
+                evaluateStickyByUser.any { it.first == "user_b" && it.second == null },
+            )
+
+            // reset() wipes all sticky tokens on disk so reconfiguring as user_b starts clean.
+            AppActor.shared.reset()
+            evaluateStickyByUser.clear()
+            AppActor.configure(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = "pk_test_switch",
+                    appUserId = "user_b",
+                    baseUrl = backend.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                ),
+            )
+            AppActor.awaitBootstrapForTests()
+            AppActor.shared.getExperimentAssignment("paywall_test")
+            assertTrue(
+                "Expected user_b after reset() to send null sticky token, got $evaluateStickyByUser",
+                evaluateStickyByUser.any { it.first == "user_b" && it.second == null },
+            )
+        }
+    }
+
     private companion object {
         const val ANONYMOUS_BUYER = "appactor-anon-pending-buyer"
         const val LOGGED_IN_USER = "user_folded"

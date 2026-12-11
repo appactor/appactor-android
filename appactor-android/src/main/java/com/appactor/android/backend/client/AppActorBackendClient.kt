@@ -25,7 +25,10 @@ import com.appactor.android.backend.dto.AppActorRemoteConfigsEnvelopeDTO
 internal interface AppActorBackendClient {
     suspend fun identify(request: AppActorIdentifyRequestDTO): AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO>
 
-    suspend fun login(request: AppActorLoginRequestDTO): AppActorBackendHttpResponse<AppActorLoginResponseDTO>
+    suspend fun login(
+        request: AppActorLoginRequestDTO,
+        stickyToken: String? = null,
+    ): AppActorBackendHttpResponse<AppActorLoginResponseDTO>
 
     suspend fun getOfferings(eTag: String? = null): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO>
 
@@ -46,12 +49,14 @@ internal interface AppActorBackendClient {
         appUserId: String,
         appVersion: String?,
         country: String?,
+        stickyToken: String? = null,
     ): AppActorBackendHttpResponse<AppActorExperimentAssignmentEnvelopeDTO>
 
     suspend fun postExperimentsEvaluate(
         appUserId: String,
         appVersion: String?,
         country: String?,
+        stickyToken: String? = null,
     ): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
         throw UnsupportedOperationException("postExperimentsEvaluate is not implemented.")
     }
@@ -59,6 +64,7 @@ internal interface AppActorBackendClient {
     suspend fun postExperimentExposure(
         appUserId: String,
         request: AppActorExperimentExposureRequestDTO,
+        stickyToken: String? = null,
     ): AppActorBackendHttpResponse<AppActorExperimentExposureEnvelopeDTO> {
         throw UnsupportedOperationException("postExperimentExposure is not implemented.")
     }
@@ -114,6 +120,7 @@ internal interface AppActorBackendClient {
             signatureHeaders = restore.signatureHeaders,
             signatureVerified = restore.signatureVerified,
             remoteConfigRequiresUserContext = restore.remoteConfigRequiresUserContext,
+            experimentStickyToken = restore.experimentStickyToken,
         )
     }
 }

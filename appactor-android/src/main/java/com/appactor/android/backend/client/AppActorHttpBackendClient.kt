@@ -71,11 +71,15 @@ internal class AppActorHttpBackendClient(
         return executeRetryable(httpRequest)
     }
 
-    override suspend fun login(request: AppActorLoginRequestDTO): AppActorBackendHttpResponse<AppActorLoginResponseDTO> {
+    override suspend fun login(
+        request: AppActorLoginRequestDTO,
+        stickyToken: String?,
+    ): AppActorBackendHttpResponse<AppActorLoginResponseDTO> {
         val httpRequest = buildJsonRequest(
             url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "login"),
             method = "POST",
             body = request,
+            experimentStickyToken = stickyToken,
         )
         return executeRetryable(httpRequest)
     }
@@ -133,6 +137,7 @@ internal class AppActorHttpBackendClient(
         appUserId: String,
         appVersion: String?,
         country: String?,
+        stickyToken: String?,
     ): AppActorBackendHttpResponse<AppActorExperimentAssignmentEnvelopeDTO> {
         val url = buildAppActorUrl(
             baseUrl = configuration.baseUrl,
@@ -145,21 +150,20 @@ internal class AppActorHttpBackendClient(
             ),
         )
         val path = extractPath(url)
-        val httpRequest = Request.Builder()
+        val builder = Request.Builder()
             .url(url)
             .post(ByteArray(0).toRequestBody(null))
             .header("Accept", "application/json")
-            .build()
-            .newBuilder()
-            .also { builder -> AppActorAuthHeaderProvider.apply(builder, configuration, path) }
-            .build()
-        return executeRetryable(httpRequest)
+        applyExperimentStickyHeader(builder, stickyToken)
+        AppActorAuthHeaderProvider.apply(builder, configuration, path)
+        return executeRetryable(builder.build())
     }
 
     override suspend fun postExperimentsEvaluate(
         appUserId: String,
         appVersion: String?,
         country: String?,
+        stickyToken: String?,
     ): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
         val url = buildAppActorUrl(
             baseUrl = configuration.baseUrl,
@@ -172,20 +176,19 @@ internal class AppActorHttpBackendClient(
             ),
         )
         val path = extractPath(url)
-        val httpRequest = Request.Builder()
+        val builder = Request.Builder()
             .url(url)
             .post(ByteArray(0).toRequestBody(null))
             .header("Accept", "application/json")
-            .build()
-            .newBuilder()
-            .also { builder -> AppActorAuthHeaderProvider.apply(builder, configuration, path) }
-            .build()
-        return executeRetryable(httpRequest)
+        applyExperimentStickyHeader(builder, stickyToken)
+        AppActorAuthHeaderProvider.apply(builder, configuration, path)
+        return executeRetryable(builder.build())
     }
 
     override suspend fun postExperimentExposure(
         appUserId: String,
         request: AppActorExperimentExposureRequestDTO,
+        stickyToken: String?,
     ): AppActorBackendHttpResponse<AppActorExperimentExposureEnvelopeDTO> {
         val url = buildAppActorUrl(
             baseUrl = configuration.baseUrl,
@@ -196,6 +199,7 @@ internal class AppActorHttpBackendClient(
             url = url,
             method = "POST",
             body = request,
+            experimentStickyToken = stickyToken,
         )
         return executeRetryable(httpRequest)
     }
@@ -326,6 +330,7 @@ internal class AppActorHttpBackendClient(
         url: String,
         method: String,
         body: T,
+        experimentStickyToken: String? = null,
     ): Request {
         val jsonBody = AppActorBackendJson.instance.encodeToString(body)
         val path = extractPath(url)
@@ -338,8 +343,17 @@ internal class AppActorHttpBackendClient(
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
 
+        applyExperimentStickyHeader(builder, experimentStickyToken)
         AppActorAuthHeaderProvider.apply(builder, configuration, path)
         return builder.build()
+    }
+
+    private fun applyExperimentStickyHeader(
+        builder: Request.Builder,
+        stickyToken: String?,
+    ) {
+        val sanitized = AppActorExperimentStickyHeader.sanitize(stickyToken) ?: return
+        builder.header(AppActorExperimentStickyHeader.HEADER_NAME, sanitized)
     }
 
     private fun buildGetRequest(
@@ -417,11 +431,13 @@ internal class AppActorHttpBackendClient(
                             signatureHeaders = rawResponse.signatureHeaders,
                             signatureVerified = rawResponse.signatureVerified,
                             remoteConfigRequiresUserContext = rawResponse.remoteConfigRequiresUserContext,
+                            experimentStickyToken = rawResponse.experimentStickyToken,
                         )
                     }
 
                     in 200..299 -> {
                         val decoded = decodeSuccessBody<T>(rawResponse.rawBody, resolvedRequestId)
+                        val resolvedStickyToken = rawResponse.experimentStickyToken ?: extractBodyStickyToken(decoded)
 
                         return@withContext AppActorBackendHttpResponse(
                             body = decoded,
@@ -432,6 +448,7 @@ internal class AppActorHttpBackendClient(
                             signatureHeaders = rawResponse.signatureHeaders,
                             signatureVerified = rawResponse.signatureVerified,
                             remoteConfigRequiresUserContext = rawResponse.remoteConfigRequiresUserContext,
+                            experimentStickyToken = resolvedStickyToken,
                         )
                     }
 
@@ -454,13 +471,16 @@ internal class AppActorHttpBackendClient(
                     }
 
                     in 500..599 -> {
+                        val parsedRetryAfter = parseRetryAfterHeader(rawResponse.retryAfterHeader)
                         lastError = AppActorBackendException.Http(
                             statusCode = rawResponse.statusCode,
                             requestId = resolvedRequestId,
                             error = errorEnvelope?.error,
                             rawBodyLength = rawResponse.rawBody?.length,
+                            retryAfterSeconds = parsedRetryAfter,
                             signatureVerified = rawResponse.signatureVerified,
                         )
+                        retryAfterOverride = parsedRetryAfter
                         if (attempt < totalAttempts - 1) {
                             continue
                         }
@@ -689,6 +709,9 @@ internal class AppActorHttpBackendClient(
                 val remoteConfigRequiresUserContext = parseBooleanHeader(
                     response.header(remoteConfigRequiresUserContextHeader),
                 )
+                val experimentStickyToken = AppActorExperimentStickyHeader.sanitize(
+                    response.header(AppActorExperimentStickyHeader.HEADER_NAME),
+                )
                 val signatureVerified = verifyResponseSignature(
                     request = request,
                     statusCode = statusCode,
@@ -709,6 +732,7 @@ internal class AppActorHttpBackendClient(
                     signatureVerified = signatureVerified,
                     retryAfterHeader = retryAfterHeader,
                     remoteConfigRequiresUserContext = remoteConfigRequiresUserContext,
+                    experimentStickyToken = experimentStickyToken,
                 )
             }
         } catch (backendException: AppActorBackendException) {
@@ -818,6 +842,16 @@ internal class AppActorHttpBackendClient(
     private fun RawBackendResponse.isReplayedNonce(): Boolean =
         statusCode == 409 && parseErrorEnvelope(rawBody).isConflict(statusCode, "nonce has already been used")
 
+    private fun extractBodyStickyToken(decoded: Any?): String? {
+        return when (decoded) {
+            is AppActorExperimentsEvaluateEnvelopeDTO ->
+                AppActorExperimentStickyHeader.sanitize(decoded.data.stickyToken)
+            is AppActorExperimentAssignmentEnvelopeDTO ->
+                AppActorExperimentStickyHeader.sanitize(decoded.data.stickyToken)
+            else -> null
+        }
+    }
+
     private fun parseBooleanHeader(value: String?): Boolean? {
         return when (value?.trim()?.lowercase()) {
             "true", "1", "yes" -> true
@@ -864,4 +898,5 @@ private data class RawBackendResponse(
     val signatureVerified: Boolean,
     val retryAfterHeader: String?,
     val remoteConfigRequiresUserContext: Boolean?,
+    val experimentStickyToken: String?,
 )

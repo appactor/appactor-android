@@ -3,14 +3,18 @@ package com.appactor.android.backend
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendException
+import com.appactor.android.backend.client.AppActorExperimentStickyHeader
 import com.appactor.android.backend.client.AppActorHttpBackendClient
+import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
 import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.backend.dto.AppActorIntegrationIdentifierRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
 import com.appactor.android.models.AppActorConfiguration
+import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorPlatformInfo
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
@@ -713,6 +717,228 @@ class AppActorHttpBackendClientTests {
 
         assertEquals(2, attempts.get())
         assertEquals("user_android_123", result.body?.appUserId)
+    }
+
+    @Test
+    fun `503 Retry-After header populates retryAfterSeconds on Http exception and AppActorError Server`() = runBlocking {
+        val attempts = AtomicInteger(0)
+        val client = localInterceptedClient(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    attempts.incrementAndGet()
+                    response(
+                        chain = chain,
+                        code = 503,
+                        body = """
+                            {
+                              "requestId": "req_503_retry_after",
+                              "error": {
+                                "code": "TEMPORARY_UNAVAILABLE",
+                                "message": "Experiment settings changed"
+                              }
+                            }
+                        """.trimIndent(),
+                        headers = mapOf("Retry-After" to "7"),
+                    )
+                }
+                .build(),
+        )
+
+        val thrown = try {
+            client.postGoogleReceipt(
+                AppActorGoogleReceiptRequestDTO(
+                    appUserId = "user_android_123",
+                    packageName = "com.appactor.android",
+                    environment = "production",
+                    productId = "com.appactor.pro.monthly",
+                    productType = "subscription",
+                    purchaseToken = "tok_503",
+                    purchaseTime = "1710000000000",
+                    purchaseState = "PURCHASED",
+                    sourceIntent = "purchase",
+                    idempotencyKey = "google:purchase:tok_503",
+                ),
+            )
+            throw AssertionError("Expected 503 Http exception")
+        } catch (error: AppActorBackendException.Http) {
+            error
+        }
+
+        assertEquals(1, attempts.get())
+        assertEquals(503, thrown.statusCode)
+        assertEquals(7.0, thrown.retryAfterSeconds)
+
+        val mapped = thrown.toAppActorError("fallback") as AppActorError.Server
+        assertEquals(503, mapped.statusCode)
+        assertEquals(7.0, mapped.retryAfterSeconds)
+    }
+
+    @Test
+    fun `503 retry respects Retry-After delay and preserves X-AppActor-Experiment-Sticky across resigned retries`() = runBlocking {
+        val seenStickyHeaders = mutableListOf<String?>()
+        val attemptTimestampsMs = mutableListOf<Long>()
+        val client = localInterceptedClient(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    seenStickyHeaders += chain.request().header(AppActorExperimentStickyHeader.HEADER_NAME)
+                    attemptTimestampsMs += System.currentTimeMillis()
+                    if (seenStickyHeaders.size == 1) {
+                        response(
+                            chain = chain,
+                            code = 503,
+                            body = """{"requestId":"req_503_1","error":{"code":"TEMPORARY_UNAVAILABLE","message":"retry"}}""",
+                            headers = mapOf("Retry-After" to "1"),
+                        )
+                    } else {
+                        response(
+                            chain = chain,
+                            code = 200,
+                            body = """{"requestId":"req_eval_ok","data":{"assignments":{}}}""",
+                            headers = mapOf("x-appactor-experiment-sticky" to "v1.rotated.sig2"),
+                        )
+                    }
+                }
+                .build(),
+        )
+
+        val result = client.postExperimentsEvaluate(
+            appUserId = "user_android_123",
+            appVersion = "1.0.0",
+            country = "US",
+            stickyToken = "v1.initial.sig1",
+        )
+
+        assertEquals(2, seenStickyHeaders.size)
+        assertEquals("v1.initial.sig1", seenStickyHeaders[0])
+        assertEquals("v1.initial.sig1", seenStickyHeaders[1])
+        assertTrue(
+            "Expected retry delay >= 900ms from Retry-After: 1, got ${attemptTimestampsMs[1] - attemptTimestampsMs[0]}ms",
+            attemptTimestampsMs[1] - attemptTimestampsMs[0] >= 900L,
+        )
+        assertEquals("v1.rotated.sig2", result.experimentStickyToken)
+    }
+
+    @Test
+    fun `sticky header propagates on evaluate assignment exposure login, falls back to JSON stickyToken, rejects invalid tokens, and stays off offerings and remote-config`() = runBlocking {
+        val recordedHeaders = mutableListOf<Pair<String, String?>>()
+        val client = localInterceptedClient(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val path = chain.request().url.encodedPath
+                    recordedHeaders += path to chain.request().header(AppActorExperimentStickyHeader.HEADER_NAME)
+                    when {
+                        path == "/v1/experiments/evaluate" -> response(
+                            chain = chain,
+                            code = 200,
+                            body = """{"requestId":"req_eval","data":{"assignments":{},"stickyToken":"v1.from_json.sig"}}""",
+                        )
+                        path.endsWith("/assignments") -> response(
+                            chain = chain,
+                            code = 200,
+                            body = """{"requestId":"req_assign","data":{"inExperiment":false,"stickyToken":"v1.assign_json.sig"}}""",
+                        )
+                        path == "/v1/experiments/exposures" -> response(
+                            chain = chain,
+                            code = 200,
+                            body = """{"requestId":"req_exp","data":{"accepted":true}}""",
+                            headers = mapOf("X-APPACTOR-EXPERIMENT-STICKY" to "v1.from_header.sig"),
+                        )
+                        path == "/v1/payment/login" -> response(
+                            chain = chain,
+                            code = 200,
+                            body = """
+                                {
+                                  "requestDate": "2026-12-11T00:00:00.000Z",
+                                  "requestDateMs": 1796947200000,
+                                  "requestId": "req_login",
+                                  "appUserId": "user_target",
+                                  "customer": {
+                                    "appUserId": "user_target",
+                                    "firstSeen": "2026-12-11T00:00:00.000Z",
+                                    "lastSeen": "2026-12-11T00:00:00.000Z",
+                                    "entitlements": {},
+                                    "subscriptions": {},
+                                    "nonSubscriptions": {}
+                                  }
+                                }
+                            """.trimIndent(),
+                            headers = mapOf("x-appactor-experiment-sticky" to "v1.resigned.sig"),
+                        )
+                        path == "/v1/payment/offerings" -> response(
+                            chain = chain,
+                            code = 200,
+                            body = """{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""",
+                        )
+                        path == "/v1/remote-config" -> response(
+                            chain = chain,
+                            code = 200,
+                            body = """{"requestId":"req_rc","data":[]}""",
+                        )
+                        else -> response(chain = chain, code = 404, body = "{}")
+                    }
+                }
+                .build(),
+        )
+
+        val evalRes = client.postExperimentsEvaluate("u1", "1.0.0", "US", stickyToken = "v1.send1.sig")
+        assertEquals("v1.from_json.sig", evalRes.experimentStickyToken)
+
+        val assignRes = client.postExperimentAssignment("paywall", "u1", "1.0.0", "US", stickyToken = "v1.send2.sig")
+        assertEquals("v1.assign_json.sig", assignRes.experimentStickyToken)
+
+        val expRes = client.postExperimentExposure(
+            appUserId = "u1",
+            request = AppActorExperimentExposureRequestDTO(experimentId = "exp_1", variantId = "var_1"),
+            stickyToken = "v1.send3.sig",
+        )
+        assertEquals("v1.from_header.sig", expRes.experimentStickyToken)
+
+        val loginRes = client.login(
+            request = AppActorLoginRequestDTO(currentAppUserId = "appactor-anon-1", newAppUserId = "user_target"),
+            stickyToken = "v1.anon.sig",
+        )
+        assertEquals("v1.resigned.sig", loginRes.experimentStickyToken)
+
+        // Oversized (>4096) and non-ASCII sticky tokens must be dropped fail-open on send.
+        client.postExperimentsEvaluate("u1", "1.0.0", "US", stickyToken = "a".repeat(4097))
+        client.postExperimentsEvaluate("u1", "1.0.0", "US", stickyToken = "v1.bad.é")
+
+        // CDN rule: offerings & remote-config must NEVER carry X-AppActor-Experiment-Sticky.
+        client.getOfferings()
+        client.getRemoteConfigs(appUserId = "u1", appVersion = "1.0.0", country = "US")
+
+        assertEquals("/v1/experiments/evaluate" to "v1.send1.sig", recordedHeaders[0])
+        assertEquals("/v1/experiments/paywall/assignments" to "v1.send2.sig", recordedHeaders[1])
+        assertEquals("/v1/experiments/exposures" to "v1.send3.sig", recordedHeaders[2])
+        assertEquals("/v1/payment/login" to "v1.anon.sig", recordedHeaders[3])
+        assertEquals("/v1/experiments/evaluate" to null, recordedHeaders[4])
+        assertEquals("/v1/experiments/evaluate" to null, recordedHeaders[5])
+        assertEquals("/v1/payment/offerings" to null, recordedHeaders[6])
+        assertEquals("/v1/remote-config" to null, recordedHeaders[7])
+
+        // Oversized & non-ASCII response tokens must also be sanitized to null.
+        assertNull(AppActorExperimentStickyHeader.sanitize("x".repeat(4097)))
+        assertNull(AppActorExperimentStickyHeader.sanitize("v1.abc.é"))
+        assertNull(AppActorExperimentStickyHeader.sanitize("v1.abc\r\nInjected: 1"))
+    }
+
+    private fun localInterceptedClient(
+        okHttpClient: OkHttpClient,
+        apiKey: String = "pk_test_123",
+    ): AppActorHttpBackendClient {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        return AppActorHttpBackendClient(
+            configuration = AppActorConfiguration(
+                context = context,
+                apiKey = apiKey,
+                baseUrl = "http://127.0.0.1:18080",
+                options = AppActorConfiguration.Options(
+                    verifyResponseSignatures = false,
+                    requireResponseSignatures = false,
+                ),
+            ),
+            okHttpClient = okHttpClient,
+        )
     }
 
     private fun backendClient(
