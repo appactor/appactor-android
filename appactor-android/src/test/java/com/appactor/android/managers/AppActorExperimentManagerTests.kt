@@ -117,6 +117,23 @@ class AppActorExperimentManagerTests {
     }
 
     @Test
+    fun `unsigned 403 and 404 and verified rate limits retain cached Experiment`() = runBlocking {
+        for (status in listOf(403, 404, 429)) {
+            val cacheStore = createCacheStore("experiment-fallback")
+            val seedMock = mockClient(response = successBatchResponse())
+            val seededManager = createManager(seedMock, cacheStore = cacheStore)
+            seededManager.getAssignment("paywall_copy", "user_android_A")
+
+            val failMock = mockClient(throwable = com.appactor.android.backend.client.AppActorBackendException.Http(statusCode = status, signatureVerified = status == 429))
+            val manager = createManager(failMock, cacheStore = cacheStore)
+            val assignment = manager.getAssignment("paywall_copy", "user_android_A")
+
+            assertTrue(assignment != null)
+            assertEquals("variant_b", assignment?.variantKey)
+        }
+    }
+
+    @Test
     fun `experiment manager falls back to disk cache on network error`() = runBlocking {
         val cacheStore = createCacheStore("experiment-fallback")
         val seedMock = mockClient(response = successBatchResponse())

@@ -93,6 +93,32 @@ class AppActorRemoteConfigManagerTests {
     }
 
     @Test
+    fun `unsigned 403 and 404 and verified rate limits retain cached RemoteConfig`() = runBlocking {
+        for (status in listOf(403, 404, 429)) {
+            val cacheStore = createCacheStore("remote-config-fallback")
+            cacheStore.save(
+                appUserId = null,
+                appVersion = "1.0.0",
+                country = "TR",
+                payload = AppActorBackendJson.instance.encodeToString(sampleEnvelope()),
+                eTag = "\"etag_remote\"",
+                verified = true,
+            )
+            val mockClient = mockk<AppActorBackendClient>(relaxed = true)
+            coEvery { mockClient.getRemoteConfigs(any(), any(), any(), any()) } throws com.appactor.android.backend.client.AppActorBackendException.Http(statusCode = status, signatureVerified = status == 429)
+            val manager = createManager(
+                backendClient = mockClient,
+                cacheStore = cacheStore,
+            )
+
+            val configs = manager.getRemoteConfigs(appUserId = "")
+
+            assertTrue(configs.items.isNotEmpty())
+            assertEquals(true, configs["has_rating"]?.boolValue)
+        }
+    }
+
+    @Test
     fun `remote config manager falls back to disk cache on network error`() = runBlocking {
         val cacheStore = createCacheStore("remote-config-fallback")
         cacheStore.save(

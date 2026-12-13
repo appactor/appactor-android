@@ -79,6 +79,74 @@ class AppActorPaymentProcessorTests {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
+    fun `cache failure after successful post cannot prevent Play finalization`() = runBlocking {
+        val response = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
+        val dependencies = createDependencies(
+            receiptResponse = AppActorBackendHttpResponse(response, 200, signatureVerified = true),
+            failCustomerWrite = true,
+        )
+        val result = dependencies.processor.purchase(Activity(), monthlyPackage()) as AppActorPurchaseResult.Success
+        assertTrue(result.customerInfo.hasActiveEntitlement("premium"))
+        assertEquals(listOf("token_123"), dependencies.acknowledgedTokens)
+        assertTrue(dependencies.queueStore.snapshot().isEmpty())
+        val consumable = createDependencies(
+            receiptResponse = AppActorBackendHttpResponse(response.copy(acknowledgePurchase = false, consumePurchase = true), 200),
+            failCustomerWrite = true,
+        )
+        consumable.processor.purchase(Activity(), monthlyPackage())
+        assertEquals(listOf("token_123"), consumable.consumedTokens)
+        assertTrue(consumable.queueStore.snapshot().isEmpty())
+    }
+
+    @Test
+    fun `sync finalizes confirmed purchases even on customer cache failure`() = runBlocking {
+        val receipt = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
+        val dependencies = createDependencies(
+            receiptResponse = AppActorBackendHttpResponse(receipt, 200),
+            activePurchases = listOf(planlessMonthlyPurchase()),
+            syncResponse = AppActorBackendHttpResponse(
+                AppActorGoogleSyncResponseDTO(customer = requireNotNull(receipt.customer), syncedCount = 1), 200,
+            ),
+            failCustomerWrite = true,
+        )
+        val info = dependencies.processor.syncCurrentPurchases()
+        assertTrue(info?.hasActiveEntitlement("premium") == true)
+        assertEquals(listOf("token_123"), dependencies.acknowledgedTokens)
+        assertTrue(dependencies.postedReceipts.isEmpty())
+    }
+
+    @Test
+    fun `mixed live update only posts the paid purchase`() = runBlocking {
+        val response = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
+        val dependencies = createDependencies(receiptResponse = AppActorBackendHttpResponse(response, 200))
+        val paid = planlessMonthlyPurchase()
+        val pending = paid.copy(purchaseToken = "unpaid",
+            purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Pending)
+        dependencies.processor.processLivePurchaseUpdates(listOf(pending, paid))
+        assertEquals(listOf(paid.purchaseToken), dependencies.postedReceipts.map { it.purchaseToken })
+        assertEquals(listOf(paid.purchaseToken), dependencies.acknowledgedTokens)
+    }
+
+    @Test
+    fun `sync outage queues only paid receipts and coalesces the next drain`() = runBlocking {
+        for (failure in listOf(AppActorBackendException.Network("offline"), AppActorBackendException.Http(429))) {
+            val paid = (1..20).map { planlessMonthlyPurchase().copy(purchaseToken = "paid_$it") }
+            val pending = planlessMonthlyPurchase().copy(purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Pending)
+            val dependencies = createDependencies(
+                receiptResponse = AppActorBackendHttpResponse(fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json"), 200),
+                activePurchases = paid + pending, syncThrowable = failure, dateProviderMillis = { 12345L },
+            )
+            dependencies.processor.syncCurrentPurchases()
+            dependencies.processor.drainAll()
+            assertEquals(20, dependencies.syncRequests.single().purchases.size)
+            assertTrue(dependencies.postedReceipts.isEmpty())
+            assertEquals(20, dependencies.queueStore.snapshot().size)
+            assertTrue(dependencies.acknowledgedTokens.isEmpty())
+            dependencies.processor.shutdown()
+        }
+    }
+
+    @Test
     fun `purchase success posts receipt acknowledges purchase and clears queue`() = runBlocking {
         val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
         val dependencies = createDependencies(
@@ -1415,8 +1483,14 @@ class AppActorPaymentProcessorTests {
         )
         dependencies.queueStore.upsert(queuedItem)
         dependencies.queueStore.setRateLimitCooldownMillis(now + 60_000L)
+        dependencies.queueStore.upsert(queuedItem.copy(
+            key = "finish", purchaseToken = "finish", shouldConsume = true,
+            phase = com.appactor.android.storage.AppActorReceiptQueuePhase.NeedsFinish,
+        ))
 
-        dependencies.processor.drainReadyQueue()
+        dependencies.processor.drainReadyQueue(limit = 1)
+        assertEquals(listOf("finish"), dependencies.consumedTokens)
+        assertTrue(dependencies.fetchedCustomers.isEmpty())
 
         assertEquals(0, dependencies.postedReceipts.size)
         assertEquals(now + 60_000L, dependencies.queueStore.getRateLimitCooldownMillis())
@@ -2623,7 +2697,9 @@ class AppActorPaymentProcessorTests {
                 requestId = "unused",
                 signatureVerified = true,
             ),
-            activePurchases = listOf(activePurchase),
+            activePurchases = listOf(activePurchase, activePurchase.copy(
+                purchaseToken = "unpaid", purchaseState = com.appactor.android.billing.AppActorStorePurchaseState.Pending,
+            )),
             restoreResponse = AppActorBackendHttpResponse(
                 body = restoreResponse,
                 statusCode = 200,
@@ -3504,6 +3580,7 @@ class AppActorPaymentProcessorTests {
     // region — Dependencies
 
     private fun createDependencies(
+        failCustomerWrite: Boolean = false,
         receiptResponse: AppActorBackendHttpResponse<AppActorGoogleReceiptResponseDTO>,
         customerResponse: AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO>? = null,
         activePurchases: List<AppActorStorePurchase> = emptyList(),
@@ -3582,7 +3659,9 @@ class AppActorPaymentProcessorTests {
             storeAdapter = storeAdapter,
         )
         runBlocking { offeringsManager.getOfferings() }
-        val customerCacheStore = AppActorCustomerCacheStore(
+        val customerCacheStore = if (failCustomerWrite) mockk<AppActorCustomerCacheStore> {
+            every { save(any(), any(), any(), any()) } throws java.io.IOException("Full disk")
+        } else AppActorCustomerCacheStore(
             AppActorETagManager(
                 diskStore = AppActorCacheDiskStore(context, File(context.cacheDir, "tests/customer-${UUID.randomUUID()}")),
                 responseVerificationEnabled = false,

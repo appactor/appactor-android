@@ -510,7 +510,9 @@ internal class AppActorHttpBackendClient(
                             lastError = httpError
                             continue
                         }
-                        additionalNonRetryableHandler?.invoke(rawResponse.statusCode, resolvedRequestId)
+                        if (rawResponse.signatureVerified) {
+                            additionalNonRetryableHandler?.invoke(rawResponse.statusCode, resolvedRequestId)
+                        }
                         throw httpError
                     }
                 }

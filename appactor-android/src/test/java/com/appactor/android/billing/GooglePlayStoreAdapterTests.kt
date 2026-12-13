@@ -1116,6 +1116,23 @@ class GooglePlayStoreAdapterTests {
     }
 
     @Test
+    fun `only paid purchases are active even in a mixed Play response`() = kotlinx.coroutines.runBlocking {
+        val paid = AppActorBillingPurchasePayload(
+            products = listOf("coins"), productType = AppActorProductType.NonConsumable,
+            purchaseToken = "paid", purchaseTimeMillis = 1000, purchaseState = AppActorStorePurchaseState.Purchased,
+            isAcknowledged = false,
+        )
+        val (client, _) = createMockBillingClient(activePurchasesByType = mapOf(
+            AppActorProductType.NonConsumable to listOf(
+                paid, paid.copy(purchaseToken = "waiting", purchaseState = AppActorStorePurchaseState.Pending),
+                paid.copy(purchaseToken = "unknown", purchaseState = AppActorStorePurchaseState.Unknown),
+            )
+        ))
+        val active = GooglePlayStoreAdapter(context, client).queryActivePurchases()
+        assertEquals(listOf("paid"), active.map { it.purchaseToken })
+    }
+
+    @Test
     fun `query active purchases keeps unresolved one time products as unknown instead of misclassifying them`() = kotlinx.coroutines.runBlocking {
         val (billingClient, _) = createMockBillingClient(
             activePurchasesByType = mapOf(

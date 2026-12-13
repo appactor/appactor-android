@@ -10,13 +10,15 @@ internal object AppActorRetryPolicy {
         nowMillis: Long,
         retryCount: Int,
         retryAfterSeconds: Double?,
+        jitter: () -> Double = { kotlin.random.Random.nextDouble(-0.25, 0.25) },
     ): Long {
         val serverDelayMillis = retryAfterSeconds
             ?.takeIf { it > 0 }
+            ?.coerceAtMost(3600.0)
             ?.times(1_000)
             ?.toLong()
         val backoffMillis = min(
-            (2.0.pow(retryCount.toDouble()) * 1_000.0).toLong(),
+            (2.0.pow(retryCount.toDouble()) * 1_000.0 * (1 + jitter())).toLong(),
             MAX_RETRY_DELAY_MILLIS,
         )
         val resolvedDelay = maxOf(serverDelayMillis ?: 0L, backoffMillis)

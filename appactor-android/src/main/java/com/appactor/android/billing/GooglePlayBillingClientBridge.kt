@@ -84,18 +84,18 @@ internal class GooglePlayBillingClientBridge(
         // unchanged; the update arrives as a purchase of its own once it is paid. (A waiting
         // purchase flow still reports it as pending, below.)
         val purchasePayloads = purchaseList
-            .filter { it.pendingPurchaseUpdate == null }
+            .filter { it.pendingPurchaseUpdate == null && it.purchaseState == Purchase.PurchaseState.PURCHASED }
             .map { it.toPayload(resolvedProductType) }
 
-        val handledByContinuation = resumePurchaseContinuationIfActive(
-            matchedSlot?.continuation,
-            billingResult.toLaunchResult(
-                productType = resolvedProductType,
-                purchases = purchaseList,
-            ),
+        val launch = billingResult.toLaunchResult(
+            productType = resolvedProductType,
+            purchases = purchaseList,
+            expectedProductId = matchedSlot?.expectedProductId,
         )
-
-        if (purchasePayloads.isNotEmpty() && !handledByContinuation && !isShutDown) {
+        val handledByContinuation = resumePurchaseContinuationIfActive(matchedSlot?.continuation, launch)
+        // A pending checkout can share a callback with unrelated, fully paid purchases.
+        val deliveredPaid = handledByContinuation && launch is AppActorBillingLaunchResult.Purchased
+        if (purchasePayloads.isNotEmpty() && !deliveredPaid && !isShutDown) {
             val sent = purchaseUpdatesChannel.trySend(
                 AppActorBillingPurchaseUpdate(
                     purchaseTokens = purchasePayloads.mapTo(linkedSetOf()) { it.purchaseToken },
@@ -245,10 +245,14 @@ internal class GooglePlayBillingClientBridge(
     override suspend fun queryProductDetails(
         products: List<AppActorBillingQueryProduct>,
     ): List<AppActorBillingProductDetailsPayload> {
-        if (products.isEmpty()) return emptyList()
+        return billingQueryBatches(products).flatMap { queryBatch(it) }
+    }
+
+    private suspend fun queryBatch(
+        products: List<AppActorBillingQueryProduct>,
+    ): List<AppActorBillingProductDetailsPayload> {
         return executeWhenReady {
             val queryProducts = products
-                .distinctBy { "${it.productType}:${it.productId}" }
                 .map { product ->
                     QueryProductDetailsParams.Product.newBuilder()
                         .setProductId(product.productId)
@@ -435,7 +439,7 @@ internal class GooglePlayBillingClientBridge(
                     }
 
                     continuation.resume(
-                        purchases.orEmpty().map { purchase ->
+                        purchases.orEmpty().filter { it.purchaseState == Purchase.PurchaseState.PURCHASED }.map { purchase ->
                             purchase.toPayload(productType = productType)
                         }
                     )
@@ -947,6 +951,7 @@ private fun Purchase.toPayload(productType: AppActorProductType): AppActorBillin
 internal fun BillingResult.toLaunchResult(
     productType: AppActorProductType,
     purchases: List<Purchase> = emptyList(),
+    expectedProductId: String? = null,
 ): AppActorBillingLaunchResult {
     // A pending top-up or change of a prepaid plan comes back as the old subscription's Purchase
     // carrying a PendingPurchaseUpdate. What this flow bought is that update, under its own token,
@@ -954,20 +959,17 @@ internal fun BillingResult.toLaunchResult(
     val pendingUpdates = purchases.mapNotNull { purchase ->
         purchase.pendingPurchaseUpdate?.let { update -> purchase.toPendingUpdatePayload(update, productType) }
     }
+    val paid = purchases.filter { it.purchaseState == Purchase.PurchaseState.PURCHASED && it.pendingPurchaseUpdate == null }
+    val pending = purchases.filter { it.purchaseState == Purchase.PurchaseState.PENDING }
     return when {
-        responseCode == BillingResponseCode.OK && pendingUpdates.isNotEmpty() -> {
+        responseCode == BillingResponseCode.OK && pendingUpdates.isNotEmpty() ->
             AppActorBillingLaunchResult.Pending(pendingUpdates)
-        }
-
-        responseCode == BillingResponseCode.OK && purchases.any { it.purchaseState == Purchase.PurchaseState.PURCHASED } -> {
-            AppActorBillingLaunchResult.Purchased(purchases.map { it.toPayload(productType) })
-        }
-
-        responseCode == BillingResponseCode.OK &&
-            purchases.any { it.purchaseState == Purchase.PurchaseState.PENDING } -> {
-            AppActorBillingLaunchResult.Pending(purchases.map { it.toPayload(productType) })
-        }
-
+        responseCode == BillingResponseCode.OK && paid.isNotEmpty() &&
+            (expectedProductId == null || pending.none { expectedProductId in it.products } ||
+                paid.any { expectedProductId in it.products }) ->
+            AppActorBillingLaunchResult.Purchased(paid.map { it.toPayload(productType) })
+        responseCode == BillingResponseCode.OK && pending.isNotEmpty() ->
+            AppActorBillingLaunchResult.Pending(pending.map { it.toPayload(productType) })
         responseCode == BillingResponseCode.USER_CANCELED -> AppActorBillingLaunchResult.Cancelled
         else -> AppActorBillingLaunchResult.Failed(
             error = toBillingError("Billing flow failed.")
@@ -1016,3 +1018,8 @@ private fun AppActorProductType.toBillingProductType(): String {
         AppActorProductType.Unknown -> BillingClient.ProductType.INAPP
     }
 }
+
+internal fun billingQueryBatches(products: List<AppActorBillingQueryProduct>): List<List<AppActorBillingQueryProduct>> =
+    products.groupBy { it.productType.toBillingProductType() }.values.flatMap { group ->
+        group.distinctBy { it.productId }.chunked(20)
+    }

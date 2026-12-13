@@ -602,6 +602,35 @@ class AppActorOfferingsManagerTests {
     }
 
     @Test
+    fun `unsigned 403 and 404 and verified rate limits retain cached Offerings`() = runBlocking {
+        for (status in listOf(403, 404, 429)) {
+            val cacheStore = offeringsCacheStore("offerings-refused-304")
+            cacheStore.save(
+                payload = AppActorBackendJson.instance.encodeToString(fixtureOfferings()),
+                eTag = "\"etag_123\"",
+                verified = true,
+            )
+            val mockClient = mockk<AppActorBackendClient>(relaxed = true)
+            coEvery { mockClient.getOfferings(any()) } throws com.appactor.android.backend.client.AppActorBackendException.Http(statusCode = status, signatureVerified = status == 429)
+            val mockStoreAdapter = mockk<AppActorStoreAdapter>(relaxed = true)
+            coEvery { mockStoreAdapter.queryProductDetails(any()) } answers {
+                val requests = firstArg<List<AppActorStoreProductRequest>>()
+                requests.mapNotNull { request -> pricedProducts()[requestKey(request)] }
+            }
+            val manager = AppActorOfferingsManager(
+                backendClient = mockClient,
+                cacheStore = cacheStore,
+                offlineProductCatalogStore = offlineProductCatalogStore("offerings-refused-304"),
+                storeAdapter = mockStoreAdapter,
+            )
+
+            val offerings = manager.getOfferings()
+
+            assertNotNull(offerings.current)
+        }
+    }
+
+    @Test
     fun `get offerings serves the disk cache when the client refuses a 304`() = runBlocking {
         val cacheStore = offeringsCacheStore("offerings-refused-304")
         cacheStore.save(

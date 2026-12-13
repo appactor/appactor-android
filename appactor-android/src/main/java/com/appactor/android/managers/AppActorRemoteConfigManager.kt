@@ -1,7 +1,6 @@
 package com.appactor.android.managers
 
 import com.appactor.android.backend.client.AppActorBackendClient
-import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorRemoteConfigsEnvelopeDTO
@@ -12,7 +11,6 @@ import com.appactor.android.models.AppActorDiagnosticsDataSource
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorRemoteConfigItem
 import com.appactor.android.models.AppActorRemoteConfigs
-import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -277,7 +275,7 @@ internal class AppActorRemoteConfigManager(
                 appVersion = context.appVersion,
                 country = context.country,
             )
-            if (cachedValue != null && shouldFallbackToCache(throwable)) {
+            if (cachedValue != null && (shouldFallbackToCache(throwable) || throwable is IllegalStateException)) {
                 lastLoadSource = AppActorDiagnosticsDataSource.Cache
                 decodeCached(
                     payload = cachedValue.payload,
@@ -444,18 +442,6 @@ internal class AppActorRemoteConfigManager(
     private fun isMemoryCacheFreshLocked(context: RemoteConfigContext): Boolean {
         val cachedAt = cachedAtMillis[context] ?: return false
         return dateProviderMillis() - cachedAt < CACHE_TTL_MILLIS
-    }
-
-    private fun shouldFallbackToCache(throwable: Throwable): Boolean {
-        return when (throwable) {
-            is AppActorBackendException.Network -> true
-            is com.appactor.android.backend.client.AppActorBackendException.Signature ->
-                throwable.result == com.appactor.android.backend.client.AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
-            is AppActorBackendException.Http -> throwable.statusCode >= 500
-            is IOException -> true
-            is IllegalStateException -> true
-            else -> false
-        }
     }
 
     private fun ensureGeneration(

@@ -8,8 +8,10 @@ import com.appactor.android.backend.dto.AppActorGoogleBatchResultDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestorePurchaseDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleSyncRequestDTO
+import com.appactor.android.backend.dto.AppActorGoogleSyncResponseDTO
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.billing.AppActorStorePurchase
+import com.appactor.android.billing.AppActorStorePurchaseState
 import com.appactor.android.internal.runtime.throwIfCancellation
 import com.appactor.android.managers.AppActorCustomerManager
 import com.appactor.android.models.AppActorCustomerInfo
@@ -129,6 +131,32 @@ internal class AppActorRestoreSyncCoordinator(
         }
     }
 
+    // Called under pipelineMutex. A failed batch should cost one backend attempt,
+    // even when more chunks or a foreground drain are waiting behind it.
+    private fun deferSyncChunk(
+        chunk: List<AppActorStorePurchase>,
+        userId: String,
+        metadata: CurrentPurchasesSyncMetadata,
+        failure: Throwable? = null,
+    ): Boolean {
+        val now = dateProviderMillis()
+        val cooldown = receiptQueueDrainer.activeRateLimitCooldown(now) ?: run {
+            if (failure == null || !com.appactor.android.managers.shouldFallbackToCache(failure)) return false
+            val retryAfter = (failure as? AppActorBackendException.Http)?.retryAfterSeconds
+            AppActorRetryPolicy.nextRetryAtMillis(now, 1, retryAfter).also(queueStore::setRateLimitCooldownMillis)
+        }
+        val context = metadata.clientPurchaseContext(now)
+        chunk.forEach { purchase ->
+            val item = queueItemForIncomingPurchase(makeQueueItem(purchase, userId, metadata.sourceIntent))
+            queueStore.upsert(item.copy(
+                nextRetryAtMillis = cooldown,
+                clientObservedAt = context.clientObservedAt,
+                clientDeliverySource = context.clientDeliverySource.wireValue,
+            ))
+        }
+        return true
+    }
+
     suspend fun syncCurrentPurchasesAssumingLocked(
         limit: Int = 20,
         appUserIdOverride: String? = null,
@@ -168,7 +196,7 @@ internal class AppActorRestoreSyncCoordinator(
             queuedItems.filter { it.appUserId != appUserId }.map { it.purchaseToken }
         val revivablePurchaseTokens = revivableItems.mapTo(HashSet()) { it.purchaseToken }
 
-        storeAdapter.queryActivePurchases().forEach { purchase ->
+        storeAdapter.queryActivePurchases().filter { it.purchaseState == AppActorStorePurchaseState.Purchased }.forEach { purchase ->
             if (purchase.purchaseToken in skippedPurchaseTokens || (unfinishedOnly && purchase.isAcknowledged)) {
                 return@forEach
             }
@@ -215,6 +243,7 @@ internal class AppActorRestoreSyncCoordinator(
         // that adopts a canonical id passes it on to the next.
         var syncAppUserId = appUserId
         syncCandidates.chunked(MAX_PURCHASES_PER_REQUEST).forEach { chunk ->
+            if (deferSyncChunk(chunk, syncAppUserId, metadata)) return@forEach
             try {
                 val syncContext = metadata.clientPurchaseContext(dateProviderMillis())
                 val response = backendClient.postGoogleSync(
@@ -240,38 +269,13 @@ internal class AppActorRestoreSyncCoordinator(
                     resolvedAppUserId = body.appUserId,
                 )
                 syncAppUserId = resolvedAppUserId
-                customerManager.seedEnvelope(
-                    appUserId = resolvedAppUserId,
-                    envelope = AppActorCustomerEnvelopeDTO(
-                        requestId = body.requestId,
-                        appUserId = resolvedAppUserId,
-                        customer = body.customer,
-                    ),
-                    eTag = null,
-                    verified = response.signatureVerified,
-                )
-                val successfulPurchaseKeys = successfulBatchPurchaseKeys(
-                    purchases = chunk,
-                    successCount = body.syncedCount,
-                    results = body.results,
-                )
-                finalizeRestoredActivePurchases(
-                    purchases = chunk.filter { purchase ->
-                        successfulPurchaseKeys.contains(batchPurchaseKey(purchase))
-                    },
-                    appUserId = resolvedAppUserId,
-                )
-                enqueueFailedBatchPurchases(
-                    chunk,
-                    successfulPurchaseKeys,
-                    productEntitlements,
-                    resolvedAppUserId,
-                    metadata.sourceIntent,
-                    syncContext,
-                )
-                report(customerManager.cachedInfo(resolvedAppUserId))
+                report(completeSyncChunk(
+                    chunk, body, response.signatureVerified, resolvedAppUserId,
+                    productEntitlements, metadata.sourceIntent, syncContext,
+                ))
             } catch (throwable: Throwable) {
                 if (throwable is CancellationException) throw throwable
+                if (deferSyncChunk(chunk, syncAppUserId, metadata, throwable)) return@forEach
                 chunk.forEach { purchase ->
                     report(
                         enqueueAndProcess(
@@ -311,7 +315,7 @@ internal class AppActorRestoreSyncCoordinator(
             return null
         }
 
-        val activePurchases = storeAdapter.queryActivePurchases()
+        val activePurchases = storeAdapter.queryActivePurchases().filter { it.purchaseState == AppActorStorePurchaseState.Purchased }
         lastLifecycleSyncAtMillis = dateProviderMillis()
         lastLifecycleSyncUserId = initialAppUserId
 
@@ -431,6 +435,10 @@ internal class AppActorRestoreSyncCoordinator(
                 purchasesToSync.chunked(MAX_PURCHASES_PER_REQUEST)
             }
             chunks.forEachIndexed { index, chunk ->
+                if (deferSyncChunk(chunk, syncAppUserId, syncMetadata)) {
+                    allChunksSucceeded = false
+                    return@forEachIndexed
+                }
                 try {
                     val syncContext = syncMetadata.clientPurchaseContext(dateProviderMillis())
                     val response = backendClient.postGoogleSync(
@@ -462,41 +470,14 @@ internal class AppActorRestoreSyncCoordinator(
                         resolvedAppUserId = body.appUserId,
                     )
                     syncAppUserId = resolvedAppUserId
-                    customerManager.seedEnvelope(
-                        appUserId = resolvedAppUserId,
-                        envelope = AppActorCustomerEnvelopeDTO(
-                            requestId = body.requestId,
-                            appUserId = resolvedAppUserId,
-                            customer = body.customer,
-                        ),
-                        eTag = null,
-                        verified = response.signatureVerified,
-                    )
-                    if (chunk.isNotEmpty()) {
-                        val successfulPurchaseKeys = successfulBatchPurchaseKeys(
-                            purchases = chunk,
-                            successCount = body.syncedCount,
-                            results = body.results,
-                        )
-                        finalizeRestoredActivePurchases(
-                            purchases = chunk.filter { purchase ->
-                                successfulPurchaseKeys.contains(batchPurchaseKey(purchase))
-                            },
-                            appUserId = resolvedAppUserId,
-                        )
-                        enqueueFailedBatchPurchases(
-                            chunk,
-                            successfulPurchaseKeys,
-                            productEntitlements,
-                            resolvedAppUserId,
-                            syncMetadata.sourceIntent,
-                            syncContext,
-                        )
-                    }
-                    report(customerManager.cachedInfo(resolvedAppUserId))
+                    report(completeSyncChunk(
+                        chunk, body, response.signatureVerified, resolvedAppUserId,
+                        productEntitlements, syncMetadata.sourceIntent, syncContext,
+                    ))
                 } catch (throwable: Throwable) {
                     if (throwable is CancellationException) throw throwable
                     allChunksSucceeded = false
+                    if (deferSyncChunk(chunk, syncAppUserId, syncMetadata, throwable)) return@forEachIndexed
                     chunk.forEach { purchase ->
                         report(
                             enqueueAndProcess(
@@ -543,7 +524,7 @@ internal class AppActorRestoreSyncCoordinator(
             ?.takeIf { it.isNotBlank() }
             ?: identityStore.currentAppUserId
             ?: identityStore.ensureAppUserId()
-        val activePurchases = storeAdapter.queryActivePurchases()
+        val activePurchases = storeAdapter.queryActivePurchases().filter { it.purchaseState == AppActorStorePurchaseState.Purchased }
         val historyPurchases = storeAdapter.queryPurchaseHistory()
         if (activePurchases.isEmpty() && historyPurchases.isEmpty()) {
             return customerManager.getCustomerInfo(currentAppUserId, forceRefresh = true)
@@ -609,16 +590,6 @@ internal class AppActorRestoreSyncCoordinator(
                     resolvedAppUserId = body.appUserId,
                 )
                 currentAppUserId = resolvedAppUserId
-                customerManager.seedEnvelope(
-                    appUserId = resolvedAppUserId,
-                    envelope = AppActorCustomerEnvelopeDTO(
-                        requestId = body.requestId,
-                        appUserId = resolvedAppUserId,
-                        customer = body.customer,
-                    ),
-                    eTag = null,
-                    verified = response.signatureVerified,
-                )
                 val successfulPurchaseKeys = successfulBatchPurchaseKeys(
                     purchases = activeCandidates,
                     successCount = body.restoredCount,
@@ -632,25 +603,32 @@ internal class AppActorRestoreSyncCoordinator(
                     appUserId = resolvedAppUserId,
                 )
                 playSnapshotStore?.mergePurchases(resolvedAppUserId, successfullyRestoredActivePurchases)
-                enqueueFailedBatchPurchases(
+                val restoredCustomer = customerManager.seedEnvelope(
+                    appUserId = resolvedAppUserId,
+                    envelope = AppActorCustomerEnvelopeDTO(
+                        requestId = body.requestId,
+                        appUserId = resolvedAppUserId,
+                        customer = body.customer,
+                    ),
+                    eTag = null,
+                    verified = response.signatureVerified,
+                    productEntitlements = productEntitlements,
+                )
+                latestBatchCustomer = enqueueFailedBatchPurchases(
                     activeCandidates,
                     successfulPurchaseKeys,
                     productEntitlements,
                     resolvedAppUserId,
                     SOURCE_INTENT_RESTORE,
                     restoreContext,
-                )
-                val restoredCustomer = customerManager.cachedInfo(resolvedAppUserId)
-                latestBatchCustomer = restoredCustomer
-                if (restoredCustomer != null) {
-                    successfullyRestoredActivePurchases.forEach { purchase ->
-                        resolveDeferredPurchaseCallbackIfNeeded(
-                            purchase.purchaseToken,
-                            resolvedAppUserId,
-                            restoredCustomer,
-                            true,
-                        )
-                    }
+                ) ?: restoredCustomer
+                successfullyRestoredActivePurchases.forEach { purchase ->
+                    resolveDeferredPurchaseCallbackIfNeeded(
+                        purchase.purchaseToken,
+                        resolvedAppUserId,
+                        restoredCustomer,
+                        true,
+                    )
                 }
             } catch (throwable: Throwable) {
                 if (throwable is CancellationException) throw throwable
@@ -795,6 +773,28 @@ internal class AppActorRestoreSyncCoordinator(
         )
     }
 
+    private suspend fun completeSyncChunk(
+        chunk: List<AppActorStorePurchase>,
+        body: AppActorGoogleSyncResponseDTO,
+        verified: Boolean,
+        userId: String,
+        entitlements: Map<String, List<String>>,
+        source: String,
+        context: AppActorClientPurchaseContext,
+    ): AppActorCustomerInfo {
+        val successful = successfulBatchPurchaseKeys(chunk, body.syncedCount, body.results)
+        finalizeRestoredActivePurchases(chunk.filter { batchPurchaseKey(it) in successful }, userId)
+        val customer = customerManager.seedEnvelope(
+            appUserId = userId,
+            envelope = AppActorCustomerEnvelopeDTO(requestId = body.requestId, appUserId = userId, customer = body.customer),
+            eTag = null,
+            verified = verified,
+            productEntitlements = entitlements,
+        )
+        // Individual successes can supersede the snapshot that came with a partial batch.
+        return enqueueFailedBatchPurchases(chunk, successful, entitlements, userId, source, context) ?: customer
+    }
+
     private suspend fun finalizeRestoredActivePurchases(
         purchases: List<AppActorStorePurchase>,
         appUserId: String,
@@ -804,8 +804,8 @@ internal class AppActorRestoreSyncCoordinator(
                 purchase = purchase,
                 appUserId = appUserId,
             )
-            markPurchasePosted(finishItem)
             queueStore.update(finishItem)
+            markPurchasePosted(finishItem)
             val finished = finalizePostedPurchase(finishItem)
             if (finished) {
                 queueStore.remove(finishItem.key)
@@ -833,7 +833,8 @@ internal class AppActorRestoreSyncCoordinator(
         appUserId: String,
         sourceIntent: String,
         clientPurchaseContext: AppActorClientPurchaseContext,
-    ) {
+    ): AppActorCustomerInfo? {
+        var latest: AppActorCustomerInfo? = null
         candidates.filter { !successfulKeys.contains(batchPurchaseKey(it)) }
             .forEach {
                 enqueueAndProcess(
@@ -842,8 +843,9 @@ internal class AppActorRestoreSyncCoordinator(
                     appUserId,
                     sourceIntent,
                     clientPurchaseContext,
-                )
+                ).finishedCustomerInfo?.takeIf { it.appUserId == appUserId }?.let { latest = it }
             }
+        return latest
     }
 
     private fun adoptResolvedAppUserId(

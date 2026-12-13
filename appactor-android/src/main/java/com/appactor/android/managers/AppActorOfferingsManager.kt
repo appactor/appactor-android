@@ -1,7 +1,6 @@
 package com.appactor.android.managers
 
 import com.appactor.android.backend.client.AppActorBackendClient
-import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorOfferingDTO
@@ -325,7 +324,7 @@ internal class AppActorOfferingsManager(
             }
         } catch (throwable: Throwable) {
             throwIfCancellation(throwable)
-            if (forceRefresh || !shouldFallbackToCache(throwable)) {
+            if (!shouldFallbackToCache(throwable)) {
                 throw throwable.toAppActorError("Failed to fetch offerings.")
             }
             offeringsWithoutPayload(cacheStore.loadLocaleCompatible(requestLocales), generation)
@@ -632,17 +631,6 @@ internal class AppActorOfferingsManager(
             }
         }
         return offerings.copy(current = updatedCurrent, all = updatedAll)
-    }
-
-    private fun shouldFallbackToCache(throwable: Throwable): Boolean {
-        return when (throwable) {
-            is AppActorBackendException.Network -> true
-            is com.appactor.android.backend.client.AppActorBackendException.Signature ->
-                throwable.result == com.appactor.android.backend.client.AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
-            // A 304 the client refused (CACHE_INCONSISTENCY) falls back like iOS does.
-            is AppActorBackendException.Http -> throwable.statusCode >= 500 || throwable.statusCode == 304
-            else -> false
-        }
     }
 
     private fun AppActorPackageDTO.toEnrichedPackage(

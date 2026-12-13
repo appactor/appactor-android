@@ -10,6 +10,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
+import com.appactor.plugin.infrastructure.PluginError
+import com.appactor.plugin.infrastructure.PluginResult
 import java.lang.ref.WeakReference
 
 public object AppActorPlugin {
@@ -50,7 +54,14 @@ public object AppActorPlugin {
     @JvmStatic
     public fun execute(method: String, json: String, callback: (String) -> Unit) {
         scope.launch {
-            val result = execute(method, json)
+            val result = try {
+                execute(method, json)
+            } catch (failure: Throwable) {
+                val error = PluginError(PluginError.SDK_UNKNOWN, failure.message ?: "Request failed", failure.javaClass.simpleName)
+                callback(PluginResult.Error(error).jsonString)
+                if (failure is CancellationException && !scope.isActive) throw failure
+                return@launch
+            }
             callback(result)
         }
     }

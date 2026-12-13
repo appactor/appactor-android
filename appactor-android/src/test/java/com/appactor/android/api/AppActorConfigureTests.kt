@@ -33,6 +33,37 @@ import java.util.Locale
 @RunWith(RobolectricTestRunner::class)
 class AppActorConfigureTests {
 
+    @Test
+    fun `cold retry drains without installing a runtime and reset clears configuration`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        TestBackendServer { jsonResponse(googleReceiptEnvelope("retry", "user_android_123")) }.use { backend ->
+            val config = AppActorConfiguration(context, "pk_test", baseUrl = backend.baseUrl, options = testOptionsForLocalBackend())
+            com.appactor.android.pipeline.AppActorRetryConfiguration.save(config)
+            com.appactor.android.storage.AppActorSharedPrefsIdentityStore(context).setAppUserId("user_android_123")
+            AppActorAtomicJsonReceiptQueueStore(context).upsert(queueItem())
+            assertNull(AppActor.captureOsRetryJobProcessor())
+            assertFalse(AppActor.drainAfterProcessDeath(context))
+            assertTrue(AppActorAtomicJsonReceiptQueueStore(context).snapshot().isEmpty())
+            assertFalse(AppActor.isConfigured())
+            assertNotNull(com.appactor.android.pipeline.AppActorRetryConfiguration.load(context))
+            AppActor.configure(config)
+            AppActor.reset()
+            assertNull(com.appactor.android.pipeline.AppActorRetryConfiguration.load(context))
+        }
+    }
+
+    @Test
+    fun `unsigned 404 never becomes customer not found`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        TestBackendServer { jsonResponse("{}", 404) }.use { backend ->
+            val config = AppActorConfiguration(context, "pk_test", baseUrl = backend.baseUrl)
+            val client = com.appactor.android.backend.client.AppActorHttpBackendClient(config)
+            val failure = runCatching { client.getCustomer("user_a", null) }.exceptionOrNull()
+            assertTrue(failure is com.appactor.android.backend.client.AppActorBackendException.Http && failure.statusCode == 404)
+        }
+    }
+
     @Before
     fun setUp() {
         resetApiTestState()

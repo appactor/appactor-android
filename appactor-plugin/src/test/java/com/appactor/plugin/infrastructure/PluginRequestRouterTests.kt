@@ -29,6 +29,9 @@ import io.mockk.mockkObject
 import io.mockk.mockk
 import io.mockk.unmockkObject
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -43,6 +46,30 @@ import java.time.Instant
 import java.util.Date
 
 class PluginRequestRouterTests {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `callback completes once for cancellation and unexpected throwable`() {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        try {
+            for (failure in listOf(kotlinx.coroutines.CancellationException("cancelled"), AssertionError("broken"))) {
+                val factory = object : PluginRequestFactory {
+                    override val method = "test_failure"
+                    override fun create(json: String) = object : PluginRequest {
+                        override suspend fun execute(): PluginResult = throw failure
+                    }
+                }
+                AppActorPlugin.register(listOf(factory))
+                val replies = mutableListOf<String>()
+                AppActorPlugin.execute(factory.method, "{}") { replies.add(it) }
+                val error = PluginCoder.json.parseToJsonElement(replies.single()).jsonObject.getValue("error")
+                assertEquals("2099", error.jsonObject.getValue("code").jsonPrimitive.content)
+            }
+        } finally {
+            AppActorPlugin.remove(listOf("test_failure"))
+            Dispatchers.resetMain()
+        }
+    }
+
 
     @Test
     fun `verbose wire level is distinct from debug`() {

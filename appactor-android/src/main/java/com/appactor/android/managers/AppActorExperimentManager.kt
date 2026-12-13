@@ -3,7 +3,6 @@ package com.appactor.android.managers
 import android.content.Context
 import android.content.SharedPreferences
 import com.appactor.android.backend.client.AppActorBackendClient
-import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.AppActorExperimentStickyHeader
 import com.appactor.android.backend.client.toAppActorError
@@ -26,7 +25,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
-import java.io.IOException
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -598,17 +596,6 @@ internal class AppActorExperimentManager(
     private fun isFresh(cachedAtMillis: Long): Boolean {
         val age = dateProviderMillis() - cachedAtMillis
         return age in -MAX_CLOCK_BACKWARD_DRIFT_MILLIS until CACHE_TTL_MILLIS
-    }
-
-    private fun shouldFallbackToCache(throwable: Throwable): Boolean {
-        return when (throwable) {
-            is AppActorBackendException.Network -> true
-            is com.appactor.android.backend.client.AppActorBackendException.Signature ->
-                throwable.result == com.appactor.android.backend.client.AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
-            is AppActorBackendException.Http -> throwable.statusCode >= 500 || throwable.statusCode == 429
-            is IOException -> true
-            else -> false
-        }
     }
 
     private fun ensureGeneration(expected: Long) {

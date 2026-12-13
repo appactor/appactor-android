@@ -78,33 +78,26 @@ internal class AppActorRetryWakeScheduler(
 
     private fun nextReadyAtMillis(nowMillis: Long = dateProviderMillis()): Long? {
         val stalePostingThreshold = nowMillis - AppActorAtomicJsonReceiptQueueStore.STALE_CLAIM_THRESHOLD_MILLIS
-        val itemNextReady = queueStore.snapshot()
+        val cooldown = activeRateLimitCooldown(nowMillis) ?: nowMillis
+        return queueStore.snapshot()
             .mapNotNull { item ->
                 when (item.phase) {
                     AppActorReceiptQueuePhase.DeadLettered -> null
 
-                    AppActorReceiptQueuePhase.NeedsPost,
+                    AppActorReceiptQueuePhase.NeedsPost -> maxOf(item.nextRetryAtMillis, cooldown)
                     AppActorReceiptQueuePhase.NeedsFinish -> item.nextRetryAtMillis
 
                     AppActorReceiptQueuePhase.Posting -> {
-                        val claimedAt = item.claimedAtMillis ?: return@mapNotNull nowMillis
+                        val claimedAt = item.claimedAtMillis ?: return@mapNotNull cooldown
                         if (claimedAt <= stalePostingThreshold) {
-                            nowMillis
+                            cooldown
                         } else {
-                            claimedAt + AppActorAtomicJsonReceiptQueueStore.STALE_CLAIM_THRESHOLD_MILLIS
+                            maxOf(cooldown, claimedAt + AppActorAtomicJsonReceiptQueueStore.STALE_CLAIM_THRESHOLD_MILLIS)
                         }
                     }
                 }
             }
             .minOrNull()
-
-        val cooldown = activeRateLimitCooldown(nowMillis)
-        return when {
-            itemNextReady == null -> cooldown
-            cooldown == null -> itemNextReady
-            cooldown > nowMillis && itemNextReady < cooldown -> cooldown
-            else -> minOf(itemNextReady, cooldown)
-        }
     }
 
     fun beginOsJobDrain() {

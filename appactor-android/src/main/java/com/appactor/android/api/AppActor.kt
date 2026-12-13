@@ -3,6 +3,7 @@ package com.appactor.android.api
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import com.appactor.android.pipeline.AppActorRetryConfiguration
 import android.os.Handler
 import android.os.Looper
 import com.appactor.android.backend.client.AppActorBackendException
@@ -820,6 +821,18 @@ public object AppActor {
             runtime?.takeIf { it.identityStore.currentAppUserId != null }?.paymentProcessor
         }
 
+    // Serialize cold drains with configure/reset so two stores never own the same queue.
+    internal suspend fun drainAfterProcessDeath(context: Context): Boolean = transitionMutex.withLock {
+        if (resetWipe != null) return@withLock false
+        if (runtime != null) return@withLock true // startup owns the queue now
+        val queue = com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore(context)
+        if (queue.snapshot().none { it.phase != com.appactor.android.storage.AppActorReceiptQueuePhase.DeadLettered }) {
+            return@withLock false
+        }
+        val config = AppActorRetryConfiguration.load(context) ?: return@withLock true
+        runtimeFactory.drainHeadless(config, queue)
+    }
+
     internal suspend fun drainPendingReceiptsForScheduler(): Boolean {
         val snapshot = synchronized(this) {
             runtime?.let { current ->
@@ -1151,6 +1164,10 @@ public object AppActor {
                 onPipelineEvent = { event -> publishReceiptPipelineEvent(runtimeSessionId, event) },
             )
         )
+        runCatching { AppActorRetryConfiguration.save(configuration) }.onFailure {
+            AppActorRetryConfiguration.clear(configuration.applicationContext)
+            AppActorLogger.warn("Could not persist receipt retry configuration")
+        }
         customerInfoStateFlow.value = newRuntime.lastCustomerInfo
         newRuntime.paymentProcessor.onRetryWakeDrained = { info -> publishDrainedCustomerInfo(runtimeSessionId, info) }
         val lifecycleCallbacks = lifecycleCoordinator.registerLifecycleCallbacksIfNeeded(newRuntime)

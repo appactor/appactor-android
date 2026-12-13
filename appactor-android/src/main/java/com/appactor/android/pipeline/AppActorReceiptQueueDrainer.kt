@@ -88,15 +88,18 @@ internal class AppActorReceiptQueueDrainer(
 
     private suspend fun drainReadyBatchAssumingLocked(limit: Int): DrainedBatch {
         val now = dateProviderMillis()
-        if (activeRateLimitCooldown(now) != null) return DrainedBatch()
+        activeRateLimitCooldown(now)
         val claimed = queueStore.claimReady(limit = limit, nowMillis = now)
         if (claimed.isEmpty()) return DrainedBatch()
 
-        val productEntitlements = ensureProductEntitlements()
+        var catalog: Map<String, List<String>>? = null
         var finishedAny = false
         var latestCustomer: AppActorCustomerInfo? = null
         claimed.forEach { item ->
-            val customerInfo = processClaimedItem(item, productEntitlements).finishedCustomerInfo ?: return@forEach
+            if (item.phase != AppActorReceiptQueuePhase.NeedsFinish && catalog == null && activeRateLimitCooldown() == null) {
+                catalog = ensureProductEntitlements()
+            }
+            val customerInfo = processClaimedItem(item, catalog ?: emptyMap()).finishedCustomerInfo ?: return@forEach
             finishedAny = true
             // The queue also holds purchases other users left behind (a logout or an account
             // switch); only the current user's customer info goes back to the caller.
@@ -215,6 +218,20 @@ internal class AppActorReceiptQueueDrainer(
         item: AppActorReceiptQueueItem,
         productEntitlements: Map<String, List<String>>,
     ): ProcessingOutcome {
+        if (item.purchaseState != "PURCHASED") {
+            // Old clients could queue an unpaid purchase. Play will redeliver it once purchased.
+            queueStore.remove(item.key)
+            return ProcessingOutcome.Queued
+        }
+        if (item.phase == AppActorReceiptQueuePhase.NeedsFinish) {
+            return finishAlreadyPostedItem(item, productEntitlements)
+        }
+        val cooldown = activeRateLimitCooldown()
+        if (cooldown != null) {
+            queueStore.update(item.copy(phase = AppActorReceiptQueuePhase.NeedsPost, claimedAtMillis = null,
+                nextRetryAtMillis = maxOf(item.nextRetryAtMillis, cooldown)))
+            return ProcessingOutcome.Queued
+        }
         // Still Unknown here is a one-time purchase the catalog doesn't type; it is posted anyway
         // (see AppActorReceiptRequestBuilder).
         val normalizedItem = normalizeQueueItemForPosting(item, productEntitlements)
@@ -226,6 +243,7 @@ internal class AppActorReceiptQueueDrainer(
             return finishAlreadyPostedItem(normalizedItem, productEntitlements)
         }
 
+        var accepted = false
         return try {
             val response = backendClient.postGoogleReceipt(
                 AppActorReceiptRequestBuilder.buildGoogleReceiptRequest(normalizedItem)
@@ -236,32 +254,30 @@ internal class AppActorReceiptQueueDrainer(
                     val customerDTO = requireNotNull(body.customer) {
                         "Receipt response success was missing customer info."
                     }
-                    markPurchasePosted(normalizedItem)
-                    customerManager.seedEnvelope(
-                        appUserId = normalizedItem.appUserId,
-                        envelope = AppActorCustomerEnvelopeDTO(
-                            requestId = result.requestId,
-                            appUserId = normalizedItem.appUserId,
-                            customer = customerDTO,
-                        ),
-                        eTag = null,
-                        verified = response.signatureVerified,
-                    )
-                    val customerInfo = customerManager.cachedInfo(normalizedItem.appUserId)
-                        ?: throw IllegalStateException("Receipt response success was missing customer info.")
                     val finishItem = normalizedItem.copy(
                         shouldAcknowledge = result.acknowledgePurchase,
                         shouldConsume = result.consumePurchase,
                         phase = AppActorReceiptQueuePhase.NeedsFinish,
+                        nextRetryAtMillis = 0L,
                         claimedAtMillis = null,
                         lastUpdatedAtMillis = dateProviderMillis(),
                     )
+                    // Commit Play's instructions before the ledger or any cache I/O.
+                    queueStore.update(finishItem)
+                    accepted = true
+                    markPurchasePosted(finishItem)
                     val finished = finalizePostedPurchase(finishItem)
                     if (finished) {
                         queueStore.remove(normalizedItem.key)
                     } else {
-                        queueStore.update(finishItem.copy(nextRetryAtMillis = dateProviderMillis()))
+                        scheduleRetryOrDeadLetter(finishItem, null, "finish_failed", "Play finalization failed")
                     }
+                    val envelope = AppActorCustomerEnvelopeDTO(
+                        requestId = result.requestId, appUserId = normalizedItem.appUserId, customer = customerDTO,
+                    )
+                    val customerInfo = customerManager.seedEnvelope(
+                        normalizedItem.appUserId, envelope, null, response.signatureVerified, productEntitlements,
+                    )
                     onPipelineEvent(
                         AppActorReceiptPipelineEvent.PostedOk(
                             key = appActorPublicReceiptId(normalizedItem.key),
@@ -301,6 +317,8 @@ internal class AppActorReceiptQueueDrainer(
             }
         } catch (throwable: Throwable) {
             if (throwable is CancellationException) throw throwable
+            // After acceptance the durable finish state (or its removal) must win.
+            if (accepted) throw throwable
             val httpError = throwable as? AppActorBackendException.Http
             val isRateLimited = httpError?.statusCode == 429
             // A 429 is the backend's rate limiter answering `retryable_error`, a 408 its
@@ -352,7 +370,7 @@ internal class AppActorReceiptQueueDrainer(
         }
 
         // Another user's info is never reported, so it is not worth a fetch.
-        val fetched = if (item.appUserId == identityStore.currentAppUserId) {
+        val fetched = if (activeRateLimitCooldown() == null && item.appUserId == identityStore.currentAppUserId) {
             runCatching {
                 customerManager.getCustomerInfo(
                     item.appUserId,
@@ -480,7 +498,7 @@ internal class AppActorReceiptQueueDrainer(
     // A dead letter finished on Play was refused by the backend, so a posted-ledger entry for it
     // (written by older versions) does not mean the backend recorded it.
     private fun isRecordedByBackend(item: AppActorReceiptQueueItem): Boolean =
-        !item.finishedOnDevice && isPurchasePosted(item)
+        item.phase == AppActorReceiptQueuePhase.NeedsFinish || (!item.finishedOnDevice && isPurchasePosted(item))
 
     // A dead-lettered purchase was NOT confirmed delivered by the backend, so consumables must NEVER
     // be consumed and Play ack/consume flags are respected strictly (never inferred from productType).
@@ -534,9 +552,10 @@ internal class AppActorReceiptQueueDrainer(
     }
 
     fun hasReadyWork(nowMillis: Long = dateProviderMillis()): Boolean {
-        if (activeRateLimitCooldown(nowMillis) != null) return false
+        val coolingDown = activeRateLimitCooldown(nowMillis) != null
         val stalePostingThreshold = nowMillis - AppActorAtomicJsonReceiptQueueStore.STALE_CLAIM_THRESHOLD_MILLIS
         return queueStore.snapshot().any { item ->
+            if (coolingDown && item.phase != AppActorReceiptQueuePhase.NeedsFinish) return@any false
             when (item.phase) {
                 AppActorReceiptQueuePhase.NeedsPost -> item.nextRetryAtMillis <= nowMillis
                 AppActorReceiptQueuePhase.Posting -> (item.claimedAtMillis ?: 0L) <= stalePostingThreshold
