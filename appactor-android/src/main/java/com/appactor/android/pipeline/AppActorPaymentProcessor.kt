@@ -46,9 +46,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import com.appactor.android.models.AppActorIso8601
 import com.appactor.android.models.appActorPublicReceiptId
-import java.util.Date
+import java.time.Instant
 
 internal data class AppActorPurchaseUpdateProcessingResult(
     val customerInfo: AppActorCustomerInfo?,
@@ -276,31 +275,6 @@ internal class AppActorPaymentProcessor(
         }
     }
 
-    suspend fun purchase(
-        activity: Activity,
-        params: com.appactor.android.models.AppActorPurchaseParams,
-        appUserIdOverride: String? = null,
-        placement: String? = null,
-    ): AppActorPurchaseResult {
-        if (!purchaseMutex.tryLock()) {
-            throw AppActorError.PurchaseAlreadyInProgress
-        }
-        try {
-            val appUserId = appUserIdOverride
-                ?.takeIf { it.isNotBlank() }
-                ?: identityStore.currentAppUserId
-                ?: identityStore.ensureAppUserId()
-            return purchaseWithTarget(
-                activity = activity,
-                target = params.toResolvedPurchaseTarget(appUserId),
-                appUserIdOverride = appUserId,
-                placement = placement,
-            )
-        } finally {
-            purchaseMutex.unlock()
-        }
-    }
-
     suspend fun processPurchaseUpdates(
         purchases: List<AppActorStorePurchase>,
         appUserIdOverride: String? = null,
@@ -403,11 +377,7 @@ internal class AppActorPaymentProcessor(
             ?.takeIf { it.isNotBlank() }
             ?: identityStore.currentAppUserId
             ?: identityStore.ensureAppUserId()
-        val resolvedRequest = if (target.requiresStoreResolution) {
-            storeAdapter.resolveDirectPurchaseRequest(target.request)
-        } else {
-            target.request
-        }
+        val resolvedRequest = target.request
         val foregroundProductId = resolvedRequest.productId
         val clientPurchaseContext = AppActorClientPurchaseContext.purchaseAttempt(
             startedAtMillis = dateProviderMillis(),
@@ -1155,7 +1125,7 @@ private fun AppActorStorePurchase.toPurchaseInfo(
         productId = productId,
         transactionId = orderId ?: purchaseToken,
         originalTransactionId = purchaseToken,
-        purchaseDate = purchaseDateString(),
+        purchaseDate = purchaseInstant(),
         isSandbox = configuration.environment == AppActorEnvironment.Sandbox,
         quantity = quantity,
     )
@@ -1185,10 +1155,7 @@ internal fun AppActorReceiptQueueItem.toStorePurchase(): AppActorStorePurchase {
     )
 }
 
-// Uses the shared AppActorIso8601 converter (same "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
-// UTC format) rather than re-implementing a per-call SimpleDateFormat (android-25).
-internal fun AppActorStorePurchase.purchaseDateString(): String =
-    AppActorIso8601.format(Date(purchaseTimeMillis))
+internal fun AppActorStorePurchase.purchaseInstant(): Instant = Instant.ofEpochMilli(purchaseTimeMillis)
 
 private fun googleReceiptIdempotencyKey(productId: String, basePlanId: String?, purchaseToken: String): String =
     "google:$productId:${basePlanId.orEmpty()}:$purchaseToken"

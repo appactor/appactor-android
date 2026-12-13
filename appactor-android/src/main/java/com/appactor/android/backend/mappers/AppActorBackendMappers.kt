@@ -1,5 +1,7 @@
 package com.appactor.android.backend.mappers
 
+import java.time.Instant
+import java.time.format.DateTimeParseException
 import com.appactor.android.backend.dto.AppActorCustomerDTO
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorEntitlementDTO
@@ -116,18 +118,19 @@ internal fun AppActorCustomerDTO.toModel(
     requestDate: String? = null,
     productEntitlements: Map<String, List<String>> = emptyMap(),
 ): AppActorCustomerInfo {
+    val requestedAt = requestDate.toInstantOrNull()
     return AppActorCustomerInfo(
         entitlements = entitlements.mapValues { (identifier, dto) -> dto.toModel(identifier) },
         subscriptions = subscriptions.mapValues { (key, dto) -> dto.toModel(key) },
         nonSubscriptions = nonSubscriptions.mapValues { (_, values) -> values.map { it.toModel() } },
         consumableBalances = null,
         tokenBalance = tokenBalance?.let { AppActorTokenBalance(it.renewable, it.nonRenewable, it.total) },
-        snapshotDate = requestDate,
+        snapshotDate = requestedAt,
         appUserId = appUserId,
         requestId = requestId,
-        requestDate = requestDate,
-        firstSeen = firstSeen,
-        lastSeen = lastSeen,
+        requestDate = requestedAt,
+        firstSeen = firstSeen.toInstantOrNull(),
+        lastSeen = lastSeen.toInstantOrNull(),
         managementUrl = managementUrl,
         isComputedOffline = false,
         productEntitlements = productEntitlements,
@@ -142,6 +145,8 @@ internal fun AppActorEntitlementDTO.toModel(identifier: String): AppActorEntitle
     // stay consistent with AppActorSubscriptionInfo.willRenew (autoRenew ?: false). A billing
     // issue alone does not turn off auto-renew (renewal is being retried), so it is not used.
     val willRenew = subscriptionStatus.isEntitled && unsubscribeDetectedAt == null
+    val purchased = purchaseDate.toInstantOrNull()
+    val renewed = renewedAt.toInstantOrNull()
     return AppActorEntitlementInfo(
         identifier = identifier,
         isActive = isActive,
@@ -157,17 +162,17 @@ internal fun AppActorEntitlementDTO.toModel(identifier: String): AppActorEntitle
         offerId = offerId,
         isSandbox = isSandbox,
         cancellationReason = cancellationReason?.let(AppActorCancellationReason::fromWireValue),
-        purchaseDate = purchaseDate,
-        startsAt = startsAt,
+        purchaseDate = purchased,
+        startsAt = startsAt.toInstantOrNull(),
         // As on iOS: the original purchase is the backend's purchaseDate, the latest its renewedAt
         // (the latest transaction) when there is one.
-        latestPurchaseDate = renewedAt ?: purchaseDate,
-        originalPurchaseDate = purchaseDate,
-        expirationDate = expiresAt,
-        gracePeriodExpiresAt = gracePeriodExpiresAt,
-        billingIssueDetectedAt = billingIssueDetectedAt,
-        unsubscribeDetectedAt = unsubscribeDetectedAt,
-        renewedAt = renewedAt,
+        latestPurchaseDate = renewed ?: purchased,
+        originalPurchaseDate = purchased,
+        expirationDate = expiresAt.toInstantOrNull(),
+        gracePeriodExpiresAt = gracePeriodExpiresAt.toInstantOrNull(),
+        billingIssueDetectedAt = billingIssueDetectedAt.toInstantOrNull(),
+        unsubscribeDetectedAt = unsubscribeDetectedAt.toInstantOrNull(),
+        renewedAt = renewed,
         activePromotionalOfferType = activePromotionalOfferType,
         activePromotionalOfferId = activePromotionalOfferId,
     )
@@ -182,17 +187,17 @@ internal fun AppActorSubscriptionDTO.toModel(subscriptionKey: String): AppActorS
         basePlanId = basePlanId,
         offerId = offerId,
         isActive = isActive,
-        expiresDate = expiresAt,
-        purchaseDate = purchaseDate,
-        startsAt = startsAt,
+        expiresDate = expiresAt.toInstantOrNull(),
+        purchaseDate = purchaseDate.toInstantOrNull(),
+        startsAt = startsAt.toInstantOrNull(),
         periodType = periodType?.let(AppActorPeriodType::fromWireValue),
         status = status,
         autoRenew = autoRenew,
         isSandbox = isSandbox,
-        gracePeriodExpiresAt = gracePeriodExpiresAt,
-        unsubscribeDetectedAt = unsubscribeDetectedAt,
+        gracePeriodExpiresAt = gracePeriodExpiresAt.toInstantOrNull(),
+        unsubscribeDetectedAt = unsubscribeDetectedAt.toInstantOrNull(),
         cancellationReason = cancellationReason?.let(AppActorCancellationReason::fromWireValue),
-        renewedAt = renewedAt,
+        renewedAt = renewedAt.toInstantOrNull(),
         originalTransactionId = originalTransactionId,
         latestTransactionId = latestTransactionId,
         activePromotionalOfferType = activePromotionalOfferType,
@@ -206,7 +211,7 @@ internal fun AppActorNonSubscriptionDTO.toModel(): AppActorNonSubscription {
         store = AppActorStore.fromWireValue(store),
         basePlanId = basePlanId,
         offerId = offerId,
-        purchaseDate = purchaseDate,
+        purchaseDate = purchaseDate.toInstantOrNull(),
         storeTransactionIdentifier = storeTransactionIdentifier,
         originalTransactionIdentifier = null,
         isSandbox = isSandbox,
@@ -277,5 +282,14 @@ private fun JsonElement.toAnyValue(): Any? {
 
         is JsonArray -> map { it.toAnyValue() }
         is JsonObject -> mapValues { (_, value) -> value.toAnyValue() }
+    }
+}
+
+private fun String?.toInstantOrNull(): Instant? {
+    if (isNullOrBlank()) return null
+    return try {
+        Instant.parse(trim())
+    } catch (_: DateTimeParseException) {
+        null
     }
 }

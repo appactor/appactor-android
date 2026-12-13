@@ -17,10 +17,6 @@ public sealed class AppActorError(
         val reason: String,
     ) : AppActorError(message = reason)
 
-    public data class NotImplementedYet(
-        val operation: String,
-    ) : AppActorError(message = "$operation is not implemented yet.")
-
     public data class Network(
         val description: String,
         val throwable: Throwable? = null,

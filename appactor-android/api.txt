@@ -15,9 +15,7 @@ package com.appactor.android.api {
     method public com.appactor.android.models.AppActorCustomerInfo getCustomerInfo();
     method public suspend Object? getCustomerInfo(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
     method public kotlinx.coroutines.flow.StateFlow<com.appactor.android.models.AppActorCustomerInfo> getCustomerInfoFlow();
-    method public suspend Object? getExperiment(String experimentKey, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorExperiment>);
     method public suspend Object? getExperimentAssignment(String experimentKey, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorExperimentAssignment?>);
-    method public suspend Object? getOffering(String offeringKey, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorOffering?>);
     method public kotlin.jvm.functions.Function1<com.appactor.android.models.AppActorCustomerInfo,kotlin.Unit>? getOnCustomerInfoChanged();
     method public kotlin.jvm.functions.Function2<java.lang.String,com.appactor.android.models.AppActorCustomerInfo,kotlin.Unit>? getOnDeferredPurchaseResolved();
     method public kotlin.jvm.functions.Function1<com.appactor.android.models.AppActorReceiptPipelineEvent,kotlin.Unit>? getOnReceiptPipelineEvent();
@@ -33,11 +31,11 @@ package com.appactor.android.api {
     method public suspend Object? getStorefront(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorStorefront?>);
     method public boolean isAnonymous();
     method public suspend Object? logIn(String newAppUserId, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
-    method public suspend Object? logOut(kotlin.coroutines.Continuation<? super java.lang.Boolean>);
+    method public suspend Object? logOut(kotlin.coroutines.Continuation<? super kotlin.Unit>);
+    method public suspend Object? offering(String offeringKey, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorOffering?>);
     method public suspend Object? offerings(boolean forceRefresh, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorOfferings>);
     method public suspend Object? offerings(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorOfferings>);
     method public suspend Object? purchase(android.app.Activity activity, com.appactor.android.models.AppActorPackage appActorPackage, optional String? placement, optional String? oldPurchaseToken, optional com.appactor.android.models.AppActorSubscriptionReplacementMode? replacementMode, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorPurchaseResult>);
-    method @Deprecated public suspend Object? purchase(android.app.Activity activity, com.appactor.android.models.AppActorPurchaseParams params, optional String? placement, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorPurchaseResult>);
     method public suspend Object? reset(kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? restorePurchases(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
     method public suspend Object? setAttribute(String key, com.appactor.android.models.AppActorAttributeValue value, kotlin.coroutines.Continuation<? super kotlin.Unit>);
@@ -45,6 +43,8 @@ package com.appactor.android.api {
     method public suspend Object? setDisplayName(String? displayName, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? setEmail(String? email, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public void setFallbackOfferings(byte[] jsonData);
+    method public void setFallbackOfferings(java.io.File file);
+    method public void setFallbackOfferings(java.io.InputStream inputStream);
     method public suspend Object? setIntegrationIdentifier(com.appactor.android.models.AppActorIntegrationIdentifier type, String? value, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? setIntegrationIdentifier(String type, String? value, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public void setLogHandler(kotlin.jvm.functions.Function4<? super java.lang.String,? super java.lang.String,? super java.lang.String,? super java.lang.String,kotlin.Unit>? handler);
@@ -59,6 +59,7 @@ package com.appactor.android.api {
     method public suspend Object? unsetIntegrationIdentifier(com.appactor.android.models.AppActorIntegrationIdentifier type, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? unsetIntegrationIdentifier(String type, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? updateAttribution(com.appactor.android.models.AppActorAttribution attribution, kotlin.coroutines.Continuation<? super kotlin.Unit>);
+    method public suspend Object? updateAttribution(String provider, optional String? network, optional String? campaign, optional String? adGroup, optional String? ad, optional String? creative, optional String? keyword, optional String? source, optional String? medium, optional String? clickId, optional java.util.Map<java.lang.String,java.lang.String> identifiers, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> metadata, optional java.util.Date? observedAt, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     property public final String? appUserId;
     property public final com.appactor.android.models.AppActorOfferings? cachedOfferings;
     property public final com.appactor.android.models.AppActorRemoteConfigs? cachedRemoteConfigs;
@@ -81,7 +82,6 @@ package com.appactor.android.models {
     method public static final com.appactor.android.models.AppActorAttributeValue bool(boolean value);
     method public static final com.appactor.android.models.AppActorAttributeValue boolArray(java.util.List<java.lang.Boolean> value);
     method public static final com.appactor.android.models.AppActorAttributeValue date(java.util.Date value);
-    method public static final com.appactor.android.models.AppActorAttributeValue dateArray(java.util.List<? extends java.util.Date> value);
     method public static final com.appactor.android.models.AppActorAttributeValue number(double value);
     method public static final com.appactor.android.models.AppActorAttributeValue number(int value);
     method public static final com.appactor.android.models.AppActorAttributeValue numberArray(java.util.List<java.lang.Double> value);
@@ -110,20 +110,11 @@ package com.appactor.android.models {
     method public com.appactor.android.models.AppActorAttributeValue bool(boolean value);
     method public com.appactor.android.models.AppActorAttributeValue boolArray(java.util.List<java.lang.Boolean> value);
     method public com.appactor.android.models.AppActorAttributeValue date(java.util.Date value);
-    method public com.appactor.android.models.AppActorAttributeValue dateArray(java.util.List<? extends java.util.Date> value);
     method public com.appactor.android.models.AppActorAttributeValue number(double value);
     method public com.appactor.android.models.AppActorAttributeValue number(int value);
     method public com.appactor.android.models.AppActorAttributeValue numberArray(java.util.List<java.lang.Double> value);
     method public com.appactor.android.models.AppActorAttributeValue string(String value);
     method public com.appactor.android.models.AppActorAttributeValue stringArray(java.util.List<java.lang.String> value);
-  }
-
-  @Deprecated public static final class AppActorAttributeValue.DateArrayValue extends com.appactor.android.models.AppActorAttributeValue {
-    ctor @Deprecated public AppActorAttributeValue.DateArrayValue(java.util.List<? extends java.util.Date> value);
-    method @Deprecated public java.util.List<java.util.Date> component1();
-    method @Deprecated public com.appactor.android.models.AppActorAttributeValue.DateArrayValue copy(java.util.List<? extends java.util.Date> value);
-    method @Deprecated public java.util.List<java.util.Date> getValue();
-    property @Deprecated public final java.util.List<java.util.Date> value;
   }
 
   public static final class AppActorAttributeValue.DateValue extends com.appactor.android.models.AppActorAttributeValue {
@@ -302,10 +293,6 @@ package com.appactor.android.models {
     method public com.appactor.android.models.AppActorBridgeError from(com.appactor.android.models.AppActorError error);
   }
 
-  public fun interface AppActorBridgeErrorCallback {
-    method public void onError(com.appactor.android.models.AppActorBridgeError error);
-  }
-
   public final class AppActorBridgeReceiptEvent {
     ctor public AppActorBridgeReceiptEvent(String type, optional String? transactionId, String productId, String appUserId, optional Integer? retryCount, optional String? nextAttemptAt, optional String? errorCode, optional String? key);
     method public String component1();
@@ -362,10 +349,6 @@ package com.appactor.android.models {
     method public com.appactor.android.models.AppActorCancellationReason fromWireValue(String? value);
   }
 
-  public fun interface AppActorCompletionCallback {
-    method public void onComplete();
-  }
-
   public final class AppActorConfigValue {
     method public operator com.appactor.android.models.AppActorConfigValue? get(String key);
     method public Boolean? getBoolValue();
@@ -393,10 +376,10 @@ package com.appactor.android.models {
   }
 
   public final class AppActorCustomerInfo {
-    ctor public AppActorCustomerInfo(optional java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> entitlements, optional java.util.Map<java.lang.String,com.appactor.android.models.AppActorSubscriptionInfo> subscriptions, optional java.util.Map<java.lang.String,? extends java.util.List<com.appactor.android.models.AppActorNonSubscription>> nonSubscriptions, optional java.util.Map<java.lang.String,java.lang.Integer>? consumableBalances, optional com.appactor.android.models.AppActorTokenBalance? tokenBalance, optional String? snapshotDate, optional String? appUserId, optional String? requestId, optional String? requestDate, optional String? firstSeen, optional String? lastSeen, optional String? managementUrl, optional boolean isComputedOffline, optional java.util.Map<java.lang.String,? extends java.util.List<java.lang.String>> productEntitlements, optional com.appactor.android.models.AppActorVerificationResult verification);
+    ctor public AppActorCustomerInfo(optional java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> entitlements, optional java.util.Map<java.lang.String,com.appactor.android.models.AppActorSubscriptionInfo> subscriptions, optional java.util.Map<java.lang.String,? extends java.util.List<com.appactor.android.models.AppActorNonSubscription>> nonSubscriptions, optional java.util.Map<java.lang.String,java.lang.Integer>? consumableBalances, optional com.appactor.android.models.AppActorTokenBalance? tokenBalance, optional java.time.Instant? snapshotDate, optional String? appUserId, optional String? requestId, optional java.time.Instant? requestDate, optional java.time.Instant? firstSeen, optional java.time.Instant? lastSeen, optional String? managementUrl, optional boolean isComputedOffline, optional java.util.Map<java.lang.String,? extends java.util.List<java.lang.String>> productEntitlements, optional com.appactor.android.models.AppActorVerificationResult verification);
     method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> component1();
-    method public String? component10();
-    method public String? component11();
+    method public java.time.Instant? component10();
+    method public java.time.Instant? component11();
     method public String? component12();
     method public boolean component13();
     method public java.util.Map<java.lang.String,java.util.List<java.lang.String>> component14();
@@ -405,25 +388,25 @@ package com.appactor.android.models {
     method public java.util.Map<java.lang.String,java.util.List<com.appactor.android.models.AppActorNonSubscription>> component3();
     method public java.util.Map<java.lang.String,java.lang.Integer>? component4();
     method public com.appactor.android.models.AppActorTokenBalance? component5();
-    method public String? component6();
+    method public java.time.Instant? component6();
     method public String? component7();
     method public String? component8();
-    method public String? component9();
-    method public com.appactor.android.models.AppActorCustomerInfo copy(java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> entitlements, java.util.Map<java.lang.String,com.appactor.android.models.AppActorSubscriptionInfo> subscriptions, java.util.Map<java.lang.String,? extends java.util.List<com.appactor.android.models.AppActorNonSubscription>> nonSubscriptions, java.util.Map<java.lang.String,java.lang.Integer>? consumableBalances, com.appactor.android.models.AppActorTokenBalance? tokenBalance, String? snapshotDate, String? appUserId, String? requestId, String? requestDate, String? firstSeen, String? lastSeen, String? managementUrl, boolean isComputedOffline, java.util.Map<java.lang.String,? extends java.util.List<java.lang.String>> productEntitlements, com.appactor.android.models.AppActorVerificationResult verification);
+    method public java.time.Instant? component9();
+    method public com.appactor.android.models.AppActorCustomerInfo copy(java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> entitlements, java.util.Map<java.lang.String,com.appactor.android.models.AppActorSubscriptionInfo> subscriptions, java.util.Map<java.lang.String,? extends java.util.List<com.appactor.android.models.AppActorNonSubscription>> nonSubscriptions, java.util.Map<java.lang.String,java.lang.Integer>? consumableBalances, com.appactor.android.models.AppActorTokenBalance? tokenBalance, java.time.Instant? snapshotDate, String? appUserId, String? requestId, java.time.Instant? requestDate, java.time.Instant? firstSeen, java.time.Instant? lastSeen, String? managementUrl, boolean isComputedOffline, java.util.Map<java.lang.String,? extends java.util.List<java.lang.String>> productEntitlements, com.appactor.android.models.AppActorVerificationResult verification);
     method public java.util.Set<java.lang.String> getActiveEntitlementKeys();
     method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> getActiveEntitlements();
     method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorSubscriptionInfo> getActiveSubscriptions();
     method public String? getAppUserId();
     method public java.util.Map<java.lang.String,java.lang.Integer>? getConsumableBalances();
     method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> getEntitlements();
-    method public String? getFirstSeen();
-    method public String? getLastSeen();
+    method public java.time.Instant? getFirstSeen();
+    method public java.time.Instant? getLastSeen();
     method public String? getManagementUrl();
     method public java.util.Map<java.lang.String,java.util.List<com.appactor.android.models.AppActorNonSubscription>> getNonSubscriptions();
     method public java.util.Map<java.lang.String,java.util.List<java.lang.String>> getProductEntitlements();
-    method public String? getRequestDate();
+    method public java.time.Instant? getRequestDate();
     method public String? getRequestId();
-    method public String? getSnapshotDate();
+    method public java.time.Instant? getSnapshotDate();
     method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorSubscriptionInfo> getSubscriptions();
     method public com.appactor.android.models.AppActorTokenBalance? getTokenBalance();
     method public com.appactor.android.models.AppActorVerificationResult getVerification();
@@ -435,15 +418,15 @@ package com.appactor.android.models {
     property public final String? appUserId;
     property public final java.util.Map<java.lang.String,java.lang.Integer>? consumableBalances;
     property public final java.util.Map<java.lang.String,com.appactor.android.models.AppActorEntitlementInfo> entitlements;
-    property public final String? firstSeen;
+    property public final java.time.Instant? firstSeen;
     property public final boolean isComputedOffline;
-    property public final String? lastSeen;
+    property public final java.time.Instant? lastSeen;
     property public final String? managementUrl;
     property public final java.util.Map<java.lang.String,java.util.List<com.appactor.android.models.AppActorNonSubscription>> nonSubscriptions;
     property public final java.util.Map<java.lang.String,java.util.List<java.lang.String>> productEntitlements;
-    property public final String? requestDate;
+    property public final java.time.Instant? requestDate;
     property public final String? requestId;
-    property public final String? snapshotDate;
+    property public final java.time.Instant? snapshotDate;
     property public final java.util.Map<java.lang.String,com.appactor.android.models.AppActorSubscriptionInfo> subscriptions;
     property public final com.appactor.android.models.AppActorTokenBalance? tokenBalance;
     property public final com.appactor.android.models.AppActorVerificationResult verification;
@@ -456,57 +439,57 @@ package com.appactor.android.models {
   }
 
   public final class AppActorEntitlementInfo {
-    ctor public AppActorEntitlementInfo(String identifier, boolean isActive, optional String? status, optional String? productIdentifier, optional String? grantedBy, optional com.appactor.android.models.AppActorOwnershipType ownershipType, optional com.appactor.android.models.AppActorPeriodType periodType, optional boolean willRenew, optional com.appactor.android.models.AppActorSubscriptionStatus? subscriptionStatus, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional Boolean? isSandbox, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional String? purchaseDate, optional String? startsAt, optional String? latestPurchaseDate, optional String? originalPurchaseDate, optional String? expirationDate, optional String? gracePeriodExpiresAt, optional String? billingIssueDetectedAt, optional String? unsubscribeDetectedAt, optional String? renewedAt, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
-    method public com.appactor.android.models.AppActorEntitlementInfo copy(optional String identifier, optional boolean isActive, optional String? status, optional String? productIdentifier, optional String? grantedBy, optional com.appactor.android.models.AppActorOwnershipType ownershipType, optional com.appactor.android.models.AppActorPeriodType periodType, optional boolean willRenew, optional com.appactor.android.models.AppActorSubscriptionStatus? subscriptionStatus, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional Boolean? isSandbox, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional String? purchaseDate, optional String? startsAt, optional String? latestPurchaseDate, optional String? originalPurchaseDate, optional String? expirationDate, optional String? gracePeriodExpiresAt, optional String? billingIssueDetectedAt, optional String? unsubscribeDetectedAt, optional String? renewedAt, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
+    ctor public AppActorEntitlementInfo(String identifier, boolean isActive, optional String? status, optional String? productIdentifier, optional String? grantedBy, optional com.appactor.android.models.AppActorOwnershipType ownershipType, optional com.appactor.android.models.AppActorPeriodType periodType, optional boolean willRenew, optional com.appactor.android.models.AppActorSubscriptionStatus? subscriptionStatus, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional Boolean? isSandbox, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional java.time.Instant? purchaseDate, optional java.time.Instant? startsAt, optional java.time.Instant? latestPurchaseDate, optional java.time.Instant? originalPurchaseDate, optional java.time.Instant? expirationDate, optional java.time.Instant? gracePeriodExpiresAt, optional java.time.Instant? billingIssueDetectedAt, optional java.time.Instant? unsubscribeDetectedAt, optional java.time.Instant? renewedAt, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
+    method public com.appactor.android.models.AppActorEntitlementInfo copy(optional String identifier, optional boolean isActive, optional String? status, optional String? productIdentifier, optional String? grantedBy, optional com.appactor.android.models.AppActorOwnershipType ownershipType, optional com.appactor.android.models.AppActorPeriodType periodType, optional boolean willRenew, optional com.appactor.android.models.AppActorSubscriptionStatus? subscriptionStatus, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional Boolean? isSandbox, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional java.time.Instant? purchaseDate, optional java.time.Instant? startsAt, optional java.time.Instant? latestPurchaseDate, optional java.time.Instant? originalPurchaseDate, optional java.time.Instant? expirationDate, optional java.time.Instant? gracePeriodExpiresAt, optional java.time.Instant? billingIssueDetectedAt, optional java.time.Instant? unsubscribeDetectedAt, optional java.time.Instant? renewedAt, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
     method public String? getActivePromotionalOfferId();
     method public String? getActivePromotionalOfferType();
     method public String? getBasePlanId();
-    method public String? getBillingIssueDetectedAt();
+    method public java.time.Instant? getBillingIssueDetectedAt();
     method public com.appactor.android.models.AppActorCancellationReason? getCancellationReason();
-    method public String? getExpirationDate();
-    method public String? getGracePeriodExpiresAt();
+    method public java.time.Instant? getExpirationDate();
+    method public java.time.Instant? getGracePeriodExpiresAt();
     method public String? getGrantedBy();
     method public String getIdentifier();
-    method public String? getLatestPurchaseDate();
+    method public java.time.Instant? getLatestPurchaseDate();
     method public String? getOfferId();
-    method public String? getOriginalPurchaseDate();
+    method public java.time.Instant? getOriginalPurchaseDate();
     method public com.appactor.android.models.AppActorOwnershipType getOwnershipType();
     method public com.appactor.android.models.AppActorPeriodType getPeriodType();
     method public String? getProductIdentifier();
-    method public String? getPurchaseDate();
-    method public String? getRenewedAt();
-    method public String? getStartsAt();
+    method public java.time.Instant? getPurchaseDate();
+    method public java.time.Instant? getRenewedAt();
+    method public java.time.Instant? getStartsAt();
     method public String? getStatus();
     method public com.appactor.android.models.AppActorStore getStore();
     method public com.appactor.android.models.AppActorSubscriptionStatus? getSubscriptionStatus();
-    method public String? getUnsubscribeDetectedAt();
+    method public java.time.Instant? getUnsubscribeDetectedAt();
     method public boolean getWillRenew();
     method public boolean isActive();
     method public Boolean? isSandbox();
     property public final String? activePromotionalOfferId;
     property public final String? activePromotionalOfferType;
     property public final String? basePlanId;
-    property public final String? billingIssueDetectedAt;
+    property public final java.time.Instant? billingIssueDetectedAt;
     property public final com.appactor.android.models.AppActorCancellationReason? cancellationReason;
-    property public final String? expirationDate;
-    property public final String? gracePeriodExpiresAt;
+    property public final java.time.Instant? expirationDate;
+    property public final java.time.Instant? gracePeriodExpiresAt;
     property public final String? grantedBy;
     property public final String identifier;
     property public final boolean isActive;
     property public final Boolean? isSandbox;
-    property public final String? latestPurchaseDate;
+    property public final java.time.Instant? latestPurchaseDate;
     property public final String? offerId;
-    property public final String? originalPurchaseDate;
+    property public final java.time.Instant? originalPurchaseDate;
     property public final com.appactor.android.models.AppActorOwnershipType ownershipType;
     property public final com.appactor.android.models.AppActorPeriodType periodType;
     property public final String? productIdentifier;
-    property public final String? purchaseDate;
-    property public final String? renewedAt;
-    property public final String? startsAt;
+    property public final java.time.Instant? purchaseDate;
+    property public final java.time.Instant? renewedAt;
+    property public final java.time.Instant? startsAt;
     property public final String? status;
     property public final com.appactor.android.models.AppActorStore store;
     property public final com.appactor.android.models.AppActorSubscriptionStatus? subscriptionStatus;
-    property public final String? unsubscribeDetectedAt;
+    property public final java.time.Instant? unsubscribeDetectedAt;
     property public final boolean willRenew;
   }
 
@@ -607,14 +590,6 @@ package com.appactor.android.models {
 
   public static final class AppActorError.NotConfigured extends com.appactor.android.models.AppActorError {
     field public static final com.appactor.android.models.AppActorError.NotConfigured INSTANCE;
-  }
-
-  public static final class AppActorError.NotImplementedYet extends com.appactor.android.models.AppActorError {
-    ctor public AppActorError.NotImplementedYet(String operation);
-    method public String component1();
-    method public com.appactor.android.models.AppActorError.NotImplementedYet copy(String operation);
-    method public String getOperation();
-    property public final String operation;
   }
 
   public static final class AppActorError.ProductNotAvailable extends com.appactor.android.models.AppActorError {
@@ -742,10 +717,6 @@ package com.appactor.android.models {
     property public final Throwable? throwable;
   }
 
-  public fun interface AppActorErrorCallback {
-    method public void onError(com.appactor.android.models.AppActorError error);
-  }
-
   public final class AppActorExperiment {
     ctor public AppActorExperiment(String experimentKey, com.appactor.android.models.AppActorExperimentAssignment? assignment);
     method public boolean boolValue(boolean defaultValue);
@@ -864,47 +835,34 @@ package com.appactor.android.models {
     enum_constant public static final com.appactor.android.models.AppActorLogLevel Debug;
     enum_constant public static final com.appactor.android.models.AppActorLogLevel Error;
     enum_constant public static final com.appactor.android.models.AppActorLogLevel Info;
+    enum_constant public static final com.appactor.android.models.AppActorLogLevel Verbose;
     enum_constant public static final com.appactor.android.models.AppActorLogLevel Warn;
   }
 
   public final class AppActorModelParityExtensionsKt {
-    method public static java.time.Instant? getBillingIssueDetectedInstant(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getExpirationInstant(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getFirstSeenInstant(com.appactor.android.models.AppActorCustomerInfo);
-    method public static java.time.Instant? getGracePeriodExpiresInstant(com.appactor.android.models.AppActorEntitlementInfo);
     method public static String getId(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getLastSeenInstant(com.appactor.android.models.AppActorCustomerInfo);
-    method public static java.time.Instant? getLatestPurchaseInstant(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getOriginalPurchaseInstant(com.appactor.android.models.AppActorEntitlementInfo);
     method public static String? getProductId(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getPurchaseInstant(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getPurchaseInstant(com.appactor.android.models.AppActorPurchaseInfo);
-    method public static java.time.Instant? getRenewedInstant(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getRequestInstant(com.appactor.android.models.AppActorCustomerInfo);
-    method public static java.time.Instant? getSnapshotInstant(com.appactor.android.models.AppActorCustomerInfo);
-    method public static java.time.Instant? getStartsAtInstant(com.appactor.android.models.AppActorEntitlementInfo);
     method public static com.appactor.android.models.AppActorStore? getStoreOrNull(com.appactor.android.models.AppActorEntitlementInfo);
-    method public static java.time.Instant? getUnsubscribeDetectedInstant(com.appactor.android.models.AppActorEntitlementInfo);
   }
 
   public final class AppActorNonSubscription {
-    ctor public AppActorNonSubscription(String productIdentifier, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional String? purchaseDate, optional String? storeTransactionIdentifier, optional String? originalTransactionIdentifier, optional Boolean? isSandbox, optional Boolean? isConsumable, optional Boolean? isRefund);
+    ctor public AppActorNonSubscription(String productIdentifier, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional java.time.Instant? purchaseDate, optional String? storeTransactionIdentifier, optional String? originalTransactionIdentifier, optional Boolean? isSandbox, optional Boolean? isConsumable, optional Boolean? isRefund);
     method public String component1();
     method public Boolean? component10();
     method public com.appactor.android.models.AppActorStore component2();
     method public String? component3();
     method public String? component4();
-    method public String? component5();
+    method public java.time.Instant? component5();
     method public String? component6();
     method public String? component7();
     method public Boolean? component8();
     method public Boolean? component9();
-    method public com.appactor.android.models.AppActorNonSubscription copy(String productIdentifier, com.appactor.android.models.AppActorStore store, String? basePlanId, String? offerId, String? purchaseDate, String? storeTransactionIdentifier, String? originalTransactionIdentifier, Boolean? isSandbox, Boolean? isConsumable, Boolean? isRefund);
+    method public com.appactor.android.models.AppActorNonSubscription copy(String productIdentifier, com.appactor.android.models.AppActorStore store, String? basePlanId, String? offerId, java.time.Instant? purchaseDate, String? storeTransactionIdentifier, String? originalTransactionIdentifier, Boolean? isSandbox, Boolean? isConsumable, Boolean? isRefund);
     method public String? getBasePlanId();
     method public String? getOfferId();
     method public String? getOriginalTransactionIdentifier();
     method public String getProductIdentifier();
-    method public String? getPurchaseDate();
+    method public java.time.Instant? getPurchaseDate();
     method public com.appactor.android.models.AppActorStore getStore();
     method public String? getStoreTransactionIdentifier();
     method public Boolean? isConsumable();
@@ -917,7 +875,7 @@ package com.appactor.android.models {
     property public final String? offerId;
     property public final String? originalTransactionIdentifier;
     property public final String productIdentifier;
-    property public final String? purchaseDate;
+    property public final java.time.Instant? purchaseDate;
     property public final com.appactor.android.models.AppActorStore store;
     property public final String? storeTransactionIdentifier;
   }
@@ -980,10 +938,9 @@ package com.appactor.android.models {
     method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorOffering> getAll();
     method public java.util.List<com.appactor.android.models.AppActorOffering> getAllOfferings();
     method public com.appactor.android.models.AppActorOffering? getCurrent();
-    method public com.appactor.android.models.AppActorOffering? getOffering(String offeringKey);
     method public java.util.Map<java.lang.String,java.util.List<java.lang.String>> getProductEntitlements();
     method public com.appactor.android.models.AppActorVerificationResult getVerification();
-    method public com.appactor.android.models.AppActorOffering? offering(String id);
+    method public com.appactor.android.models.AppActorOffering? offering(String offeringKey);
     property public final java.util.Map<java.lang.String,com.appactor.android.models.AppActorOffering> all;
     property public final java.util.List<com.appactor.android.models.AppActorOffering> allOfferings;
     property public final com.appactor.android.models.AppActorOffering? current;
@@ -1193,18 +1150,18 @@ package com.appactor.android.models {
   }
 
   public final class AppActorPurchaseInfo {
-    ctor public AppActorPurchaseInfo(com.appactor.android.models.AppActorStore store, String productId, optional String? transactionId, optional String? originalTransactionId, optional String? purchaseDate, optional boolean isSandbox, optional int quantity);
+    ctor public AppActorPurchaseInfo(com.appactor.android.models.AppActorStore store, String productId, optional String? transactionId, optional String? originalTransactionId, optional java.time.Instant? purchaseDate, optional boolean isSandbox, optional int quantity);
     method public com.appactor.android.models.AppActorStore component1();
     method public String component2();
     method public String? component3();
     method public String? component4();
-    method public String? component5();
+    method public java.time.Instant? component5();
     method public boolean component6();
     method public int component7();
-    method public com.appactor.android.models.AppActorPurchaseInfo copy(com.appactor.android.models.AppActorStore store, String productId, String? transactionId, String? originalTransactionId, String? purchaseDate, boolean isSandbox, int quantity);
+    method public com.appactor.android.models.AppActorPurchaseInfo copy(com.appactor.android.models.AppActorStore store, String productId, String? transactionId, String? originalTransactionId, java.time.Instant? purchaseDate, boolean isSandbox, int quantity);
     method public String? getOriginalTransactionId();
     method public String getProductId();
-    method public String? getPurchaseDate();
+    method public java.time.Instant? getPurchaseDate();
     method public int getQuantity();
     method public com.appactor.android.models.AppActorStore getStore();
     method public String? getTransactionId();
@@ -1212,46 +1169,10 @@ package com.appactor.android.models {
     property public final boolean isSandbox;
     property public final String? originalTransactionId;
     property public final String productId;
-    property public final String? purchaseDate;
+    property public final java.time.Instant? purchaseDate;
     property public final int quantity;
     property public final com.appactor.android.models.AppActorStore store;
     property public final String? transactionId;
-  }
-
-  public final class AppActorPurchaseParams {
-    ctor public AppActorPurchaseParams(String productId);
-    ctor public AppActorPurchaseParams(String productId, optional String? storeProductId);
-    ctor public AppActorPurchaseParams(String productId, optional String? storeProductId, optional String? basePlanId);
-    ctor public AppActorPurchaseParams(String productId, optional String? storeProductId, optional String? basePlanId, optional String? offerId);
-    ctor public AppActorPurchaseParams(String productId, optional String? storeProductId, optional String? basePlanId, optional String? offerId, optional String? oldPurchaseToken);
-    ctor public AppActorPurchaseParams(String productId, optional String? storeProductId, optional String? basePlanId, optional String? offerId, optional String? oldPurchaseToken, optional com.appactor.android.models.AppActorSubscriptionReplacementMode? replacementMode);
-    ctor public AppActorPurchaseParams(String productId, optional String? storeProductId, optional String? basePlanId, optional String? offerId, optional String? oldPurchaseToken, optional com.appactor.android.models.AppActorSubscriptionReplacementMode? replacementMode, optional java.util.Map<java.lang.String,? extends java.lang.Object?> metadata);
-    ctor public AppActorPurchaseParams(String productId, optional String? storeProductId, optional String? basePlanId, optional String? offerId, optional String? oldPurchaseToken, optional com.appactor.android.models.AppActorSubscriptionReplacementMode? replacementMode, optional java.util.Map<java.lang.String,? extends java.lang.Object?> metadata, optional com.appactor.android.models.AppActorProductType productType);
-    method public String component1();
-    method public String? component2();
-    method public String? component3();
-    method public String? component4();
-    method public String? component5();
-    method public com.appactor.android.models.AppActorSubscriptionReplacementMode? component6();
-    method public java.util.Map<java.lang.String,java.lang.Object?> component7();
-    method public com.appactor.android.models.AppActorProductType component8();
-    method public com.appactor.android.models.AppActorPurchaseParams copy(String productId, String? storeProductId, String? basePlanId, String? offerId, String? oldPurchaseToken, com.appactor.android.models.AppActorSubscriptionReplacementMode? replacementMode, java.util.Map<java.lang.String,? extends java.lang.Object?> metadata, com.appactor.android.models.AppActorProductType productType);
-    method public String? getBasePlanId();
-    method public java.util.Map<java.lang.String,java.lang.Object?> getMetadata();
-    method public String? getOfferId();
-    method public String? getOldPurchaseToken();
-    method public String getProductId();
-    method public com.appactor.android.models.AppActorProductType getProductType();
-    method public com.appactor.android.models.AppActorSubscriptionReplacementMode? getReplacementMode();
-    method public String? getStoreProductId();
-    property public final String? basePlanId;
-    property public final java.util.Map<java.lang.String,java.lang.Object?> metadata;
-    property public final String? offerId;
-    property public final String? oldPurchaseToken;
-    property public final String productId;
-    property public final com.appactor.android.models.AppActorProductType productType;
-    property public final com.appactor.android.models.AppActorSubscriptionReplacementMode? replacementMode;
-    property public final String? storeProductId;
   }
 
   public sealed interface AppActorPurchaseResult {
@@ -1462,27 +1383,27 @@ package com.appactor.android.models {
   }
 
   public final class AppActorSubscriptionInfo {
-    ctor public AppActorSubscriptionInfo(String subscriptionKey, String productIdentifier, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional boolean isActive, optional String? expiresDate, optional String? purchaseDate, optional String? startsAt, optional com.appactor.android.models.AppActorPeriodType? periodType, optional String? status, optional Boolean? autoRenew, optional Boolean? isSandbox, optional String? gracePeriodExpiresAt, optional String? unsubscribeDetectedAt, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional String? renewedAt, optional String? originalTransactionId, optional String? latestTransactionId, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
-    method public com.appactor.android.models.AppActorSubscriptionInfo copy(optional String subscriptionKey, optional String productIdentifier, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional boolean isActive, optional String? expiresDate, optional String? purchaseDate, optional String? startsAt, optional com.appactor.android.models.AppActorPeriodType? periodType, optional String? status, optional Boolean? autoRenew, optional Boolean? isSandbox, optional String? gracePeriodExpiresAt, optional String? unsubscribeDetectedAt, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional String? renewedAt, optional String? originalTransactionId, optional String? latestTransactionId, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
+    ctor public AppActorSubscriptionInfo(String subscriptionKey, String productIdentifier, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional boolean isActive, optional java.time.Instant? expiresDate, optional java.time.Instant? purchaseDate, optional java.time.Instant? startsAt, optional com.appactor.android.models.AppActorPeriodType? periodType, optional String? status, optional Boolean? autoRenew, optional Boolean? isSandbox, optional java.time.Instant? gracePeriodExpiresAt, optional java.time.Instant? unsubscribeDetectedAt, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional java.time.Instant? renewedAt, optional String? originalTransactionId, optional String? latestTransactionId, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
+    method public com.appactor.android.models.AppActorSubscriptionInfo copy(optional String subscriptionKey, optional String productIdentifier, optional com.appactor.android.models.AppActorStore store, optional String? basePlanId, optional String? offerId, optional boolean isActive, optional java.time.Instant? expiresDate, optional java.time.Instant? purchaseDate, optional java.time.Instant? startsAt, optional com.appactor.android.models.AppActorPeriodType? periodType, optional String? status, optional Boolean? autoRenew, optional Boolean? isSandbox, optional java.time.Instant? gracePeriodExpiresAt, optional java.time.Instant? unsubscribeDetectedAt, optional com.appactor.android.models.AppActorCancellationReason? cancellationReason, optional java.time.Instant? renewedAt, optional String? originalTransactionId, optional String? latestTransactionId, optional String? activePromotionalOfferType, optional String? activePromotionalOfferId);
     method public String? getActivePromotionalOfferId();
     method public String? getActivePromotionalOfferType();
     method public Boolean? getAutoRenew();
     method public String? getBasePlanId();
     method public com.appactor.android.models.AppActorCancellationReason? getCancellationReason();
-    method public String? getExpiresDate();
-    method public String? getGracePeriodExpiresAt();
+    method public java.time.Instant? getExpiresDate();
+    method public java.time.Instant? getGracePeriodExpiresAt();
     method public String? getLatestTransactionId();
     method public String? getOfferId();
     method public String? getOriginalTransactionId();
     method public com.appactor.android.models.AppActorPeriodType? getPeriodType();
     method public String getProductIdentifier();
-    method public String? getPurchaseDate();
-    method public String? getRenewedAt();
-    method public String? getStartsAt();
+    method public java.time.Instant? getPurchaseDate();
+    method public java.time.Instant? getRenewedAt();
+    method public java.time.Instant? getStartsAt();
     method public String? getStatus();
     method public com.appactor.android.models.AppActorStore getStore();
     method public String getSubscriptionKey();
-    method public String? getUnsubscribeDetectedAt();
+    method public java.time.Instant? getUnsubscribeDetectedAt();
     method public boolean getWillRenew();
     method public boolean isActive();
     method public boolean isInGracePeriod();
@@ -1493,8 +1414,8 @@ package com.appactor.android.models {
     property public final Boolean? autoRenew;
     property public final String? basePlanId;
     property public final com.appactor.android.models.AppActorCancellationReason? cancellationReason;
-    property public final String? expiresDate;
-    property public final String? gracePeriodExpiresAt;
+    property public final java.time.Instant? expiresDate;
+    property public final java.time.Instant? gracePeriodExpiresAt;
     property public final boolean isActive;
     property public final boolean isInGracePeriod;
     property public final Boolean? isSandbox;
@@ -1504,13 +1425,13 @@ package com.appactor.android.models {
     property public final String? originalTransactionId;
     property public final com.appactor.android.models.AppActorPeriodType? periodType;
     property public final String productIdentifier;
-    property public final String? purchaseDate;
-    property public final String? renewedAt;
-    property public final String? startsAt;
+    property public final java.time.Instant? purchaseDate;
+    property public final java.time.Instant? renewedAt;
+    property public final java.time.Instant? startsAt;
     property public final String? status;
     property public final com.appactor.android.models.AppActorStore store;
     property public final String subscriptionKey;
-    property public final String? unsubscribeDetectedAt;
+    property public final java.time.Instant? unsubscribeDetectedAt;
     property public final boolean willRenew;
   }
 
@@ -1560,10 +1481,6 @@ package com.appactor.android.models {
 
   public static final class AppActorSubscriptionStatus.Companion {
     method public com.appactor.android.models.AppActorSubscriptionStatus fromWireValue(String? value);
-  }
-
-  public fun interface AppActorSuccessCallback<T> {
-    method public void onSuccess(T value);
   }
 
   public final class AppActorTokenBalance {

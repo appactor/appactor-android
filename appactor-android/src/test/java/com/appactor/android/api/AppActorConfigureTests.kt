@@ -91,7 +91,7 @@ class AppActorConfigureTests {
         )
 
         assertEquals(mainOffering, offerings.offering("off_main_android"))
-        assertEquals(mainOffering, offerings.getOffering("main"))
+        assertEquals(mainOffering, offerings.offering("main"))
     }
 
     @Test

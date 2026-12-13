@@ -1,6 +1,7 @@
 package com.appactor.android.models
 
 import com.appactor.android.internal.AppActorClock
+import java.time.Instant
 
 public class AppActorEntitlementInfo(
     public val identifier: String,
@@ -17,15 +18,15 @@ public class AppActorEntitlementInfo(
     public val offerId: String? = null,
     public val isSandbox: Boolean? = null,
     public val cancellationReason: AppActorCancellationReason? = null,
-    public val purchaseDate: String? = null,
-    public val startsAt: String? = null,
-    public val latestPurchaseDate: String? = null,
-    public val originalPurchaseDate: String? = null,
-    public val expirationDate: String? = null,
-    public val gracePeriodExpiresAt: String? = null,
-    public val billingIssueDetectedAt: String? = null,
-    public val unsubscribeDetectedAt: String? = null,
-    public val renewedAt: String? = null,
+    public val purchaseDate: Instant? = null,
+    public val startsAt: Instant? = null,
+    public val latestPurchaseDate: Instant? = null,
+    public val originalPurchaseDate: Instant? = null,
+    public val expirationDate: Instant? = null,
+    public val gracePeriodExpiresAt: Instant? = null,
+    public val billingIssueDetectedAt: Instant? = null,
+    public val unsubscribeDetectedAt: Instant? = null,
+    public val renewedAt: Instant? = null,
     public val activePromotionalOfferType: String? = null,
     public val activePromotionalOfferId: String? = null,
 ) {
@@ -54,15 +55,15 @@ public class AppActorEntitlementInfo(
         offerId: String? = this.offerId,
         isSandbox: Boolean? = this.isSandbox,
         cancellationReason: AppActorCancellationReason? = this.cancellationReason,
-        purchaseDate: String? = this.purchaseDate,
-        startsAt: String? = this.startsAt,
-        latestPurchaseDate: String? = this.latestPurchaseDate,
-        originalPurchaseDate: String? = this.originalPurchaseDate,
-        expirationDate: String? = this.expirationDate,
-        gracePeriodExpiresAt: String? = this.gracePeriodExpiresAt,
-        billingIssueDetectedAt: String? = this.billingIssueDetectedAt,
-        unsubscribeDetectedAt: String? = this.unsubscribeDetectedAt,
-        renewedAt: String? = this.renewedAt,
+        purchaseDate: Instant? = this.purchaseDate,
+        startsAt: Instant? = this.startsAt,
+        latestPurchaseDate: Instant? = this.latestPurchaseDate,
+        originalPurchaseDate: Instant? = this.originalPurchaseDate,
+        expirationDate: Instant? = this.expirationDate,
+        gracePeriodExpiresAt: Instant? = this.gracePeriodExpiresAt,
+        billingIssueDetectedAt: Instant? = this.billingIssueDetectedAt,
+        unsubscribeDetectedAt: Instant? = this.unsubscribeDetectedAt,
+        renewedAt: Instant? = this.renewedAt,
         activePromotionalOfferType: String? = this.activePromotionalOfferType,
         activePromotionalOfferId: String? = this.activePromotionalOfferId,
     ): AppActorEntitlementInfo = AppActorEntitlementInfo(

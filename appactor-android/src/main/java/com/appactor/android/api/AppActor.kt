@@ -29,7 +29,6 @@ import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.android.models.AppActorAttributesValidation
 import com.appactor.android.models.AppActorAttribution
-import com.appactor.android.models.AppActorCompletionCallback
 import com.appactor.android.models.AppActorConfigValue
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
@@ -39,7 +38,6 @@ import com.appactor.android.models.AppActorEntitlementInfo
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorExperiment
 import com.appactor.android.models.AppActorExperimentAssignment
-import com.appactor.android.models.AppActorErrorCallback
 import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
@@ -47,27 +45,21 @@ import com.appactor.android.models.AppActorOptions
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorSubscriptionReplacementMode
 import com.appactor.android.models.AppActorPlatformInfo
-import com.appactor.android.models.AppActorPurchaseParams
 import com.appactor.android.models.AppActorPurchaseResult
 import com.appactor.android.models.AppActorReceiptPipelineEvent
 import com.appactor.android.internal.AppActorSDK
 import com.appactor.android.models.AppActorRemoteConfigs
 import com.appactor.android.models.AppActorVerificationResult
-import com.appactor.android.models.AppActorSuccessCallback
 import com.appactor.android.models.toLegacyOptions
-import com.appactor.android.models.toAppActorPackage
 import com.appactor.android.models.AppActorStoreCapability
 import com.appactor.android.models.AppActorStorefront
 import com.appactor.android.models.AppActorValidation
 import com.appactor.android.pipeline.AppActorPurchaseUpdateProcessingResult
 import com.appactor.android.storage.isAnonymousAppUserId
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
@@ -78,6 +70,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.File
+import java.io.InputStream
+import java.util.Date
 
 public object AppActor {
     public val shared: AppActor
@@ -93,7 +88,6 @@ public object AppActor {
     // The app's bundled fallback offerings, for the whole process as on iOS: every runtime gets
     // it when installed, so it outlives reset(). Under the lock installRuntime takes.
     private var fallbackOfferingsDTO: AppActorOfferingsEnvelopeDTO? = null
-    private var callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     // One flow for the whole process, as iOS publishes customerInfo, so a collector taken before
     // configure() or held across a reset() keeps receiving.
     private val customerInfoStateFlow = MutableStateFlow(AppActorCustomerInfo.empty)
@@ -422,8 +416,7 @@ public object AppActor {
         }
     }
 
-    // Runs non-cancellably: the wipe must finish even when the caller is cancelled, which
-    // includes an AppActorBridge.reset() running in the callbackScope cancelled below.
+    // The wipe must finish even when the caller is cancelled.
     public suspend fun reset(): Unit = withContext(NonCancellable) {
         val wipe = CompletableDeferred<Unit>()
         var earlierWipe: CompletableDeferred<Unit>? = null
@@ -458,8 +451,6 @@ public object AppActor {
             currentRuntime.paymentProcessor.onDeferredPurchaseResolved = null
             currentRuntime.paymentProcessor.shutdown()
             currentRuntime.scope.cancel()
-            callbackScope.cancel()
-            callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             currentRuntime.storeAdapter.shutdown()
             currentRuntime.scope.coroutineContext[Job]?.join()
             currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
@@ -592,7 +583,7 @@ public object AppActor {
         return info
     }
 
-    public suspend fun logOut(): Boolean {
+    public suspend fun logOut() {
         cancelStartupBeforeTransition()
         val (callbacks, profileContextTarget) = transitionMutex.withLock {
             bumpIdentityEpochLocked()
@@ -645,7 +636,6 @@ public object AppActor {
             runtimeState = profileContextTarget.first,
             appUserId = profileContextTarget.second,
         )
-        return true
     }
 
     public suspend fun offerings(): AppActorOfferings {
@@ -673,11 +663,11 @@ public object AppActor {
      * [AppActorOffering.offeringKey], or `null` if the app has no such offering.
      *
      * ```kotlin
-     * AppActor.shared.getOffering("onboarding")?.annual?.let { AppActor.shared.purchase(activity, it) }
+     * AppActor.shared.offering("onboarding")?.annual?.let { AppActor.shared.purchase(activity, it) }
      * ```
      */
-    public suspend fun getOffering(offeringKey: String): AppActorOffering? =
-        offerings().getOffering(offeringKey)
+    public suspend fun offering(offeringKey: String): AppActorOffering? =
+        offerings().offering(offeringKey)
 
     /**
      * Sets bundled JSON as fallback offerings for first-launch offline scenarios: a saved
@@ -688,8 +678,21 @@ public object AppActor {
      * Can be called before or after [configure]. The fallback stays set across [reset].
      */
     public fun setFallbackOfferings(jsonData: ByteArray) {
+        loadFallbackOfferings { jsonData }
+    }
+
+    /** Reads from the current position. The caller owns and closes the stream. */
+    public fun setFallbackOfferings(inputStream: InputStream) {
+        loadFallbackOfferings { inputStream.readBytes() }
+    }
+
+    public fun setFallbackOfferings(file: File) {
+        loadFallbackOfferings { file.readBytes() }
+    }
+
+    private inline fun loadFallbackOfferings(read: () -> ByteArray) {
         val dto = try {
-            decodeFallbackOfferings(jsonData.decodeToString())
+            decodeFallbackOfferings(read().decodeToString())
         } catch (error: Exception) {
             throw AppActorError.Decoding(error.message ?: "Invalid fallback offerings JSON", error)
         }
@@ -937,6 +940,40 @@ public object AppActor {
     /**
      * Sends acquisition attribution on the attribution endpoint.
      */
+    public suspend fun updateAttribution(
+        provider: String,
+        network: String? = null,
+        campaign: String? = null,
+        adGroup: String? = null,
+        ad: String? = null,
+        creative: String? = null,
+        keyword: String? = null,
+        source: String? = null,
+        medium: String? = null,
+        clickId: String? = null,
+        identifiers: Map<String, String> = emptyMap(),
+        metadata: Map<String, AppActorAttributeValue> = emptyMap(),
+        observedAt: Date? = null,
+    ) {
+        updateAttribution(
+            AppActorAttribution(
+                provider = provider,
+                network = network,
+                campaign = campaign,
+                adGroup = adGroup,
+                ad = ad,
+                creative = creative,
+                keyword = keyword,
+                source = source,
+                medium = medium,
+                clickId = clickId,
+                identifiers = identifiers,
+                metadata = metadata,
+                observedAt = observedAt,
+            )
+        )
+    }
+
     public suspend fun updateAttribution(attribution: AppActorAttribution) {
         executeWrite { snapshot ->
             snapshot.runtime.attributesManager.updateAttribution(
@@ -993,12 +1030,6 @@ public object AppActor {
         }
     }
 
-    /**
-     * Alias for [experiment]. Resolves the user's standing in an experiment.
-     */
-    public suspend fun getExperiment(experimentKey: String): AppActorExperiment =
-        experiment(experimentKey)
-
     public suspend fun getStorefront(): AppActorStorefront? {
         val currentRuntime = currentRuntimeSnapshot() ?: return null
         awaitStartupIfNeeded(currentRuntime)
@@ -1050,29 +1081,6 @@ public object AppActor {
         return result
     }
 
-    @Deprecated(
-        message = "Prefer AppActor.purchase(activity, appActorPackage). " +
-            "AppActorPurchaseParams is only for explicit direct Play Store targets.",
-    )
-    public suspend fun purchase(
-        activity: Activity,
-        params: AppActorPurchaseParams,
-        placement: String? = null,
-    ): AppActorPurchaseResult {
-        val activityRef = java.lang.ref.WeakReference(activity)
-        val snapshot = captureOperationSnapshot(resolveAppUserId = true)
-        val targetActivity = activityRef.get()
-            ?: throw AppActorError.PurchaseFailed("Activity is no longer available to start purchase.")
-        val result = snapshot.runtime.paymentProcessor.purchase(
-            activity = targetActivity,
-            params = params,
-            appUserIdOverride = snapshot.appUserId,
-            placement = placement,
-        )
-        handlePurchaseResult(snapshot, result)
-        return result
-    }
-
     public suspend fun restorePurchases(): AppActorCustomerInfo =
         executeStoreSync { snapshot ->
             val info = snapshot.runtime.paymentProcessor.restorePurchases(
@@ -1084,6 +1092,7 @@ public object AppActor {
             info
         }
 
+    /** Recovery hook for plugin bridges. Drains queued receipts before refreshing the customer. */
     public suspend fun drainReceiptQueueAndRefreshCustomer(): AppActorCustomerInfo =
         executeGuardedRead(resolveAppUserId = true) { snapshot ->
             snapshot.runtime.paymentProcessor.drainAll()
@@ -1667,50 +1676,6 @@ public object AppActor {
                 runtime = currentRuntime.copy(
                     lastRemoteConfigSource = source ?: currentRuntime.lastRemoteConfigSource,
                 )
-            }
-        }
-    }
-
-    internal fun launchAsync(
-        operation: suspend () -> Unit,
-        onComplete: AppActorCompletionCallback? = null,
-        onError: AppActorErrorCallback? = null,
-    ) {
-        callbackScope.launch {
-            runCatching {
-                operation()
-            }.onSuccess {
-                deliverOnMain {
-                    onComplete?.onComplete()
-                }
-            }.onFailure { throwable ->
-                throwIfCancellation(throwable)
-                val error = throwable.toPublicAppActorError()
-                deliverOnMain {
-                    onError?.onError(error)
-                }
-            }
-        }
-    }
-
-    internal fun <T> launchAsync(
-        operation: suspend () -> T,
-        onSuccess: AppActorSuccessCallback<T>? = null,
-        onError: AppActorErrorCallback? = null,
-    ) {
-        callbackScope.launch {
-            runCatching {
-                operation()
-            }.onSuccess { result ->
-                deliverOnMain {
-                    onSuccess?.onSuccess(result)
-                }
-            }.onFailure { throwable ->
-                throwIfCancellation(throwable)
-                val error = throwable.toPublicAppActorError()
-                deliverOnMain {
-                    onError?.onError(error)
-                }
             }
         }
     }

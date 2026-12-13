@@ -385,7 +385,7 @@ class AppActorStartupTests {
     fun `fallback offerings set after configure are still served after reset`() = runBlocking {
         offlineOfferingsBackend().use { backend ->
             backend.configure("user_fallback_a")
-            AppActor.setFallbackOfferings(startupOfferingsFixture().toByteArray())
+            startupOfferingsFixture().byteInputStream().use { AppActor.setFallbackOfferings(it) }
             AppActor.reset()
             backend.configure("user_fallback_b")
 
@@ -398,13 +398,29 @@ class AppActorStartupTests {
         // The endpoint body's data object, the shape iOS took first: one file serves both platforms.
         val dataObject = AppActorBackendJson.instance.parseToJsonElement(startupOfferingsFixture())
             .jsonObject.getValue("data")
-        AppActor.setFallbackOfferings(dataObject.toString().toByteArray())
+        val file = java.io.File.createTempFile("offerings", ".json")
+        try {
+            file.writeText(dataObject.toString())
+            AppActor.setFallbackOfferings(file)
+        } finally {
+            file.delete()
+        }
 
         offlineOfferingsBackend().use { backend ->
             backend.configure("user_fallback_data")
 
             assertEquals("off_main_android", AppActor.offerings().current?.id)
         }
+    }
+
+    @Test
+    fun `fallback read and decode failures use the same error`() {
+        val missing = java.io.File.createTempFile("missing", ".json")
+        assertTrue(missing.delete())
+        val readFailure = runCatching { AppActor.setFallbackOfferings(missing) }.exceptionOrNull()
+        assertTrue(readFailure is AppActorError.Decoding)
+        val decodeFailure = runCatching { AppActor.setFallbackOfferings("{}".byteInputStream()) }.exceptionOrNull()
+        assertTrue(decodeFailure is AppActorError.Decoding)
     }
 
     @Test

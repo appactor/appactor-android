@@ -59,8 +59,8 @@ fun CustomerTab(
                     valueColor = if (customerInfo.hasActiveEntitlement("premium")) ExamplePalette.Success else ExamplePalette.Error,
                 )
                 ToolingValue(label = "Request ID", value = customerInfo.requestId ?: "-", monospaced = true)
-                customerInfo.firstSeen?.let { ToolingValue(label = "First Seen", value = it) }
-                customerInfo.lastSeen?.let { ToolingValue(label = "Last Seen", value = it) }
+                customerInfo.firstSeen?.let { ToolingValue(label = "First Seen", value = it.toString()) }
+                customerInfo.lastSeen?.let { ToolingValue(label = "Last Seen", value = it.toString()) }
                 customerInfo.tokenBalance?.let { tokenBalance ->
                     ToolingValue(label = "Total Tokens", value = tokenBalance.total.toString())
                     ToolingValue(label = "Renewable", value = tokenBalance.renewable.toString())

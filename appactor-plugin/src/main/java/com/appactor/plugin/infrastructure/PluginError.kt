@@ -59,7 +59,6 @@ internal fun AppActorError.toPluginError(): PluginError {
         is AppActorError.NotConfigured -> PluginError.SDK_NOT_CONFIGURED
         is AppActorError.AlreadyConfigured -> PluginError.SDK_ALREADY_CONFIGURED
         is AppActorError.InvalidConfiguration -> PluginError.SDK_VALIDATION
-        is AppActorError.NotImplementedYet -> PluginError.SDK_NOT_AVAILABLE
         is AppActorError.Network -> PluginError.SDK_NETWORK
         is AppActorError.Decoding -> PluginError.SDK_DECODING
         is AppActorError.Server -> PluginError.SDK_SERVER

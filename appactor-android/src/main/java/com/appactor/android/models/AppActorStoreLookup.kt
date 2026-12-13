@@ -10,7 +10,3 @@ internal fun appActorStoreLookupProductId(
 internal fun AppActorPackage.storeLookupProductId(): String {
     return appActorStoreLookupProductId(productId = productId, storeProductId = storeProductId)
 }
-
-internal fun AppActorPurchaseParams.storeLookupProductId(): String {
-    return appActorStoreLookupProductId(productId = productId, storeProductId = storeProductId)
-}

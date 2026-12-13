@@ -135,8 +135,8 @@ class AppActorIdentityTransitionTests {
             }
             assertTrue(firstRemoteConfigSeen.await(5, TimeUnit.SECONDS))
 
-            val logoutAck = async(Dispatchers.Default) { AppActor.logOut() }
-            assertTrue(logoutAck.await())
+            val logout = async(Dispatchers.Default) { AppActor.logOut() }
+            logout.await()
 
             releaseFirstRemoteConfig.countDown()
             val configs = remoteConfigsDeferred.await()
@@ -169,7 +169,7 @@ class AppActorIdentityTransitionTests {
                 .putString("appactor_billing_server_user_id", "legacy_server_user_123")
                 .commit()
 
-            assertTrue(AppActor.logOut())
+            AppActor.logOut()
             assertNull(preferences.getString("appactor_billing_server_user_id", null))
             assertTrue(AppActor.appUserId?.startsWith("appactor-anon-") == true)
         }
@@ -251,7 +251,7 @@ class AppActorIdentityTransitionTests {
                 )
             )
 
-            assertTrue(withTimeout(5_000L) { AppActor.logOut() })
+            withTimeout(5_000L) { AppActor.logOut() }
             val newAppUserId = AppActor.appUserId.orEmpty()
 
             assertTrue(newAppUserId.startsWith("appactor-anon-"))
@@ -582,7 +582,7 @@ class AppActorIdentityTransitionTests {
     @Test
     fun `logout is not blocked by an attribute write that keeps failing`() = runBlocking {
         withUserAWhoseAttributeWritesFail {
-            assertTrue(withTimeout(5_000L) { AppActor.logOut() })
+            withTimeout(5_000L) { AppActor.logOut() }
 
             assertTrue(AppActor.appUserId != "user_a")
         }
@@ -1031,7 +1031,7 @@ class AppActorIdentityTransitionTests {
                 AppActor.shared.updateAttribution(AppActorAttribution(provider = "custom", campaign = "winter"))
             }
             assertEquals("winter", AppActorSharedPrefsAttributeQueueStore(context).load("user_b")?.attribution?.campaign)
-            assertTrue(AppActor.shared.logOut())
+            AppActor.shared.logOut()
             val anonId = AppActor.shared.appUserId.orEmpty()
             assertTrue(anonId.startsWith("appactor-anon-"))
 
@@ -1166,7 +1166,7 @@ class AppActorIdentityTransitionTests {
             )
 
             // 4. logOut clears customer_42's sticky token; new anonymous user starts clean.
-            assertTrue(AppActor.shared.logOut())
+            AppActor.shared.logOut()
             val postLogoutAnonId = AppActor.shared.appUserId.orEmpty()
             assertTrue(postLogoutAnonId.startsWith("appactor-anon-"))
             evaluateStickyByUser.clear()

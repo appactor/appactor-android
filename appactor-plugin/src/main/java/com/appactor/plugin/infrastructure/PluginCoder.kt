@@ -11,7 +11,6 @@ internal object PluginCoder {
 
     fun parseLogLevel(wire: String): AppActorLogLevel? {
         val normalized = wire.replaceFirstChar { it.uppercase() }
-        if (normalized == "Verbose") return AppActorLogLevel.Debug
         return runCatching { AppActorLogLevel.valueOf(normalized) }.getOrNull()
     }
 }

@@ -39,9 +39,40 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.time.Instant
 import java.util.Date
 
 class PluginRequestRouterTests {
+
+    @Test
+    fun `verbose wire level is distinct from debug`() {
+        assertEquals(AppActorLogLevel.Verbose, PluginCoder.parseLogLevel("verbose"))
+    }
+
+    @Test
+    fun `customer dates remain ISO strings on the wire`() {
+        val instant = Instant.parse("2026-03-14T12:00:00.123Z")
+        val model = AppActorCustomerInfo(snapshotDate = instant, firstSeen = Instant.EPOCH)
+        val json = PluginCoder.json.encodeToString(CustomerInfoSurrogate.serializer(), CustomerInfoSurrogate(model))
+        val payload = PluginCoder.json.parseToJsonElement(json).jsonObject
+        assertEquals(instant.toString(), payload.getValue("snapshot_date").jsonPrimitive.content)
+        assertEquals("1970-01-01T00:00:00.000Z", payload.getValue("first_seen").jsonPrimitive.content)
+        assertEquals(JsonNull, payload["last_seen"])
+    }
+
+    @Test
+    fun `logout still returns a boolean acknowledgement`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.logOut() } returns Unit
+            val result = PluginRequestRouter.route("log_out", "{}")
+            assertTrue(result is PluginResult.Success)
+            assertEquals("""{"success":{"value":true}}""", (result as PluginResult.Success).jsonString)
+            coVerify(exactly = 1) { AppActor.logOut() }
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
 
     @Before
     fun setUp() {
@@ -563,7 +594,7 @@ class PluginRequestRouterTests {
     fun `update attribution request forwards native attribution model`() = runBlocking {
         mockkObject(AppActor)
         try {
-            coEvery { AppActor.updateAttribution(any()) } returns Unit
+            coEvery { AppActor.updateAttribution(any<AppActorAttribution>()) } returns Unit
 
             val result = PluginRequestRouter.route(
                 "update_attribution",
@@ -602,7 +633,7 @@ class PluginRequestRouterTests {
     fun `update attribution request accepts nested attribution payload`() = runBlocking {
         mockkObject(AppActor)
         try {
-            coEvery { AppActor.updateAttribution(any()) } returns Unit
+            coEvery { AppActor.updateAttribution(any<AppActorAttribution>()) } returns Unit
 
             val result = PluginRequestRouter.route(
                 "update_attribution",

@@ -210,9 +210,9 @@ class ExampleAppState(
     }
 
     suspend fun logOut() {
-        val acknowledged = AppActor.shared.logOut()
+        AppActor.shared.logOut()
         publishCustomer(AppActor.shared.customerInfo, "logOut")
-        log("logout acknowledged -> $acknowledged", ExampleLogTone.Info)
+        log("Logged out", ExampleLogTone.Info)
     }
 
     suspend fun restore() {

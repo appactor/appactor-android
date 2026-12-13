@@ -3,6 +3,14 @@ package com.appactor.plugin.encoding
 import com.appactor.android.models.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.time.Instant
+import java.time.format.DateTimeFormatterBuilder
+
+private val millisecondTimestamp = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
+
+// Keep the original UTC millisecond format for store purchases, without truncating finer server dates.
+internal fun Instant.toWireDate(): String =
+    if (nano % 1_000_000 == 0) millisecondTimestamp.format(this) else toString()
 
 @Serializable
 internal data class CustomerInfoSurrogate(
@@ -29,12 +37,12 @@ internal data class CustomerInfoSurrogate(
         nonSubscriptions = from.nonSubscriptions.mapValues { (_, list) -> list.map { NonSubscriptionSurrogate(it) } },
         consumableBalances = from.consumableBalances,
         tokenBalance = from.tokenBalance?.let { TokenBalanceSurrogate(it) },
-        snapshotDate = from.snapshotDate,
+        snapshotDate = from.snapshotDate?.toWireDate(),
         appUserId = from.appUserId,
         requestId = from.requestId,
-        requestDate = from.requestDate,
-        firstSeen = from.firstSeen,
-        lastSeen = from.lastSeen,
+        requestDate = from.requestDate?.toWireDate(),
+        firstSeen = from.firstSeen?.toWireDate(),
+        lastSeen = from.lastSeen?.toWireDate(),
         managementUrl = from.managementUrl,
         isComputedOffline = from.isComputedOffline,
         productEntitlements = from.productEntitlements,
@@ -86,15 +94,15 @@ internal data class EntitlementInfoSurrogate(
         offerId = from.offerId,
         isSandbox = from.isSandbox,
         cancellationReason = from.cancellationReason?.wireValue,
-        purchaseDate = from.purchaseDate,
-        startsAt = from.startsAt,
-        latestPurchaseDate = from.latestPurchaseDate,
-        originalPurchaseDate = from.originalPurchaseDate,
-        expirationDate = from.expirationDate,
-        gracePeriodExpiresAt = from.gracePeriodExpiresAt,
-        billingIssueDetectedAt = from.billingIssueDetectedAt,
-        unsubscribeDetectedAt = from.unsubscribeDetectedAt,
-        renewedAt = from.renewedAt,
+        purchaseDate = from.purchaseDate?.toWireDate(),
+        startsAt = from.startsAt?.toWireDate(),
+        latestPurchaseDate = from.latestPurchaseDate?.toWireDate(),
+        originalPurchaseDate = from.originalPurchaseDate?.toWireDate(),
+        expirationDate = from.expirationDate?.toWireDate(),
+        gracePeriodExpiresAt = from.gracePeriodExpiresAt?.toWireDate(),
+        billingIssueDetectedAt = from.billingIssueDetectedAt?.toWireDate(),
+        unsubscribeDetectedAt = from.unsubscribeDetectedAt?.toWireDate(),
+        renewedAt = from.renewedAt?.toWireDate(),
         activePromotionalOfferType = from.activePromotionalOfferType,
         activePromotionalOfferId = from.activePromotionalOfferId,
     )
@@ -131,17 +139,17 @@ internal data class SubscriptionInfoSurrogate(
         basePlanId = from.basePlanId,
         offerId = from.offerId,
         isActive = from.isActive,
-        expiresDate = from.expiresDate,
-        purchaseDate = from.purchaseDate,
-        startsAt = from.startsAt,
+        expiresDate = from.expiresDate?.toWireDate(),
+        purchaseDate = from.purchaseDate?.toWireDate(),
+        startsAt = from.startsAt?.toWireDate(),
         periodType = from.periodType?.wireValue,
         status = from.status,
         autoRenew = from.autoRenew,
         isSandbox = from.isSandbox,
-        gracePeriodExpiresAt = from.gracePeriodExpiresAt,
-        unsubscribeDetectedAt = from.unsubscribeDetectedAt,
+        gracePeriodExpiresAt = from.gracePeriodExpiresAt?.toWireDate(),
+        unsubscribeDetectedAt = from.unsubscribeDetectedAt?.toWireDate(),
         cancellationReason = from.cancellationReason?.wireValue,
-        renewedAt = from.renewedAt,
+        renewedAt = from.renewedAt?.toWireDate(),
         originalTransactionId = from.originalTransactionId,
         latestTransactionId = from.latestTransactionId,
         activePromotionalOfferType = from.activePromotionalOfferType,
@@ -168,7 +176,7 @@ internal data class NonSubscriptionSurrogate(
         basePlanId = from.basePlanId,
         offerId = from.offerId,
         originalTransactionIdentifier = from.originalTransactionIdentifier,
-        purchaseDate = from.purchaseDate,
+        purchaseDate = from.purchaseDate?.toWireDate(),
         storeTransactionIdentifier = from.storeTransactionIdentifier,
         isSandbox = from.isSandbox,
         isConsumable = from.isConsumable,
