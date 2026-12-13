@@ -32,7 +32,7 @@ internal class PurchasePackageRequest private constructor(
             ?: return PluginResult.Error(PluginError(PluginError.SDK_VALIDATION, "Offerings not loaded. Call get_offerings first."))
 
         val pkg = if (offeringId != null) {
-            offerings.getOffering(offeringId)?.packages?.firstOrNull { it.id == packageId }
+            offerings.offering(offeringId)?.packages?.firstOrNull { it.id == packageId }
         } else {
             offerings.all.values.flatMap { it.packages }.firstOrNull { it.id == packageId }
         }

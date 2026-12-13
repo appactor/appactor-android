@@ -1,5 +1,6 @@
 package com.appactor.android.v3
 
+import java.time.Instant
 import android.app.Activity
 import android.app.job.JobScheduler
 import android.content.Context
@@ -127,12 +128,12 @@ class AppActorV3SecurityAndSyncTests {
         val pastEntitlement = AppActorEntitlementInfo(
             identifier = "premium",
             isActive = true,
-            expirationDate = "2026-01-01T00:00:00Z",
+            expirationDate = Instant.parse("2026-01-01T00:00:00Z"),
         )
         val futureEntitlement = AppActorEntitlementInfo(
             identifier = "pro",
             isActive = true,
-            expirationDate = "2099-01-01T00:00:00Z",
+            expirationDate = Instant.parse("2099-01-01T00:00:00Z"),
         )
         val lifetimeEntitlement = AppActorEntitlementInfo(
             identifier = "lifetime",
@@ -143,7 +144,7 @@ class AppActorV3SecurityAndSyncTests {
             subscriptionKey = "sub_expired",
             productIdentifier = "com.appactor.pro.monthly",
             isActive = true,
-            expiresDate = "2026-01-01T00:00:00Z",
+            expiresDate = Instant.parse("2026-01-01T00:00:00Z"),
         )
         val info = AppActorCustomerInfo(
             entitlements = mapOf(
@@ -241,6 +242,23 @@ class AppActorV3SecurityAndSyncTests {
             assertEquals("include", recorded.getHeader("X-AppActor-Signature-Status"))
         }
         assertTrue(AppActorError.SignatureTimestampOutOfRange("skewed").isTransient)
+    }
+
+    @Test
+    fun `verbose is below debug and is forwarded when enabled`() {
+        val levels = mutableListOf<String>()
+        val previous = AppActorLogger.logHandler
+        try {
+            AppActorLogger.logHandler = { level, _, _, _ -> levels += level }
+            AppActorLogger.setLevel(AppActorLogLevel.Debug)
+            AppActorLogger.log(AppActorLogLevel.Verbose, "filtered")
+            AppActorLogger.setLevel(AppActorLogLevel.Verbose)
+            AppActorLogger.log(AppActorLogLevel.Verbose, "visible")
+            AppActorLogger.debug("debug")
+            assertEquals(listOf("verbose", "debug"), levels)
+        } finally {
+            AppActorLogger.logHandler = previous
+        }
     }
 
     @Test

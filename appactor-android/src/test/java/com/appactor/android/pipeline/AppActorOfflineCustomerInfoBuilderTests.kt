@@ -56,7 +56,7 @@ class AppActorOfflineCustomerInfoBuilderTests {
     fun `an offline entitlement dates its first and latest purchase to the purchase`() {
         val entitlement = buildOfflineInfo().entitlements.getValue("no_ads")
 
-        assertEquals(purchase.purchaseDateString(), entitlement.originalPurchaseDate)
-        assertEquals(purchase.purchaseDateString(), entitlement.latestPurchaseDate)
+        assertEquals(purchase.purchaseInstant(), entitlement.originalPurchaseDate)
+        assertEquals(purchase.purchaseInstant(), entitlement.latestPurchaseDate)
     }
 }

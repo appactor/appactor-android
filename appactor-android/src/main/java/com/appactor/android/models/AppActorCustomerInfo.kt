@@ -1,17 +1,19 @@
 package com.appactor.android.models
 
+import java.time.Instant
+
 public data class AppActorCustomerInfo(
     val entitlements: Map<String, AppActorEntitlementInfo> = emptyMap(),
     val subscriptions: Map<String, AppActorSubscriptionInfo> = emptyMap(),
     val nonSubscriptions: Map<String, List<AppActorNonSubscription>> = emptyMap(),
     val consumableBalances: Map<String, Int>? = null,
     val tokenBalance: AppActorTokenBalance? = null,
-    val snapshotDate: String? = null,
+    val snapshotDate: Instant? = null,
     val appUserId: String? = null,
     val requestId: String? = null,
-    val requestDate: String? = null,
-    val firstSeen: String? = null,
-    val lastSeen: String? = null,
+    val requestDate: Instant? = null,
+    val firstSeen: Instant? = null,
+    val lastSeen: Instant? = null,
     val managementUrl: String? = null,
     val isComputedOffline: Boolean = false,
     val productEntitlements: Map<String, List<String>> = emptyMap(),

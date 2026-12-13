@@ -45,7 +45,7 @@ internal data class PurchaseInfoSurrogate(
         productId = from.productId,
         transactionId = from.transactionId,
         originalTransactionId = from.originalTransactionId,
-        purchaseDate = from.purchaseDate,
+        purchaseDate = from.purchaseDate?.toWireDate(),
         isSandbox = from.isSandbox,
         quantity = from.quantity,
     )

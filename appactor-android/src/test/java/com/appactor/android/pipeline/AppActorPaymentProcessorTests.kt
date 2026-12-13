@@ -39,7 +39,6 @@ import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorPackageType
 import com.appactor.android.models.AppActorProductType
-import com.appactor.android.models.AppActorPurchaseParams
 import com.appactor.android.models.AppActorPurchaseResult
 import com.appactor.android.models.AppActorReceiptPipelineEvent
 import com.appactor.android.models.AppActorStore
@@ -2114,64 +2113,6 @@ class AppActorPaymentProcessorTests {
     }
 
     @Test
-    fun `purchase with explicit direct params resolves store level target`() = runBlocking {
-        val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
-        val dependencies = createDependencies(
-            receiptResponse = AppActorBackendHttpResponse(
-                body = receiptResponse,
-                statusCode = 200,
-                requestId = receiptResponse.requestId,
-                signatureVerified = true,
-            ),
-            directPurchaseRequests = mapOf(
-                "com.appactor.raw.product" to AppActorStoreProductRequest(
-                    productId = "com.appactor.raw.product",
-                    productType = AppActorProductType.NonConsumable,
-                )
-            ),
-        )
-
-        val result = dependencies.processor.purchase(
-            activity = Activity(),
-            params = AppActorPurchaseParams(
-                productId = "com.appactor.raw.product",
-                productType = AppActorProductType.NonConsumable,
-            ),
-        )
-
-        val success = result as AppActorPurchaseResult.Success
-        assertTrue(success.customerInfo.hasActiveEntitlement("premium"))
-        assertEquals("com.appactor.raw.product", dependencies.postedReceipts.single().productId)
-    }
-
-    @Test
-    fun `purchase with explicit direct params keeps explicit app user override`() = runBlocking {
-        val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
-        val dependencies = createDependencies(
-            receiptResponse = AppActorBackendHttpResponse(
-                body = receiptResponse,
-                statusCode = 200,
-                requestId = receiptResponse.requestId,
-                signatureVerified = true,
-            ),
-            identityStore = createMockIdentityStore(initialAppUserId = "user_live"),
-        )
-
-        dependencies.processor.purchase(
-            activity = Activity(),
-            params = AppActorPurchaseParams(
-                productId = "com.appactor.pro.monthly",
-                productType = AppActorProductType.Subscription,
-                basePlanId = "monthly001",
-                offerId = "intro7d",
-            ),
-            appUserIdOverride = "user_snapshot",
-        )
-
-        assertEquals("user_snapshot", dependencies.postedReceipts.single().appUserId)
-    }
-
-    @Test
     fun `purchase with package reuses cached resolved request without direct store resolution`() = runBlocking {
         val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
         val dependencies = createDependencies(
@@ -2181,7 +2122,6 @@ class AppActorPaymentProcessorTests {
                 requestId = receiptResponse.requestId,
                 signatureVerified = true,
             ),
-            directPurchaseResolutionError = IllegalStateException("package purchase should not re-resolve"),
         )
 
         val result = dependencies.processor.purchase(Activity(), monthlyPackage())
@@ -2191,57 +2131,6 @@ class AppActorPaymentProcessorTests {
         coVerify(exactly = 0) {
             dependencies.storeAdapter.resolveDirectPurchaseRequest(any())
         }
-    }
-
-    @Test
-    fun `purchase with underspecified direct params fails fast`() = runBlocking {
-        val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
-        val dependencies = createDependencies(
-            receiptResponse = AppActorBackendHttpResponse(
-                body = receiptResponse,
-                statusCode = 200,
-                requestId = receiptResponse.requestId,
-                signatureVerified = true,
-            ),
-        )
-
-        val error = runCatching {
-            dependencies.processor.purchase(
-                activity = Activity(),
-                params = AppActorPurchaseParams(productId = "com.appactor.raw.product"),
-            )
-        }.exceptionOrNull()
-
-        assertTrue(error is AppActorError.InvalidConfiguration)
-        assertTrue(error?.message?.contains("Underspecified direct purchase") == true)
-    }
-
-    @Test
-    fun `purchase with invalid subscription replacement params fails fast`() = runBlocking {
-        val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
-        val dependencies = createDependencies(
-            receiptResponse = AppActorBackendHttpResponse(
-                body = receiptResponse,
-                statusCode = 200,
-                requestId = receiptResponse.requestId,
-                signatureVerified = true,
-            ),
-        )
-
-        val error = runCatching {
-            dependencies.processor.purchase(
-                activity = Activity(),
-                params = AppActorPurchaseParams(
-                    productId = "com.appactor.pro.monthly",
-                    productType = AppActorProductType.Subscription,
-                    basePlanId = "monthly001",
-                    replacementMode = AppActorSubscriptionReplacementMode.Deferred,
-                ),
-            )
-        }.exceptionOrNull()
-
-        assertTrue(error is AppActorError.InvalidConfiguration)
-        assertTrue(error?.message?.contains("Invalid subscription replacement params") == true)
     }
 
     @Test
@@ -3539,8 +3428,6 @@ class AppActorPaymentProcessorTests {
     private fun createMockStoreAdapter(
         activePurchases: List<AppActorStorePurchase> = emptyList(),
         historyPurchases: List<com.appactor.android.billing.AppActorStorePurchaseHistoryRecord> = emptyList(),
-        directPurchaseRequests: Map<String, AppActorStoreProductRequest> = emptyMap(),
-        directPurchaseResolutionError: Throwable? = null,
         historyQueryError: Throwable? = null,
         storefront: AppActorStorefront? = null,
         acknowledgedTokens: MutableList<String>,
@@ -3594,37 +3481,6 @@ class AppActorPaymentProcessorTests {
         every { mock.purchaseUpdates() } returns emptyFlow()
         every { mock.currentStorefront() } returns storefront
 
-        coEvery { mock.resolveDirectPurchaseRequest(any()) } coAnswers {
-            val request: AppActorStoreProductRequest = firstArg()
-            directPurchaseResolutionError?.let { throw it }
-            val direct = directPurchaseRequests[request.productId]
-            if (direct != null) {
-                return@coAnswers direct.copy(obfuscatedAccountId = request.obfuscatedAccountId)
-            }
-            val matched = activePurchases.firstOrNull { it.productId == request.productId }
-            if (
-                request.productType != AppActorProductType.Unknown ||
-                !request.basePlanId.isNullOrBlank() ||
-                !request.offerId.isNullOrBlank()
-            ) {
-                return@coAnswers request.copy(
-                    productType = if (request.productType != AppActorProductType.Unknown) {
-                        request.productType
-                    } else {
-                        matched?.productType ?: request.productType
-                    },
-                    basePlanId = request.basePlanId ?: matched?.basePlanId,
-                    offerId = request.offerId ?: matched?.offerId,
-                )
-            }
-            request.copy(
-                productId = request.productId,
-                productType = matched?.productType ?: AppActorProductType.NonConsumable,
-                basePlanId = matched?.basePlanId,
-                offerId = matched?.offerId,
-            )
-        }
-
         coEvery { mock.queryActivePurchases() } returns activePurchases
 
         coEvery { mock.queryPurchaseHistory() } coAnswers {
@@ -3658,8 +3514,6 @@ class AppActorPaymentProcessorTests {
         syncThrowable: Throwable? = null,
         restoreOutcomes: List<RestoreOutcome> = emptyList(),
         receiptResponses: List<AppActorBackendHttpResponse<AppActorGoogleReceiptResponseDTO>> = emptyList(),
-        directPurchaseRequests: Map<String, AppActorStoreProductRequest> = emptyMap(),
-        directPurchaseResolutionError: Throwable? = null,
         historyQueryError: Throwable? = null,
         storefront: AppActorStorefront? = null,
         pipelineEvents: MutableList<AppActorReceiptPipelineEvent>? = null,
@@ -3705,8 +3559,6 @@ class AppActorPaymentProcessorTests {
         val storeAdapter = createMockStoreAdapter(
             activePurchases = activePurchases,
             historyPurchases = historyPurchases,
-            directPurchaseRequests = directPurchaseRequests,
-            directPurchaseResolutionError = directPurchaseResolutionError,
             historyQueryError = historyQueryError,
             storefront = storefront,
             acknowledgedTokens = acknowledgedTokens,

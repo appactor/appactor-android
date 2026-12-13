@@ -8,8 +8,8 @@ import kotlinx.serialization.Serializable
 internal class LogOutRequest : PluginRequest {
 
     override suspend fun execute(): PluginResult {
-        val isAnonymous = AppActor.logOut()
-        return PluginResult.encoding(ValueResponse.serializer(), ValueResponse(isAnonymous))
+        AppActor.logOut()
+        return PluginResult.encoding(ValueResponse.serializer(), ValueResponse(true))
     }
 
     companion object : PluginRequestFactory {

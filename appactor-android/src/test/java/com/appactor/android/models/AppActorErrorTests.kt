@@ -71,8 +71,4 @@ class AppActorErrorTests {
         assertFalse(AppActorError.Unknown("something happened").isTransient)
     }
 
-    @Test
-    fun `NotImplementedYet is not transient`() {
-        assertFalse(AppActorError.NotImplementedYet("feature").isTransient)
-    }
 }

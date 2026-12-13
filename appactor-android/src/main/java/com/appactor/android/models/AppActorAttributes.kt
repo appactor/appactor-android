@@ -54,12 +54,6 @@ public sealed class AppActorAttributeValue {
         override fun toJsonElement(): JsonElement = JsonArray(value.map(::JsonPrimitive))
     }
 
-    @Deprecated("Date arrays are not supported by the AppActor backend. Send individual date attributes instead.")
-    public data class DateArrayValue(public val value: List<Date>) : AppActorAttributeValue() {
-        override fun toJsonElement(): JsonElement =
-            JsonArray(value.map { JsonPrimitive(AppActorIso8601.format(it)) })
-    }
-
     /**
      * The value as sent in an attribute PATCH. The backend infers an array's type from its items,
      * so an empty array would be taken as string_array and fix the key's app-wide definition to
@@ -98,10 +92,6 @@ public sealed class AppActorAttributeValue {
 
         @JvmStatic
         public fun boolArray(value: List<Boolean>): AppActorAttributeValue = BooleanArrayValue(value)
-
-        @JvmStatic
-        @Suppress("DEPRECATION")
-        public fun dateArray(value: List<Date>): AppActorAttributeValue = DateArrayValue(value)
     }
 }
 
@@ -354,7 +344,6 @@ internal object AppActorAttributesValidation {
         }
     }
 
-    @Suppress("DEPRECATION")
     fun validateValue(value: AppActorAttributeValue) {
         when (value) {
             is AppActorAttributeValue.StringValue -> validateString(value.value)
@@ -367,9 +356,6 @@ internal object AppActorAttributesValidation {
             }
             is AppActorAttributeValue.NumberArrayValue -> validateArraySize(value.value.size)
             is AppActorAttributeValue.BooleanArrayValue -> validateArraySize(value.value.size)
-            is AppActorAttributeValue.DateArrayValue -> require(false) {
-                "Date arrays are not supported. Send individual date attributes instead."
-            }
         }
     }
 

@@ -134,11 +134,6 @@ class AppActorAttributesTests {
         }.exceptionOrNull()
         assertTrue(longArrayFailure is IllegalArgumentException)
 
-        @Suppress("DEPRECATION")
-        val dateArrayFailure = runCatching {
-            AppActorAttributesValidation.validateValue(AppActorAttributeValue.dateArray(listOf(Date(0))))
-        }.exceptionOrNull()
-        assertTrue(dateArrayFailure is IllegalArgumentException)
     }
 
     @Test

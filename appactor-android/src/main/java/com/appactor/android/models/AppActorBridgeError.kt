@@ -37,10 +37,6 @@ public data class AppActorBridgeError(
     }
 }
 
-public fun interface AppActorBridgeErrorCallback {
-    public fun onError(error: AppActorBridgeError)
-}
-
 internal fun AppActorError.toBridgeError(): AppActorBridgeError {
     val backendHttp = cause as? com.appactor.android.backend.client.AppActorBackendException.Http
     val backendCode = backendHttp?.error?.code
@@ -71,13 +67,6 @@ internal fun AppActorError.toBridgeError(): AppActorBridgeError {
 
         is AppActorError.InvalidConfiguration -> AppActorBridgeError(
             code = AppActorBridgeError.CODE_VALIDATION,
-            message = message,
-            isTransient = isTransient,
-            debugMessage = debugMessage,
-        )
-
-        is AppActorError.NotImplementedYet -> AppActorBridgeError(
-            code = AppActorBridgeError.CODE_NOT_AVAILABLE,
             message = message,
             isTransient = isTransient,
             debugMessage = debugMessage,
@@ -199,7 +188,6 @@ internal fun AppActorBridgeError.toAppActorError(): AppActorError {
         AppActorBridgeError.CODE_NOT_CONFIGURED -> AppActorError.NotConfigured
         AppActorBridgeError.CODE_ALREADY_CONFIGURED -> AppActorError.AlreadyConfigured
         AppActorBridgeError.CODE_VALIDATION -> AppActorError.InvalidConfiguration(message)
-        AppActorBridgeError.CODE_NOT_AVAILABLE -> AppActorError.NotImplementedYet(message)
         AppActorBridgeError.CODE_NETWORK -> AppActorError.Network(message)
         AppActorBridgeError.CODE_DECODING -> AppActorError.Decoding(message)
         AppActorBridgeError.CODE_SERVER -> AppActorError.Server(

@@ -55,10 +55,10 @@ internal class AppActorOfflineCustomerInfoBuilder(
                         basePlanId = purchase.basePlanId,
                         offerId = purchase.offerId,
                         isSandbox = configuration.environment == AppActorEnvironment.Sandbox,
-                        purchaseDate = purchase.purchaseDateString(),
-                        startsAt = purchase.purchaseDateString(),
-                        latestPurchaseDate = purchase.purchaseDateString(),
-                        originalPurchaseDate = purchase.purchaseDateString(),
+                        purchaseDate = purchase.purchaseInstant(),
+                        startsAt = purchase.purchaseInstant(),
+                        latestPurchaseDate = purchase.purchaseInstant(),
+                        originalPurchaseDate = purchase.purchaseInstant(),
                     )
                 )
             }
@@ -68,8 +68,8 @@ internal class AppActorOfflineCustomerInfoBuilder(
         return base.copy(
             entitlements = entitlements,
             appUserId = appUserId,
-            snapshotDate = purchase.purchaseDateString(),
-            requestDate = purchase.purchaseDateString(),
+            snapshotDate = purchase.purchaseInstant(),
+            requestDate = purchase.purchaseInstant(),
             isComputedOffline = true,
             productEntitlements = productEntitlements,
             verification = AppActorVerificationResult.VerifiedOnDevice,

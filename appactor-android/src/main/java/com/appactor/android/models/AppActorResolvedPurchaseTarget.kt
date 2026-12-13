@@ -12,7 +12,6 @@ internal data class AppActorResolvedPurchaseTarget(
     val expectedOfferId: String? = null,
     val offeringId: String? = null,
     val packageId: String? = null,
-    val requiresStoreResolution: Boolean = true,
 ) {
     fun matches(purchase: AppActorStorePurchase): Boolean {
         return purchase.productId == expectedProductId &&
@@ -44,6 +43,5 @@ internal fun AppActorPackage.toResolvedPurchaseTarget(
         expectedOfferId = offerId,
         offeringId = offeringId,
         packageId = id,
-        requiresStoreResolution = false,
     )
 }

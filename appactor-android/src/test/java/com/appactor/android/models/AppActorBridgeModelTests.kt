@@ -20,54 +20,6 @@ class AppActorBridgeModelTests {
     }
 
     @Test
-    fun `purchase params infer subscription type from subscription fields`() {
-        val params = AppActorPurchaseParams(
-            productId = "com.appactor.pro.monthly",
-            storeProductId = "monthly_plan",
-            basePlanId = "monthly001",
-            offerId = "intro7d",
-            oldPurchaseToken = "old_token_123",
-            replacementMode = AppActorSubscriptionReplacementMode.Deferred,
-            metadata = mapOf("placement" to "hero"),
-        )
-
-        val appActorPackage = params.toAppActorPackage()
-
-        assertEquals("monthly_plan", appActorPackage.id)
-        assertEquals(AppActorStore.PlayStore, appActorPackage.store)
-        assertEquals(AppActorProductType.Subscription, appActorPackage.productType)
-        assertEquals("monthly001", appActorPackage.basePlanId)
-        assertEquals("intro7d", appActorPackage.offerId)
-        assertEquals("hero", appActorPackage.metadata["placement"])
-
-        val resolved = appActorPackage.toResolvedPurchaseTarget(
-            appUserId = "user_android_123",
-            oldPurchaseToken = "old_token_123",
-            replacementMode = AppActorSubscriptionReplacementMode.Deferred,
-        )
-        assertEquals("old_token_123", resolved.request.oldPurchaseToken)
-        assertNotEquals(null, resolved.request.replacementMode)
-    }
-
-    @Test
-    fun `package round trip preserves subscription type without subscription metadata`() {
-        val appActorPackage = AppActorPackage(
-            id = "monthly",
-            store = AppActorStore.PlayStore,
-            productId = "com.appactor.pro.monthly",
-            storeProductId = "monthly_plan",
-            productType = AppActorProductType.Subscription,
-        )
-
-        val params = appActorPackage.toPurchaseParams()
-        val roundTrippedPackage = params.toAppActorPackage()
-
-        assertEquals(AppActorProductType.Subscription, params.productType)
-        assertEquals(AppActorProductType.Subscription, roundTrippedPackage.productType)
-        assertEquals("monthly_plan", roundTrippedPackage.storeProductId)
-    }
-
-    @Test
     fun `resolved package purchase target uses store product id for billing lookup and matching`() {
         val appActorPackage = AppActorPackage(
             id = "monthly",
@@ -93,75 +45,6 @@ class AppActorBridgeModelTests {
                 )
             )
         )
-    }
-
-    @Test
-    fun `resolved direct purchase target uses store product id when provided`() {
-        val params = AppActorPurchaseParams(
-            productId = "logical_monthly",
-            storeProductId = "com.appactor.pro.monthly",
-            productType = AppActorProductType.Subscription,
-            basePlanId = "monthly001",
-        )
-
-        val target = params.toResolvedPurchaseTarget("user_android_123")
-
-        assertEquals("com.appactor.pro.monthly", target.request.productId)
-        assertEquals("com.appactor.pro.monthly", target.expectedProductId)
-    }
-
-    @Test
-    fun `package round trip preserves one time product types`() {
-        val appActorPackage = AppActorPackage(
-            id = "coins_100",
-            store = AppActorStore.PlayStore,
-            productId = "com.appactor.coins.100",
-            productType = AppActorProductType.Consumable,
-            metadata = mapOf("placement" to "store"),
-        )
-
-        val params = appActorPackage.toPurchaseParams()
-        val roundTrippedPackage = params.toAppActorPackage()
-
-        assertEquals(AppActorProductType.Consumable, params.productType)
-        assertEquals(AppActorProductType.Consumable, roundTrippedPackage.productType)
-        assertEquals("store", roundTrippedPackage.metadata["placement"])
-    }
-
-    @Test
-    fun `purchase params default to unknown product type for direct purchase fallback`() {
-        val params = AppActorPurchaseParams(productId = "com.appactor.coins.100")
-
-        val appActorPackage = params.toAppActorPackage()
-
-        assertEquals(AppActorProductType.Unknown, appActorPackage.productType)
-        assertNull(appActorPackage.basePlanId)
-        assertNull(appActorPackage.offerId)
-    }
-
-    @Test
-    fun `resolved direct purchase target requires explicit product type`() {
-        val error = runCatching {
-            AppActorPurchaseParams(productId = "com.appactor.coins.100")
-                .toResolvedPurchaseTarget("user_android_123")
-        }.exceptionOrNull()
-
-        assertTrue(error is AppActorError.InvalidConfiguration)
-        assertTrue(error?.message?.contains("Underspecified direct purchase") == true)
-    }
-
-    @Test
-    fun `resolved direct purchase target rejects one time params with subscription fields`() {
-        val error = runCatching {
-            AppActorPurchaseParams(
-                productId = "com.appactor.coins.100",
-                productType = AppActorProductType.Consumable,
-                basePlanId = "monthly001",
-            ).toResolvedPurchaseTarget("user_android_123")
-        }.exceptionOrNull()
-
-        assertTrue(error is AppActorError.InvalidConfiguration)
-        assertTrue(error?.message?.contains("Invalid direct one-time purchase params") == true)
     }
 
     @Test

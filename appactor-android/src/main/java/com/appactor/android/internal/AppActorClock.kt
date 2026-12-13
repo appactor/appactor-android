@@ -4,7 +4,6 @@ import com.appactor.android.models.AppActorSubscriptionStatus
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
-import kotlin.math.max
 import kotlin.math.roundToLong
 
 /**
@@ -43,27 +42,22 @@ internal object AppActorClock {
         }.getOrNull()
     }
 
-    internal fun parseIso8601Millis(value: String?): Long? {
-        val trimmed = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()
-    }
-
     internal fun isEntitledAt(
         storedIsActive: Boolean,
-        expirationDate: String?,
-        gracePeriodExpiresAt: String? = null,
+        expirationDate: Instant?,
+        gracePeriodExpiresAt: Instant? = null,
         subscriptionStatus: AppActorSubscriptionStatus? = null,
         nowMillis: Long = currentTimeMillis(),
     ): Boolean {
         if (!storedIsActive) return false
-        val expiresMillis = parseIso8601Millis(expirationDate)
-        val graceMillis = parseIso8601Millis(gracePeriodExpiresAt)
-        val effectiveExpiresMillis = when {
-            subscriptionStatus == AppActorSubscriptionStatus.GracePeriod && graceMillis != null ->
-                expiresMillis?.let { max(it, graceMillis) } ?: graceMillis
-            else -> expiresMillis
-        } ?: return true
-        return effectiveExpiresMillis > nowMillis
+        val effectiveExpiration = if (subscriptionStatus == AppActorSubscriptionStatus.GracePeriod &&
+            gracePeriodExpiresAt != null
+        ) {
+            maxOf(expirationDate ?: gracePeriodExpiresAt, gracePeriodExpiresAt)
+        } else {
+            expirationDate
+        }
+        return effectiveExpiration == null || effectiveExpiration.isAfter(Instant.ofEpochMilli(nowMillis))
     }
 
     internal fun resetForTests() {

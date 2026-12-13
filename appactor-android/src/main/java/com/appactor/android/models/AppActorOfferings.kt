@@ -10,19 +10,16 @@ public data class AppActorOfferings(
     public val allOfferings: List<AppActorOffering>
         get() = all.values.sortedWith(compareBy({ !it.isCurrent }, { it.offeringKey }))
 
-    /** Lookup by [AppActorOffering.offeringKey] (or fallback to server [AppActorOffering.id]). */
-    public fun offering(id: String): AppActorOffering? = getOffering(id)
-
     /**
      * Returns the offering with the given [AppActorOffering.offeringKey] (or fallback server `id`), or `null`.
      *
      * ```kotlin
-     * val onboarding = offerings.getOffering("onboarding")
+     * val onboarding = offerings.offering("onboarding")
      * ```
      */
-    public fun getOffering(offeringKey: String): AppActorOffering? =
+    public fun offering(offeringKey: String): AppActorOffering? =
         all[offeringKey] ?: all.values.firstOrNull { it.offeringKey == offeringKey || it.id == offeringKey }
 
-    /** `offerings["onboarding"]` — same as [getOffering]. */
-    public operator fun get(offeringKey: String): AppActorOffering? = getOffering(offeringKey)
+    /** `offerings["onboarding"]` — same as [offering]. */
+    public operator fun get(offeringKey: String): AppActorOffering? = offering(offeringKey)
 }

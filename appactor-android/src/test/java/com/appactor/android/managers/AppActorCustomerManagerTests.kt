@@ -97,8 +97,8 @@ class AppActorCustomerManagerTests {
 
         val entitlement = manager.identify().entitlements.getValue("premium")
 
-        assertEquals("2026-03-14T09:00:00.000Z", entitlement.originalPurchaseDate)
-        assertEquals("2026-04-14T09:00:00.000Z", entitlement.latestPurchaseDate)
+        assertEquals(java.time.Instant.parse("2026-03-14T09:00:00.000Z"), entitlement.originalPurchaseDate)
+        assertEquals(java.time.Instant.parse("2026-04-14T09:00:00.000Z"), entitlement.latestPurchaseDate)
     }
 
     @Test

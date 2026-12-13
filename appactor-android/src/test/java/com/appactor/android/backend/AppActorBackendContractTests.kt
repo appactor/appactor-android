@@ -171,7 +171,7 @@ class AppActorBackendContractTests {
 
         assertEquals("off_current_only", offerings.current?.id)
         assertEquals("off_current_only", offerings.offering("off_current_only")?.id)
-        assertEquals("off_current_only", offerings.getOffering("main")?.id)
+        assertEquals("off_current_only", offerings.offering("main")?.id)
     }
 
     @Test
@@ -259,6 +259,9 @@ class AppActorBackendContractTests {
             """.trimIndent()
         )
 
+        val customer = dto.toModel()
+        assertEquals(java.time.Instant.parse("2026-03-14T12:00:00Z"), customer.requestDate)
+        assertEquals(customer.requestDate, customer.snapshotDate)
         assertEquals("req_customer_data_shape", dto.requestId)
         assertTrue(dto.customer.entitlements["premium"]?.isActive == true)
     }

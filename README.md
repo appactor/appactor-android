@@ -20,9 +20,13 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```kotlin
 dependencies {
-    implementation("com.appactor:appactor-android:3.0.1")
+    implementation("com.appactor:appactor-android:3.0.2")
 }
 ```
+
+## Migrating to 3.0.2
+
+Use `offering(key)` for a single offering and `experiment(key)` for a typed experiment. Pass an `AppActorPackage` to `purchase`. A successful `logOut()` returns Unit. Read customer and purchase timestamps directly as nullable `java.time.Instant` values.
 
 ## Quick Start
 
@@ -62,7 +66,7 @@ val offerings = AppActor.shared.offerings()
 offerings.current                          // the current offering (or experiment target override)
 offerings.allOfferings                     // List<AppActorOffering>, current first
 offerings["onboarding"]                    // by offeringKey
-val onboarding = AppActor.shared.getOffering("onboarding")   // fetch + lookup in one call
+val onboarding = AppActor.shared.offering("onboarding")   // fetch + lookup in one call
 
 // Evaluate an experiment (uses 5-minute batch cache or fetches, auto-reporting explicit exposures)
 val paywall = AppActor.shared.experiment("paywall_test")

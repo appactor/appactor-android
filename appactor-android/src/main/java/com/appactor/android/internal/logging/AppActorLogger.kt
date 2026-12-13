@@ -61,6 +61,7 @@ internal object AppActorLogger {
     ) {
         if (!shouldLog(level)) return
         when (level) {
+            AppActorLogLevel.Verbose -> Log.v(TAG, message)
             AppActorLogLevel.Debug -> Log.d(TAG, message)
             AppActorLogLevel.Info -> Log.i(TAG, message)
             AppActorLogLevel.Warn -> Log.w(TAG, message)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.2
+
+- Breaking Kotlin API changes. Use `offering(key)`, `experiment(key)`, package-based purchases and `logOut()` returning Unit. Removed unused callbacks, direct purchase parameters, unsupported date arrays and the placeholder error.
+- Customer, entitlement, subscription and purchase timestamps now use `Instant?` directly. Existing ISO-8601 payloads and plugin JSON remain supported.
+- Added verbose logging, a field-based attribution overload and fallback offerings from files and streams.
+
 ## 3.0.1
 
 - Added: stateless HMAC-signed `X-AppActor-Experiment-Sticky` sticky A/B assignment token persistence, propagation, and lifecycle management across `POST /v1/experiments/evaluate`, `POST /v1/experiments/:key/assignments`, `POST /v1/experiments/exposures`, and anonymous-to-identified `POST /v1/payment/login` handoffs (with JSON `stickyToken` fallback, strict printable-ASCII + 4096-char fail-open validation, `(apiKey, appUserId)` HMAC-authenticated disk scoping, `cacheGeneration` race protection, clean `logOut()`/`reset()` clearing, zero carryover on identified-to-identified switches, and zero header attachment on CDN-cacheable `offerings` / `remote-config` routes).
