@@ -4,6 +4,7 @@ package com.appactor.android.api {
   public final class AppActor {
     method public suspend Object? activeEntitlementKeysOffline(kotlin.coroutines.Continuation<? super java.util.Set<? extends java.lang.String>>);
     method public boolean canMakePurchases(optional java.util.Set<? extends com.appactor.android.models.AppActorStoreCapability> requiredCapabilities);
+    method public suspend Object? collectAttributionFromUrl(String url, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? collectDeviceIdentifiers(kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? configure(android.content.Context context, String apiKey, optional String? appUserId, optional com.appactor.android.models.AppActorOptions options, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? drainReceiptQueueAndRefreshCustomer(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
@@ -821,14 +822,47 @@ package com.appactor.android.models {
     method public String getWireValue();
     property public final String wireValue;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AdjustId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AirbridgeDeviceId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AirshipChannelId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AirshipNamedUserId;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AmplitudeDeviceId;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AmplitudeUserId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AppSetId;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AppsFlyerId;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier BranchId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier BrazeExternalId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier CleverTapId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier CustomerIoId;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier FacebookAnonymousId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier FbLoginId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Fbc;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Fbp;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier FirebaseAppInstanceId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier GaClientId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Gbraid;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Gclid;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier GpsAdid;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Idfa;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Idfv;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier IntercomUserId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier IterableUserId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier KochavaDeviceId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier MParticleId;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier MixpanelDistinctId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier OneSignalExternalId;
     enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier OneSignalId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier PostHogDistinctId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier ScClickId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier ScCookie1;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier SegmentAnonymousId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier SegmentUserId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier SingularId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier StatsigUserId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier TenjinId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier TikTokExternalId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Ttclid;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Ttp;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Wbraid;
   }
 
   public enum AppActorLogLevel {

@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.billing.AppActorStoreProduct
+import com.appactor.android.managers.PlayDeviceIdentifiers
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorProductType
@@ -14,10 +15,16 @@ import com.appactor.android.models.AppActorStore
 import com.appactor.android.models.AppActorStoreCapability
 import com.appactor.android.models.AppActorStorefront
 import com.appactor.android.models.appActorPublicReceiptId
+import io.mockk.every
+import io.mockk.mockkConstructor
+import io.mockk.unmockkConstructor
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonObject
 import okhttp3.mockwebserver.MockResponse
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -40,6 +47,53 @@ class AppActorStartupTests {
     @Before
     fun setUp() {
         resetApiTestState()
+    }
+
+    @Test
+    fun `customer publication during device lookup preserves identifiers in the same session`() = runBlocking {
+        val lookupStarted = CompletableDeferred<Unit>()
+        val releaseLookup = CountDownLatch(1)
+        val sent = ConcurrentHashMap<String, String>()
+        val gaid = "12345678-1234-1234-1234-123456789abc"
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        mockkConstructor(PlayDeviceIdentifiers::class)
+        try {
+            every { anyConstructed<PlayDeviceIdentifiers>().appSetId() } answers {
+                lookupStarted.complete(Unit)
+                check(releaseLookup.await(5, TimeUnit.SECONDS))
+                "app-set"
+            }
+            every { anyConstructed<PlayDeviceIdentifiers>().advertisingId() } returns gaid
+            TestBackendServer { request ->
+                when (request.path?.substringBefore("?")) {
+                    "/v1/customers/user_ids" -> jsonResponse(customerEnvelope("req_customer", "user_ids"))
+                    "/v1/payment/users/user_ids/attributes" -> jsonResponse("""{"requestId":"req_attr"}""")
+                    "/v1/payment/users/user_ids/integration-identifiers" -> {
+                        val body = JSONObject(request.body.readUtf8())
+                        sent[body.getString("type")] = body.getString("value")
+                        MockResponse().setResponseCode(204)
+                    }
+                    else -> jsonResponse("{}", 404)
+                }
+            }.use { backend ->
+                backend.configure("user_ids")
+                AppActor.awaitBootstrapForTests()
+                val collecting = async { AppActor.collectDeviceIdentifiers() }
+                try {
+                    withTimeout(5_000) { lookupStarted.await() }
+                    AppActor.getCustomerInfo(forceRefresh = true)
+                } finally {
+                    releaseLookup.countDown()
+                }
+                collecting.await()
+                assertFalse(sent["appactor_install_id"].isNullOrBlank())
+                assertEquals("app-set", sent["app_set_id"])
+                assertEquals(gaid, sent["gps_adid"])
+            }
+        } finally {
+            unmockkConstructor(PlayDeviceIdentifiers::class)
+            resetApiTestState()
+        }
     }
 
     @Test

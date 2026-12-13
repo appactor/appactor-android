@@ -24,6 +24,7 @@ import com.appactor.android.internal.runtime.AppActorStartupCoordinator
 import com.appactor.android.internal.runtime.AppActorStartupCoordinatorHost
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.managers.AppActorCustomerManager
+import com.appactor.android.managers.AttributionUrl
 import com.appactor.android.managers.normalizeAlpha2Country
 import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributeValue
@@ -897,7 +898,11 @@ public object AppActor {
      */
     public suspend fun collectDeviceIdentifiers() {
         executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.collectDeviceIdentifiers(snapshot.appUserId)
+            snapshot.runtime.attributesManager.collectDeviceIdentifiers(snapshot.appUserId) {
+                runtime?.sessionId == snapshot.runtime.sessionId &&
+                    identityEpoch == snapshot.epoch &&
+                    snapshot.runtime.identityStore.currentAppUserId == snapshot.appUserId
+            }
         }
     }
 
@@ -935,6 +940,15 @@ public object AppActor {
 
     public suspend fun unsetIntegrationIdentifier(type: AppActorIntegrationIdentifier) {
         unsetIntegrationIdentifier(type.wireValue)
+    }
+
+    /** Collects only supported click IDs and campaign fields from an incoming link. */
+    public suspend fun collectAttributionFromUrl(url: String) {
+        val fields = AttributionUrl.parse(url)
+        if (fields.isEmpty()) return
+        executeWrite { snapshot ->
+            snapshot.runtime.attributesManager.collectAttributionFromUrl(snapshot.appUserId, fields)
+        }
     }
 
     /**

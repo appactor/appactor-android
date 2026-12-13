@@ -465,6 +465,39 @@ class PluginRequestRouterTests {
     }
 
     @Test
+    fun `every integration identifier reaches the SDK without renaming`() = runBlocking {
+        val identifiers = com.appactor.android.models.AppActorIntegrationIdentifier.entries
+        assertEquals(
+            listOf(
+                "appsflyer_id", "adjust_adid", "branch_id", "firebase_app_instance_id",
+                "amplitude_user_id", "amplitude_device_id", "mixpanel_distinct_id", "fb_anon_id",
+                "onesignal_id", "posthog_distinct_id", "segment_anonymous_id", "segment_user_id",
+                "braze_external_id", "customer_io_id", "clevertap_id", "mparticle_id",
+                "iterable_user_id", "statsig_user_id", "onesignal_external_id", "intercom_user_id",
+                "airship_channel_id", "airship_named_user_id", "singular_id", "tenjin_id",
+                "airbridge_device_id", "kochava_device_id", "fbp", "fbc",
+                "fb_login_id", "ttclid", "ttp", "tiktok_external_id",
+                "gclid", "gbraid", "wbraid", "sc_click_id",
+                "sc_cookie1", "ga_client_id", "idfa", "idfv",
+                "gps_adid", "app_set_id",
+            ),
+            identifiers.map { it.wireValue },
+        )
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.setIntegrationIdentifier(any<String>(), "id") } returns Unit
+            for (identifier in identifiers) {
+                val key = identifier.wireValue
+                val result = PluginRequestRouter.route("set_integration_identifier", """{"type":"$key","value":"id"}""")
+                assertTrue(result is PluginResult.Success)
+                coVerify(exactly = 1) { AppActor.setIntegrationIdentifier(key, "id") }
+            }
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
+    @Test
     fun `set integration identifier rejects missing value but accepts explicit null clear`() = runBlocking {
         val missingValue = PluginRequestRouter.route(
             "set_integration_identifier",

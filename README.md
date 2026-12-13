@@ -20,7 +20,7 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```kotlin
 dependencies {
-    implementation("com.appactor:appactor-android:3.0.2")
+    implementation("com.appactor:appactor-android:3.0.3")
 }
 ```
 
@@ -115,14 +115,43 @@ start with `$` or `appactor.`; pass a `null` map value, or call
 System profile context is collected automatically during `configure()`. The SDK
 sends canonical `$...` profile keys such as app version, SDK version, locale,
 timezone, platform, and device model into profile-current storage instead of the
-custom attributes list. `collectDeviceIdentifiers()` remains opt-in for
-additional identifiers.
+custom attributes list.
+
+Call `AppActor.shared.collectDeviceIdentifiers()` after consent to send the
+install ID and any available optional IDs. Include `com.google.android.gms:play-services-ads-identifier`
+for GAID (`gps_adid`) or `com.google.android.gms:play-services-appset` for
+`app_set_id` in the host app. Both lookups run on IO and tolerate absent
+Play Services. The SDK skips GAID when tracking is limited or the UUID is
+zero. It never queues the automatically read GAID for offline replay. Call
+again after connectivity returns to retry. The SDK adds no ad ID permission.
+Each lookup has a 2.5 second coroutine timeout. Clearing GAID or switching
+users while a lookup runs invalidates that result.
 
 Integration identifiers and acquisition attribution have dedicated routes. Use
 `AppActor.shared.setIntegrationIdentifier()` for integration IDs, and
 `AppActor.shared.updateAttribution()` for acquisition attribution.
 `enableInstallReferrer()` also uses the attribution route and stores only a
 hashed referrer marker locally.
+
+### Campaign links and integration IDs
+
+Pass a trusted incoming link to `AppActor.shared.collectAttributionFromUrl(url)` after consent.
+The helper reads only the query. It saves `ttclid`, `gclid`, `gbraid` and
+`wbraid` as integration IDs. The first available ID in that order, then
+`fbclid`, becomes `click_id`. The raw `fbclid` is kept in attribution
+metadata separately from `fbc`.
+
+`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content` and
+`utm_id` map to source, medium, campaign, keyword, creative and campaign ID.
+The provider is `deep_link`. The first valid `utm_source` sets `source`,
+`network` and `provider_name`, with `deep_link` as the fallback. The first
+valid value wins per key. Empty values, control characters, zero-width spaces,
+byte order marks and oversized values are skipped. Limits in UTF-16 units
+are 8192 per link, 64 for source, 120 for campaign ID and 255 for other
+values. No full URL or IP is sent.
+
+`AppActorIntegrationIdentifier` supports 42 keys, including separate
+`onesignal_id` and `onesignal_external_id` values. The string API remains available.
 
 ## Documentation
 
