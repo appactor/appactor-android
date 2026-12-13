@@ -13,6 +13,7 @@ import com.appactor.android.cache.AppActorOfferingsCacheStore
 import com.appactor.android.cache.AppActorRemoteConfigsCacheStore
 import com.appactor.android.managers.AppActorCustomerManager
 import com.appactor.android.managers.AppActorAttributesManager
+import com.appactor.android.managers.PlayDeviceIdentifiers
 import com.appactor.android.managers.AppActorExperimentManager
 import com.appactor.android.managers.AppActorOfferingsManager
 import com.appactor.android.managers.AppActorRemoteConfigManager
@@ -109,7 +110,10 @@ internal class AppActorRuntimeFactory(
         ).also { experimentManagerRef = it }
         val receiptQueueStore = AppActorAtomicJsonReceiptQueueStore(configuration.applicationContext)
         val postedLedgerStore = AppActorAtomicJsonPostedLedgerStore(configuration.applicationContext)
+        val identifiers = PlayDeviceIdentifiers(configuration.applicationContext)
         val attributesManager = AppActorAttributesManager(
+            advertisingIdProvider = identifiers::advertisingId,
+            appSetIdProvider = identifiers::appSetId,
             backendClient = backendClient,
             queueStore = attributeQueueStore,
             identityStore = identityStore,

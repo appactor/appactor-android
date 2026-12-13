@@ -937,6 +937,13 @@ public object AppActor {
         unsetIntegrationIdentifier(type.wireValue)
     }
 
+    /** Collects only supported click IDs and campaign fields from an incoming link. */
+    public suspend fun collectAttributionFromUrl(url: String) {
+        executeWrite { snapshot ->
+            snapshot.runtime.attributesManager.collectAttributionFromUrl(snapshot.appUserId, url)
+        }
+    }
+
     /**
      * Sends acquisition attribution on the attribution endpoint.
      */

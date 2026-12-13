@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added 33 integration identifier keys while preserving the original nine wire values.
+- Added `collectAttributionFromUrl` for campaign parameters and TikTok, Google and Meta click IDs.
+- Added optional Play Services lookups for `gps_adid` and `app_set_id` during explicit device collection. Limited tracking and zero advertising IDs are skipped.
+
 ## 3.0.2
 
 - Breaking Kotlin API changes. Use `offering(key)`, `experiment(key)`, package-based purchases and `logOut()` returning Unit. Removed unused callbacks, direct purchase parameters, unsupported date arrays and the placeholder error.

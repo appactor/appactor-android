@@ -16,12 +16,14 @@ import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.android.models.AppActorAttributesValidation
 import com.appactor.android.models.AppActorAttribution
 import com.appactor.android.models.AppActorError
+import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorIso8601
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.storage.AppActorAttributeQueueStore
 import com.appactor.android.storage.AppActorIdentityStore
 import com.appactor.android.storage.AppActorQueuedAttributeMutation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -38,6 +40,8 @@ internal class AppActorAttributesManager(
     private val packageName: String,
     private val appVersionProvider: () -> String?,
     private val platformInfoProvider: () -> AppActorPlatformInfo? = { null },
+    private val advertisingIdProvider: () -> String? = { null },
+    private val appSetIdProvider: () -> String? = { null },
     private val countryProvider: () -> String?,
 ) {
     private val queueMutex = Mutex()
@@ -172,10 +176,36 @@ internal class AppActorAttributesManager(
 
     suspend fun collectDeviceIdentifiers(appUserId: String) {
         collectAutomaticProfileContext(appUserId)
-        setIntegrationIdentifier(
-            appUserId = appUserId,
-            type = "appactor_install_id",
-            value = identityStore.installId,
+        val appSetId = withContext(Dispatchers.IO) { appSetIdProvider() }
+        val ids = buildMap {
+            put("appactor_install_id", identityStore.installId)
+            appSetId?.let { put(AppActorIntegrationIdentifier.AppSetId.wireValue, it) }
+        }
+        enqueue(appUserId) { it.withIdentifiers(ids) }
+        if (!flushPending(appUserId)) return
+
+        // Never persist an advertising ID for replay after the user has opted out.
+        val gaid = withContext(Dispatchers.IO) { advertisingIdProvider() } ?: return
+        if (queueMutex.withLock { isCleared }) return
+        try {
+            postIdentifier(appUserId, AppActorIntegrationIdentifier.GpsAdid.wireValue, gaid)
+        } catch (error: Throwable) {
+            throwIfCancellation(error)
+            val failure = error.toAppActorError(defaultMessage = "Advertising ID delivery failed.")
+            if (!failure.isTransient) throw failure
+        }
+    }
+
+    private fun AppActorQueuedAttributeMutation.withIdentifiers(ids: Map<String, String>) = copy(
+        integrationIdentifiers = integrationIdentifiers + ids,
+        unsetIntegrationIdentifiers = unsetIntegrationIdentifiers - ids.keys,
+    )
+
+    suspend fun collectAttributionFromUrl(appUserId: String, url: String) {
+        val fields = AttributionUrl.parse(url)
+        if (fields.isEmpty()) return
+        enqueueAttributionRequest(
+            appUserId, AttributionUrl.attribution(fields).toRequestDTO(), AttributionUrl.identifiers(fields),
         )
     }
 
@@ -244,10 +274,11 @@ internal class AppActorAttributesManager(
     suspend fun enqueueAttributionRequest(
         appUserId: String,
         request: AppActorAttributionRequestDTO,
+        integrationIds: Map<String, String> = emptyMap(),
     ) {
         withOpenQueue {
             val existing = queueStore.load(appUserId) ?: AppActorQueuedAttributeMutation()
-            val updated = existing.copy(attribution = request).takeBounded()
+            val updated = existing.withIdentifiers(integrationIds).copy(attribution = request).takeBounded()
             queueStore.save(appUserId, updated)
             val deliveredUsers = queueStore.loadDeliveredAttributionUserIds()
             if (appUserId in deliveredUsers) {
@@ -362,6 +393,20 @@ internal class AppActorAttributesManager(
         }
     }
 
+    private suspend fun postIdentifier(appUserId: String, type: String, value: String) {
+        deliver {
+            backendClient.postIntegrationIdentifier(
+                appUserId = appUserId,
+                request = AppActorIntegrationIdentifierRequestDTO(
+                    type = type,
+                    value = value,
+                    sdkVersion = AppActorSDK.version,
+                    observedAt = AppActorIso8601.format(java.util.Date()),
+                ),
+            )
+        }
+    }
+
     private suspend fun flushLocked(appUserId: String): Boolean {
         // A manager from before a reset() must not send what the next session queued.
         val pending = withOpenQueue { queueStore.load(appUserId) } ?: return true
@@ -391,17 +436,7 @@ internal class AppActorAttributesManager(
                 flushed = flushed.copy(unsetAttributes = flushed.unsetAttributes + key)
             }
             pending.integrationIdentifiers.forEach { (type, value) ->
-                deliver {
-                    backendClient.postIntegrationIdentifier(
-                        appUserId = appUserId,
-                        request = AppActorIntegrationIdentifierRequestDTO(
-                            type = type,
-                            value = value,
-                            sdkVersion = AppActorSDK.version,
-                            observedAt = AppActorIso8601.format(java.util.Date()),
-                        ),
-                    )
-                }
+                postIdentifier(appUserId, type, value)
                 flushed = flushed.copy(integrationIdentifiers = flushed.integrationIdentifiers + (type to value))
             }
             pending.unsetIntegrationIdentifiers.forEach { type ->

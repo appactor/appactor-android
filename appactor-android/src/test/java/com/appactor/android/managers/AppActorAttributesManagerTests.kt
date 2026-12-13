@@ -238,6 +238,65 @@ class AppActorAttributesManagerTests {
     }
 
     @Test
+    fun `ad ID needs a real UUID and tracking enabled`() {
+        assertNull(PlayDeviceIdentifiers.advertisingId(true) { error("read while limited") })
+        assertNull(PlayDeviceIdentifiers.advertisingId(false) { "00000000-0000-0000-0000-000000000000" })
+        assertNull(PlayDeviceIdentifiers.advertisingId(false) { "bad-id" })
+        val play = PlayDeviceIdentifiers(ApplicationProvider.getApplicationContext())
+        assertNull(play.advertisingId())
+        assertNull(play.appSetId())
+    }
+
+    @Test
+    fun `only explicit collection reads Play identifiers off the caller thread`() = runBlocking {
+        val caller = Thread.currentThread()
+        val backend = FakeAttributesBackendClient()
+        val id = "12345678-1234-1234-1234-123456789abc"
+        var reads = 0
+        val manager = manager(backend, InMemoryAttributeQueueStore(),
+            advertisingIdProvider = {
+                assertTrue(Thread.currentThread() !== caller)
+                reads++
+                PlayDeviceIdentifiers.advertisingId(false) { id }
+            },
+            appSetIdProvider = {
+                assertTrue(Thread.currentThread() !== caller)
+                reads++
+                "app-set"
+            },
+        )
+        manager.collectAutomaticProfileContext("u")
+        assertEquals(0, reads)
+        manager.collectDeviceIdentifiers("u")
+        assertEquals(2, reads)
+        assertEquals(1, backend.patchRequests.size)
+        assertEquals(mapOf("appactor_install_id" to "appactor-install-test", "app_set_id" to "app-set", "gps_adid" to id),
+            backend.integrationRequests.associate { it.second.type to it.second.value })
+    }
+
+    @Test
+    fun `deep link saves only valid IDs and UTMs for one identity`() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val manager = manager(backend, InMemoryAttributeQueueStore())
+        manager.collectAttributionFromUrl("u", "app://open?ttclid=&gclid=%0A&fbclid=%ZZ&gbraid=${"x".repeat(256)}#?gclid=x")
+        assertTrue(backend.attributionRequests.isEmpty())
+        manager.collectAttributionFromUrl("u", "app://open?ttclid=t&gclid=g&gclid=later&gbraid=b&wbraid=w&fbclid=f" +
+            "&utm_source=shop&utm_medium=cpc&utm_campaign=Big+Sale&utm_term=caf%C3%A9&utm_content=ad&utm_id=42&ip=ignored")
+        val request = backend.attributionRequests.single().second
+        assertEquals("deep_link", request.provider)
+        assertEquals("shop", request.source)
+        assertEquals("cpc", request.medium)
+        assertEquals("Big Sale", request.campaign)
+        assertEquals("café", request.keyword)
+        assertEquals("ad", request.creative)
+        assertEquals("42", request.campaignId)
+        assertEquals("t", request.clickId)
+        assertEquals(mapOf("fbclid" to JsonPrimitive("f")), request.metadata)
+        assertEquals(mapOf("ttclid" to "t", "gclid" to "g", "gbraid" to "b", "wbraid" to "w"),
+            backend.integrationRequests.associate { it.second.type to it.second.value })
+    }
+
+    @Test
     fun `collectDeviceIdentifiers keeps manual integration id path`() = runBlocking {
         val backend = FakeAttributesBackendClient()
         val manager = manager(backend, InMemoryAttributeQueueStore())
@@ -266,12 +325,14 @@ class AppActorAttributesManagerTests {
     fun `setIntegrationIdentifier supports enum and string types and clears on null`() = runBlocking {
         resetApiTestState()
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val agents = CopyOnWriteArrayList<String?>()
         val integrationCalls = CopyOnWriteArrayList<Triple<String, String, String>>()
         try {
             TestBackendServer { request ->
                 val path = request.path.orEmpty()
                 when {
                     path.contains("/integration-identifiers") -> {
+                        agents += request.getHeader("User-Agent")
                         integrationCalls += Triple(
                             request.method.orEmpty(),
                             path,
@@ -313,6 +374,7 @@ class AppActorAttributesManagerTests {
         assertEquals(4, integrationCalls.size)
         assertEquals("POST", integrationCalls[0].first)
         assertEquals("/v1/payment/users/user_int/integration-identifiers", integrationCalls[0].second)
+        assertTrue(agents.isNotEmpty() && agents.all { it?.startsWith("okhttp/") == true })
         assertEquals(true, integrationCalls[0].third.contains("\"type\":\"appsflyer_id\""))
         assertEquals(true, integrationCalls[0].third.contains("\"value\":\"af_123\""))
 
@@ -706,6 +768,8 @@ class AppActorAttributesManagerTests {
     private fun manager(
         backend: FakeAttributesBackendClient,
         store: AppActorAttributeQueueStore,
+        advertisingIdProvider: () -> String? = { null },
+        appSetIdProvider: () -> String? = { null },
         countryProvider: () -> String? = { "TR" },
     ): AppActorAttributesManager {
         val identityStore = mockk<AppActorIdentityStore>(relaxed = true)
@@ -718,6 +782,8 @@ class AppActorAttributesManagerTests {
             appVersionProvider = { "1.2.3" },
             platformInfoProvider = { AppActorPlatformInfo("flutter", "0.0.8") },
             countryProvider = countryProvider,
+            advertisingIdProvider = advertisingIdProvider,
+            appSetIdProvider = appSetIdProvider,
         )
     }
 
