@@ -42,6 +42,7 @@ internal class PlayDeviceIdentifiers(
                 throw cause
             }
             is CancellationException -> throw cause
+            is VirtualMachineError -> throw cause
             else -> null
         }
     } catch (_: ReflectiveOperationException) {

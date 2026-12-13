@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep device identifier collection running when customer info, offerings or remote config refresh within the same session.
 - Align campaign source fields and reject invisible URL values. Serialize automatic GAID delivery with identifier changes, ignore stale lookups and bound Play Services calls. Empty links are safe before configure.
 - Added 33 integration identifier keys while preserving the original nine wire values.
 - Added `collectAttributionFromUrl` for campaign parameters and TikTok, Google and Meta click IDs.

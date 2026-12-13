@@ -899,7 +899,8 @@ public object AppActor {
     public suspend fun collectDeviceIdentifiers() {
         executeWrite { snapshot ->
             snapshot.runtime.attributesManager.collectDeviceIdentifiers(snapshot.appUserId) {
-                runtime === snapshot.runtime && identityEpoch == snapshot.epoch &&
+                runtime?.sessionId == snapshot.runtime.sessionId &&
+                    identityEpoch == snapshot.epoch &&
                     snapshot.runtime.identityStore.currentAppUserId == snapshot.appUserId
             }
         }

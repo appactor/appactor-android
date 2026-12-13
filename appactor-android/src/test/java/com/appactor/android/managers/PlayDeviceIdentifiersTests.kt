@@ -44,6 +44,12 @@ class PlayDeviceIdentifiersTests {
     }
 
     @Test
+    fun `reflection propagates virtual machine errors`() {
+        val play = PlayDeviceIdentifiers(context) { FatalClient::class.java }
+        assertThrows(OutOfMemoryError::class.java) { play.advertisingId() }
+    }
+
+    @Test
     fun `limited tracking does not call the identifier getter`() {
         val play = PlayDeviceIdentifiers(context) { LimitedClient::class.java }
         LimitedClient.reads = 0
@@ -67,6 +73,11 @@ class PlayDeviceIdentifiersTests {
     @Suppress("UNUSED_PARAMETER")
     object InterruptedClient {
         @JvmStatic fun getAdvertisingIdInfo(context: Context): Nothing = throw InterruptedException()
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    object FatalClient {
+        @JvmStatic fun getAdvertisingIdInfo(context: Context): Nothing = throw OutOfMemoryError("synthetic")
     }
 
     @Suppress("UNUSED_PARAMETER")
