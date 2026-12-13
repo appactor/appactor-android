@@ -25,13 +25,16 @@ import com.appactor.android.storage.AppActorQueuedAttributeMutation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicLong
 
 internal class AppActorAttributesManager(
     private val backendClient: AppActorBackendClient,
@@ -45,6 +48,8 @@ internal class AppActorAttributesManager(
     private val countryProvider: () -> String?,
 ) {
     private val queueMutex = Mutex()
+    // A manual change wins even if the Play Services read started before the DELETE completed.
+    private val advertisingRevision = AtomicLong()
     // One flush per user at a time: concurrent flushes of a queue would send it twice, and a
     // DELETE could overtake the PATCH that creates the user on the server and find no user.
     private val flushMutexes = mutableMapOf<String, Mutex>()
@@ -119,6 +124,7 @@ internal class AppActorAttributesManager(
             return
         }
         AppActorAttributesValidation.validateIntegrationIdentifierValue(value)
+        if (normalizedType == AppActorIntegrationIdentifier.GpsAdid.wireValue) advertisingRevision.incrementAndGet()
         enqueue(appUserId) { existing ->
             existing.copy(
                 integrationIdentifiers = (existing.integrationIdentifiers + (normalizedType to value))
@@ -134,6 +140,7 @@ internal class AppActorAttributesManager(
         type: String,
     ) {
         val normalizedType = AppActorAttributesValidation.normalizeIntegrationIdentifierType(type)
+        if (normalizedType == AppActorIntegrationIdentifier.GpsAdid.wireValue) advertisingRevision.incrementAndGet()
         enqueue(appUserId) { existing ->
             existing.copy(
                 integrationIdentifiers = existing.integrationIdentifiers - normalizedType,
@@ -174,9 +181,15 @@ internal class AppActorAttributesManager(
         }
     }
 
-    suspend fun collectDeviceIdentifiers(appUserId: String) {
+    private suspend fun readPlayId(read: () -> String?): String? =
+        withTimeoutOrNull(2_500L) { runInterruptible(Dispatchers.IO, read) }
+
+    suspend fun collectDeviceIdentifiers(appUserId: String, isCurrent: () -> Boolean = { true }) {
+        val revision = advertisingRevision.get()
         collectAutomaticProfileContext(appUserId)
-        val appSetId = withContext(Dispatchers.IO) { appSetIdProvider() }
+        if (!isCurrent()) return
+        val appSetId = readPlayId(appSetIdProvider)
+        if (!isCurrent()) return
         val ids = buildMap {
             put("appactor_install_id", identityStore.installId)
             appSetId?.let { put(AppActorIntegrationIdentifier.AppSetId.wireValue, it) }
@@ -185,14 +198,17 @@ internal class AppActorAttributesManager(
         if (!flushPending(appUserId)) return
 
         // Never persist an advertising ID for replay after the user has opted out.
-        val gaid = withContext(Dispatchers.IO) { advertisingIdProvider() } ?: return
-        if (queueMutex.withLock { isCleared }) return
-        try {
-            postIdentifier(appUserId, AppActorIntegrationIdentifier.GpsAdid.wireValue, gaid)
-        } catch (error: Throwable) {
-            throwIfCancellation(error)
-            val failure = error.toAppActorError(defaultMessage = "Advertising ID delivery failed.")
-            if (!failure.isTransient) throw failure
+        if (!isCurrent() || revision != advertisingRevision.get()) return
+        val gaid = readPlayId(advertisingIdProvider) ?: return
+        flushMutex(appUserId).withLock {
+            if (queueMutex.withLock { isCleared } || !isCurrent() || revision != advertisingRevision.get()) return
+            try {
+                postIdentifier(appUserId, AppActorIntegrationIdentifier.GpsAdid.wireValue, gaid)
+            } catch (error: Throwable) {
+                throwIfCancellation(error)
+                val failure = error.toAppActorError(defaultMessage = "Advertising ID delivery failed.")
+                if (!failure.isTransient) throw failure
+            }
         }
     }
 
@@ -201,8 +217,7 @@ internal class AppActorAttributesManager(
         unsetIntegrationIdentifiers = unsetIntegrationIdentifiers - ids.keys,
     )
 
-    suspend fun collectAttributionFromUrl(appUserId: String, url: String) {
-        val fields = AttributionUrl.parse(url)
+    suspend fun collectAttributionFromUrl(appUserId: String, fields: Map<String, String>) {
         if (fields.isEmpty()) return
         enqueueAttributionRequest(
             appUserId, AttributionUrl.attribution(fields).toRequestDTO(), AttributionUrl.identifiers(fields),

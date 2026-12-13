@@ -22,7 +22,10 @@ internal object AttributionUrl {
             } catch (_: IllegalArgumentException) {
                 continue
             }
-            if (decoded.any { it.isISOControl() || it == '\uFFFD' }) continue
+            // Reject malformed UTF-16 without dropping valid supplementary characters.
+            if (decoded.any { it.isISOControl() || it == '\uFFFD' || it == '\u200B' || it == '\uFEFF' } ||
+                decoded.codePoints().anyMatch { it in 0xD800..0xDFFF }
+            ) continue
             val value = decoded.trim()
             val limit = when (key) {
                 "utm_source" -> 64
@@ -40,7 +43,9 @@ internal object AttributionUrl {
 
     fun attribution(fields: Map<String, String>) = AppActorAttribution(
         provider = "deep_link",
-        source = fields["utm_source"],
+        network = fields["utm_source"] ?: "deep_link",
+        providerName = fields["utm_source"] ?: "deep_link",
+        source = fields["utm_source"] ?: "deep_link",
         medium = fields["utm_medium"],
         campaignId = fields["utm_id"],
         campaign = fields["utm_campaign"],

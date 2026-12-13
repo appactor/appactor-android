@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Align campaign source fields and reject invisible URL values. Serialize automatic GAID delivery with identifier changes, ignore stale lookups and bound Play Services calls. Empty links are safe before configure.
 - Added 33 integration identifier keys while preserving the original nine wire values.
 - Added `collectAttributionFromUrl` for campaign parameters and TikTok, Google and Meta click IDs.
 - Added optional Play Services lookups for `gps_adid` and `app_set_id` during explicit device collection. Limited tracking and zero advertising IDs are skipped.

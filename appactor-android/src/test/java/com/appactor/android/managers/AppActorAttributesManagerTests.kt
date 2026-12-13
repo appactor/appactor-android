@@ -38,7 +38,11 @@ import com.appactor.android.storage.AppActorQueuedAttributeMutation
 import com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -278,13 +282,15 @@ class AppActorAttributesManagerTests {
     fun `deep link saves only valid IDs and UTMs for one identity`() = runBlocking {
         val backend = FakeAttributesBackendClient()
         val manager = manager(backend, InMemoryAttributeQueueStore())
-        manager.collectAttributionFromUrl("u", "app://open?ttclid=&gclid=%0A&fbclid=%ZZ&gbraid=${"x".repeat(256)}#?gclid=x")
+        manager.collectAttributionFromUrl("u", AttributionUrl.parse("app://open?ttclid=&gclid=%0A&fbclid=%ZZ&gbraid=${"x".repeat(256)}#?gclid=x"))
         assertTrue(backend.attributionRequests.isEmpty())
-        manager.collectAttributionFromUrl("u", "app://open?ttclid=t&gclid=g&gclid=later&gbraid=b&wbraid=w&fbclid=f" +
-            "&utm_source=shop&utm_medium=cpc&utm_campaign=Big+Sale&utm_term=caf%C3%A9&utm_content=ad&utm_id=42&ip=ignored")
+        manager.collectAttributionFromUrl("u", AttributionUrl.parse("app://open?ttclid=t&gclid=g&gclid=later&gbraid=b&wbraid=w&fbclid=f" +
+            "&utm_source=shop&utm_medium=cpc&utm_campaign=Big+Sale&utm_term=caf%C3%A9&utm_content=ad&utm_id=42&ip=ignored"))
         val request = backend.attributionRequests.single().second
         assertEquals("deep_link", request.provider)
         assertEquals("shop", request.source)
+        assertEquals("shop", request.network)
+        assertEquals("shop", request.providerName)
         assertEquals("cpc", request.medium)
         assertEquals("Big Sale", request.campaign)
         assertEquals("café", request.keyword)
@@ -294,6 +300,80 @@ class AppActorAttributesManagerTests {
         assertEquals(mapOf("fbclid" to JsonPrimitive("f")), request.metadata)
         assertEquals(mapOf("ttclid" to "t", "gclid" to "g", "gbraid" to "b", "wbraid" to "w"),
             backend.integrationRequests.associate { it.second.type to it.second.value })
+    }
+
+    @Test
+    fun `empty links are safe before configuration and parser respects boundaries`() = runBlocking {
+        AppActor.collectAttributionFromUrl("app://open?ignored=x")
+        val fields = AttributionUrl.parse("app://o?fbclid=f&utm_campaign=🔥&utm_medium=%EF%BB%BF&utm_term=%E2%80%8B&utm_content=\uD800")
+        assertEquals(mapOf("fbclid" to "f", "utm_campaign" to "🔥"), fields)
+        assertEquals("f", AttributionUrl.attribution(fields).clickId)
+        assertEquals("g", AttributionUrl.attribution(AttributionUrl.parse("app://o?wbraid=w&gbraid=b&gclid=g")).clickId)
+        for ((key, size) in mapOf("utm_source" to 64, "utm_id" to 120, "gclid" to 255)) {
+            val link = "app://o?$key=" + "x".repeat(size)
+            assertEquals(size, AttributionUrl.parse(link)[key]?.length)
+            assertTrue(AttributionUrl.parse(link + "x").isEmpty())
+        }
+        val link = "app://o?gclid=g#".padEnd(8192, 'x')
+        assertEquals("g", AttributionUrl.parse(link)["gclid"])
+        assertTrue(AttributionUrl.parse(link + "x").isEmpty())
+    }
+
+    @Test
+    fun `an unset or identity change during the GAID lookup invalidates the result`() = runBlocking {
+        for (unset in listOf(true, false)) {
+            val backend = FakeAttributesBackendClient()
+            val store = InMemoryAttributeQueueStore()
+            val started = CompletableDeferred<Unit>()
+            val resume = java.util.concurrent.CountDownLatch(1)
+            var current = true
+            val manager = manager(backend, store, advertisingIdProvider = {
+                started.complete(Unit)
+                resume.await()
+                "12345678-1234-1234-1234-123456789abc"
+            })
+            val collecting = async { manager.collectDeviceIdentifiers("u") { current } }
+            try {
+                withTimeout(5_000) { started.await() }
+                if (unset) manager.unsetIntegrationIdentifier("u", "gps_adid") else current = false
+            } finally {
+                resume.countDown()
+            }
+            collecting.await()
+            assertTrue(backend.integrationRequests.none { it.second.type == "gps_adid" })
+            if (unset) assertEquals("gps_adid", backend.integrationDeleteRequests.single().second)
+            assertNull(store.load("u"))
+        }
+    }
+
+    @Test
+    fun `cancelling collection interrupts IPC and a failed GAID post is not replayed`() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        val started = CompletableDeferred<Unit>()
+        val interrupted = CompletableDeferred<Unit>()
+        val manager = manager(backend, store, advertisingIdProvider = {
+            started.complete(Unit)
+            try {
+                Thread.sleep(10_000)
+            } finally {
+                interrupted.complete(Unit)
+            }
+            null
+        })
+        val collecting = async { manager.collectDeviceIdentifiers("u") }
+        withTimeout(5_000) { started.await() }
+        collecting.cancelAndJoin()
+        assertTrue(interrupted.isCompleted)
+        val offline = manager(backend, store, advertisingIdProvider = {
+            backend.failMutations = true
+            "12345678-1234-1234-1234-123456789abc"
+        })
+        offline.collectDeviceIdentifiers("u")
+        assertNull(store.load("u"))
+        backend.failMutations = false
+        offline.flushPending("u")
+        assertTrue(backend.integrationRequests.none { it.second.type == "gps_adid" })
     }
 
     @Test

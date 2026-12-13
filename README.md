@@ -124,6 +124,8 @@ for GAID (`gps_adid`) or `com.google.android.gms:play-services-appset` for
 Play Services. The SDK skips GAID when tracking is limited or the UUID is
 zero. It never queues the automatically read GAID for offline replay. Call
 again after connectivity returns to retry. The SDK adds no ad ID permission.
+Each lookup has a 2.5 second coroutine timeout. Clearing GAID or switching
+users while a lookup runs invalidates that result.
 
 Integration identifiers and acquisition attribution have dedicated routes. Use
 `AppActor.shared.setIntegrationIdentifier()` for integration IDs, and
@@ -141,9 +143,12 @@ metadata separately from `fbc`.
 
 `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content` and
 `utm_id` map to source, medium, campaign, keyword, creative and campaign ID.
-The first valid value wins. Empty values, control characters and oversized
-values are skipped. Limits in UTF-16 units are 8192 per link, 64 for source,
-120 for campaign ID and 255 for other values. No full URL or IP is sent.
+The provider is `deep_link`. The first valid `utm_source` sets `source`,
+`network` and `provider_name`, with `deep_link` as the fallback. The first
+valid value wins per key. Empty values, control characters, zero-width spaces,
+byte order marks and oversized values are skipped. Limits in UTF-16 units
+are 8192 per link, 64 for source, 120 for campaign ID and 255 for other
+values. No full URL or IP is sent.
 
 `AppActorIntegrationIdentifier` supports 42 keys, including separate
 `onesignal_id` and `onesignal_external_id` values. The string API remains available.
