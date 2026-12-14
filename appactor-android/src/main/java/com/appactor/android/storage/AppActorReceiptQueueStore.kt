@@ -282,7 +282,9 @@ internal class AppActorAtomicJsonReceiptQueueStore(
         val staleThresholdMillis = nowMillis - STALE_CLAIM_THRESHOLD_MILLIS
         val ready = mutableListOf<AppActorReceiptQueueItem>()
 
-        current.entries.forEach { entry ->
+        val coolingDown = (getRateLimitCooldownMillis() ?: 0L) > nowMillis
+        current.entries.sortedByDescending { it.value.phase == AppActorReceiptQueuePhase.NeedsFinish }.forEach { entry ->
+            if (coolingDown && entry.value.phase != AppActorReceiptQueuePhase.NeedsFinish) return@forEach
             if (ready.size >= limit) return@forEach
             val item = entry.value
             val shouldClaim = when (item.phase) {
@@ -294,7 +296,7 @@ internal class AppActorAtomicJsonReceiptQueueStore(
 
             if (shouldClaim) {
                 val claimed = item.copy(
-                    phase = AppActorReceiptQueuePhase.Posting,
+                    phase = if (item.phase == AppActorReceiptQueuePhase.NeedsFinish) item.phase else AppActorReceiptQueuePhase.Posting,
                     claimedAtMillis = nowMillis,
                     lastUpdatedAtMillis = nowMillis,
                 )

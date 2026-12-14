@@ -2,10 +2,8 @@ package com.appactor.android.managers
 
 import android.os.Build
 import com.appactor.android.backend.client.AppActorBackendClient
-import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.client.AppActorBackendJson
-import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
@@ -29,7 +27,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.IOException
 import java.util.Locale
 
 internal class AppActorCustomerManager(
@@ -216,7 +213,7 @@ internal class AppActorCustomerManager(
             val fallback = if (!forceRefresh) {
                 cacheStore.load(appUserId)
                     ?.takeIf {
-                        shouldFallbackToCache(throwable) &&
+                        (shouldFallbackToCache(throwable) || throwable is IllegalStateException) &&
                             it.payload.isNotBlank() &&
                             isWithinOfflineGrace(it.cachedAtMillis)
                     }
@@ -251,8 +248,17 @@ internal class AppActorCustomerManager(
         envelope: AppActorCustomerEnvelopeDTO,
         eTag: String?,
         verified: Boolean,
-    ) {
-        saveEnvelope(appUserId, envelope, eTag, verified)
+        productEntitlements: Map<String, List<String>>,
+    ): AppActorCustomerInfo {
+        // The response is authoritative even if the cache is full or unavailable.
+        val info = envelope.toModel(productEntitlements).copy(verification = AppActorVerificationResult.from(verified))
+        try {
+            saveEnvelope(appUserId, envelope, eTag, verified)
+        } catch (failure: Exception) {
+            throwIfCancellation(failure)
+            com.appactor.android.internal.logging.AppActorLogger.warn("Could not cache the accepted purchase response")
+        }
+        return info
     }
 
     fun resetFreshness(appUserId: String) {
@@ -335,19 +341,6 @@ internal class AppActorCustomerManager(
         val ageMillis = dateProviderMillis() - cachedAtMillis
         return ageMillis in -AppActorOfflineEntitlementManager.MAX_CLOCK_BACKWARD_DRIFT_MILLIS..
             AppActorOfflineEntitlementManager.CUSTOMER_CACHE_TTL_MILLIS
-    }
-
-    private fun shouldFallbackToCache(throwable: Throwable): Boolean {
-        return when (throwable) {
-            is AppActorBackendException.Network -> true
-            is AppActorBackendException.Signature ->
-                throwable.result == AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
-            // 429 too, as on iOS: a rate-limited user keeps the cached customer.
-            is AppActorBackendException.Http -> throwable.statusCode >= 500 || throwable.statusCode == 429
-            is IOException -> true
-            is IllegalStateException -> true
-            else -> false
-        }
     }
 
     private companion object {

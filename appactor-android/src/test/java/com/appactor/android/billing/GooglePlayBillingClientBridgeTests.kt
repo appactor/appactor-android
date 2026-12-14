@@ -78,6 +78,34 @@ class GooglePlayBillingClientBridgeTests {
     }
 
     @Test
+    fun `batches by Play type with at most twenty distinct ids`() = runBlocking {
+        for (count in listOf(25, 45)) {
+            val products = (1..count).map { AppActorBillingQueryProduct("sku$it", AppActorProductType.Subscription) }
+            val batches = billingQueryBatches(products + products.first() + AppActorBillingQueryProduct("other", AppActorProductType.Consumable))
+            assertEquals(products, batches.dropLast(1).flatten())
+            assertEquals((count + 19) / 20 + 1, batches.size)
+            assertTrue(batches.all { it.size <= 20 })
+            val fake = FakeBillingClient()
+            val bridge = GooglePlayBillingClientBridge(context, billingClientFactory = { _, _ -> fake })
+            bridge.queryProductDetails(products)
+            assertEquals((count + 19) / 20, fake.queryProductDetailsCalls)
+            bridge.shutdown()
+        }
+    }
+
+    @Test
+    fun `mixed checkout does not promote pending to purchased`() {
+        val paid = playPurchase("paid", "monthly", false)
+        val pending = Purchase("""{"productIds":["other"],"purchaseToken":"unpaid","purchaseState":4}""", "signature")
+        val ok = billingResult(BillingClient.BillingResponseCode.OK)
+        val result = ok.toLaunchResult(AppActorProductType.Subscription, listOf(paid, pending))
+        assertEquals("paid", (result as AppActorBillingLaunchResult.Purchased).purchases.single().purchaseToken)
+        val waiting = ok.toLaunchResult(AppActorProductType.Subscription, listOf(paid, pending), expectedProductId = "other")
+        assertEquals("unpaid", (waiting as AppActorBillingLaunchResult.Pending).purchases.single().purchaseToken)
+        assertTrue(ok.toLaunchResult(AppActorProductType.Subscription, listOf(pending)) is AppActorBillingLaunchResult.Pending)
+    }
+
+    @Test
     fun `a pending prepaid plan update is a pending purchase of the new token`() {
         val result = billingResult(BillingClient.BillingResponseCode.OK)
             .toLaunchResult(AppActorProductType.Subscription, listOf(pendingPrepaidUpdatePurchase()))
@@ -273,6 +301,24 @@ class GooglePlayBillingClientBridgeTests {
 
         assertEquals(1, fakeBillingClient.startConnectionCalls)
         assertEquals(1, fakeBillingClient.queryProductDetailsCalls)
+    }
+
+    @Test
+    fun `billing unavailable fails queued acknowledgement without waiting for reconnect`() = runBlocking {
+        val fake = FakeBillingClient(
+            initialReady = false,
+            connectResults = ArrayDeque(listOf(BillingClient.BillingResponseCode.BILLING_UNAVAILABLE)),
+        )
+        val bridge = GooglePlayBillingClientBridge(context = context, billingClientFactory = { _, _ -> fake })
+        try {
+            val error = withTimeout(3000) {
+                runCatching { bridge.acknowledgePurchase("token") }.exceptionOrNull()
+            }
+            assertTrue(error is AppActorError.InvalidConfiguration)
+            assertEquals(1, fake.startConnectionCalls)
+        } finally {
+            bridge.shutdown()
+        }
     }
 
     @Test

@@ -3,6 +3,8 @@ package com.appactor.android.managers
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendClient
+import com.appactor.android.backend.client.AppActorBackendException
+import com.appactor.android.models.AppActorError
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorRemoteConfigItemDTO
@@ -90,6 +92,56 @@ class AppActorRemoteConfigManagerTests {
 
         assertEquals("1.2.3", configs["min_version"]?.stringValue)
         assertEquals("req_remote_304", manager.requestId())
+    }
+
+    @Test
+    fun `unsigned 403 and 404 and verified rate limits retain cached RemoteConfig`() = runBlocking {
+        for (status in listOf(403, 404, 429)) {
+            val cacheStore = createCacheStore("remote-config-fallback")
+            cacheStore.save(
+                appUserId = null,
+                appVersion = "1.0.0",
+                country = "TR",
+                payload = AppActorBackendJson.instance.encodeToString(sampleEnvelope()),
+                eTag = "\"etag_remote\"",
+                verified = true,
+            )
+            val mockClient = mockk<AppActorBackendClient>(relaxed = true)
+            coEvery { mockClient.getRemoteConfigs(any(), any(), any(), any()) } throws com.appactor.android.backend.client.AppActorBackendException.Http(statusCode = status, signatureVerified = status == 429)
+            val manager = createManager(
+                backendClient = mockClient,
+                cacheStore = cacheStore,
+            )
+
+            val configs = manager.getRemoteConfigs(appUserId = "")
+
+            assertTrue(configs.items.isNotEmpty())
+            assertEquals(true, configs["has_rating"]?.boolValue)
+        }
+    }
+
+    @Test
+    fun `cold public probe uses only the current users cache on unsigned errors or timeout`() = runBlocking {
+        for (status in listOf(403, 404, 408)) {
+            val cache = createCacheStore("user-probe-$status")
+            cache.save(
+                appUserId = "user_a", appVersion = "1.0.0", country = "TR",
+                payload = AppActorBackendJson.instance.encodeToString(sampleEnvelope()),
+                eTag = "stored", verified = true,
+            )
+            val client = mockk<AppActorBackendClient>()
+            coEvery { client.getRemoteConfigs(null, any(), any(), any()) } throws
+                AppActorBackendException.Http(statusCode = status, signatureVerified = status == 408)
+            val manager = createManager(backendClient = client, cacheStore = cache)
+            assertEquals(true, manager.getRemoteConfigs("user_a")["has_rating"]?.boolValue)
+            assertTrue(runCatching { manager.getRemoteConfigs("user_b") }.exceptionOrNull() is AppActorError.Unknown)
+        }
+    }
+
+    @Test
+    fun `verified rejection cannot trigger offline fallback through wrapped error`() {
+        val denied = AppActorBackendException.Http(statusCode = 403, signatureVerified = true)
+        assertTrue(!shouldFallbackToCache(AppActorError.Unknown("denied", denied)))
     }
 
     @Test

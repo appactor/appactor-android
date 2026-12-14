@@ -25,15 +25,60 @@ import com.appactor.android.storage.AppActorAtomicJsonPostedLedgerStore
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
 import com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore
 import com.appactor.android.storage.AppActorSharedPrefsIdentityStore
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 
 internal class AppActorRuntimeFactory(
     private val storeAdapterFactory: (Context) -> AppActorStoreAdapter,
     private val appVersionProvider: (Context) -> String?,
     private val countryProvider: () -> String?,
 ) {
+
+    // No SDK singleton, lifecycle observers, identification, attribution or startup sync.
+    suspend fun drainHeadless(configuration: AppActorConfiguration, queue: AppActorAtomicJsonReceiptQueueStore): Boolean {
+        val context = configuration.applicationContext
+        val identity = AppActorSharedPrefsIdentityStore(context)
+        if (identity.currentAppUserId == null) return true
+        val backend = AppActorHttpBackendClient(configuration)
+        val cache = AppActorETagManager(
+            diskStore = AppActorCacheDiskStore(context),
+            responseVerificationEnabled = configuration.options.verifyResponseSignatures ||
+                configuration.options.requireResponseSignatures,
+        )
+        val catalog = AppActorOfflineProductCatalogStore(cache)
+        val adapter = storeAdapterFactory(context)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + appActorBackgroundExceptionHandler)
+        try {
+            val offerings = AppActorOfferingsManager(
+                backendClient = backend, cacheStore = AppActorOfferingsCacheStore(cache),
+                offlineProductCatalogStore = catalog, storeAdapter = adapter, backgroundScope = scope,
+            )
+            val customer = AppActorCustomerManager(
+                configuration = configuration, backendClient = backend, cacheStore = AppActorCustomerCacheStore(cache),
+                identityStore = identity, offeringsManager = offerings, offlineProductCatalogStore = catalog,
+                storeAdapter = adapter, backgroundScope = scope,
+            )
+            val worker = AppActorPaymentProcessor(
+                configuration, backend, adapter, queue, AppActorAtomicJsonPostedLedgerStore(context),
+                customer, identity, offerings, catalog, context.packageName, backgroundScope = scope, headless = true,
+            )
+            return try {
+                worker.drainForScheduler()
+            } finally {
+                worker.shutdown()
+            }
+        } finally {
+            scope.cancel()
+            adapter.shutdown()
+            // Shared catalog and customer fetches use a separate scope and may still write caches.
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.join() }
+        }
+    }
 
     fun create(
         configuration: AppActorConfiguration,

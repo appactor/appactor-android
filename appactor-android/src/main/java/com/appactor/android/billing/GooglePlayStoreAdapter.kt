@@ -133,7 +133,7 @@ internal class GooglePlayStoreAdapter(
             if (resolvedFromActive.isNotEmpty()) {
                 resolvedFromActive
             } else {
-                update.purchases.flatMap { payload ->
+                update.purchases.filter { it.purchaseState == AppActorStorePurchaseState.Purchased }.flatMap { payload ->
                     payload.products.map { productId ->
                         val payloadRequest = AppActorStoreProductRequest(
                             productId = productId,
@@ -248,7 +248,9 @@ internal class GooglePlayStoreAdapter(
     override suspend fun queryActivePurchases(): List<AppActorStorePurchase> {
         connect()
         val subscriptions = billingClient.queryPurchases(AppActorProductType.Subscription)
+            .filter { it.purchaseState == AppActorStorePurchaseState.Purchased }
         val inAppPurchases = billingClient.queryPurchases(AppActorProductType.NonConsumable)
+            .filter { it.purchaseState == AppActorStorePurchaseState.Purchased }
         val missingPlanSubProductIds = subscriptions
             .filter { payload ->
                 payload.products.any { productId -> loadTokenPlan(payload.purchaseToken, productId) == null }

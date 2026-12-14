@@ -3,6 +3,7 @@ package com.appactor.android.api
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import com.appactor.android.pipeline.AppActorRetryConfiguration
 import android.os.Handler
 import android.os.Looper
 import com.appactor.android.backend.client.AppActorBackendException
@@ -25,6 +26,7 @@ import com.appactor.android.internal.runtime.AppActorStartupCoordinatorHost
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.managers.AppActorCustomerManager
 import com.appactor.android.managers.AttributionUrl
+import com.appactor.android.managers.shouldFallbackToCache
 import com.appactor.android.managers.normalizeAlpha2Country
 import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributeValue
@@ -59,7 +61,13 @@ import com.appactor.android.pipeline.AppActorPurchaseUpdateProcessingResult
 import com.appactor.android.storage.isAnonymousAppUserId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -85,6 +93,8 @@ public object AppActor {
     @Volatile
     private var runtime: AppActorRuntimeState? = null
     private val transitionMutex = Mutex()
+    private var headlessDrain: Job? = null
+    private const val HEADLESS_DRAIN_TIMEOUT_MS = 60_000L
     private var preconfiguredCallbacks = AppActorCallbackState()
     // The app's bundled fallback offerings, for the whole process as on iOS: every runtime gets
     // it when installed, so it outlives reset(). Under the lock installRuntime takes.
@@ -422,6 +432,7 @@ public object AppActor {
         val wipe = CompletableDeferred<Unit>()
         var earlierWipe: CompletableDeferred<Unit>? = null
         val currentRuntime = transitionMutex.withLock {
+            stopHeadlessDrainLocked()
             bumpIdentityEpochLocked()
             // Under the lock the callback setters take too, so none can write the runtime back.
             val currentRuntime = synchronized(this@AppActor) {
@@ -726,7 +737,7 @@ public object AppActor {
             } catch (throwable: Throwable) {
                 throwIfCancellation(throwable)
                 val error = throwable.toPublicAppActorError("Failed to fetch customer info.")
-                if (!error.isTransient) throw error
+                if (!shouldFallbackToCache(error)) throw error
                 val offlineKeys = snapshot.runtime.customerManager.activeEntitlementKeysOffline(snapshot.appUserId)
                 // Only now, since the offline keys read the cache while it is fresh: reset its
                 // freshness so the staleness timer retries at once.
@@ -819,6 +830,45 @@ public object AppActor {
         synchronized(this) {
             runtime?.takeIf { it.identityStore.currentAppUserId != null }?.paymentProcessor
         }
+
+    private suspend fun stopHeadlessDrainLocked() {
+        // Only the worker owns the stores. Its cleanup never takes transitionMutex.
+        headlessDrain?.cancelAndJoin()
+        headlessDrain = null
+    }
+
+    internal suspend fun drainAfterProcessDeath(
+        context: Context,
+        timeoutMillis: Long = HEADLESS_DRAIN_TIMEOUT_MS,
+    ): Boolean = supervisorScope {
+        // Register before starting I/O so configure/reset can always take over the queue.
+        val worker = transitionMutex.withLock {
+            if (resetWipe != null || runtime != null || headlessDrain != null) return@supervisorScope false
+            async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                withTimeoutOrNull(timeoutMillis) {
+                    val queue = com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore(context)
+                    if (queue.snapshot().none { it.phase != com.appactor.android.storage.AppActorReceiptQueuePhase.DeadLettered }) {
+                        return@withTimeoutOrNull false
+                    }
+                    val config = AppActorRetryConfiguration.load(context) ?: return@withTimeoutOrNull true
+                    runtimeFactory.drainHeadless(config, queue)
+                } ?: true
+            }.also { headlessDrain = it }
+        }
+        try {
+            worker.await()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            false // The SDK took over. Do not overwrite its retry schedule.
+        } finally {
+            withContext(NonCancellable) {
+                worker.join()
+                transitionMutex.withLock {
+                    if (headlessDrain === worker) headlessDrain = null
+                }
+            }
+        }
+    }
 
     internal suspend fun drainPendingReceiptsForScheduler(): Boolean {
         val snapshot = synchronized(this) {
@@ -1134,7 +1184,7 @@ public object AppActor {
         return info
     }
 
-    private fun configureInternal(configuration: AppActorConfiguration) {
+    private suspend fun configureInternal(configuration: AppActorConfiguration) {
         require(configuration.apiKey.isNotBlank()) {
             "AppActor apiKey must not be blank."
         }
@@ -1142,6 +1192,7 @@ public object AppActor {
             return
         }
 
+        stopHeadlessDrainLocked()
         AppActorLogger.applyOverride(configuration.options.logLevel)
         val runtimeSessionId = nextRuntimeSessionId()
         var newRuntime = installRuntime(
@@ -1151,6 +1202,10 @@ public object AppActor {
                 onPipelineEvent = { event -> publishReceiptPipelineEvent(runtimeSessionId, event) },
             )
         )
+        runCatching { AppActorRetryConfiguration.save(configuration) }.onFailure {
+            AppActorRetryConfiguration.clear(configuration.applicationContext)
+            AppActorLogger.warn("Could not persist receipt retry configuration")
+        }
         customerInfoStateFlow.value = newRuntime.lastCustomerInfo
         newRuntime.paymentProcessor.onRetryWakeDrained = { info -> publishDrainedCustomerInfo(runtimeSessionId, info) }
         val lifecycleCallbacks = lifecycleCoordinator.registerLifecycleCallbacksIfNeeded(newRuntime)

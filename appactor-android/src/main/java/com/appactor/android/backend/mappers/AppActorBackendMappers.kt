@@ -285,10 +285,10 @@ private fun JsonElement.toAnyValue(): Any? {
     }
 }
 
-private fun String?.toInstantOrNull(): Instant? {
+internal fun String?.toInstantOrNull(): Instant? {
     if (isNullOrBlank()) return null
     return try {
-        Instant.parse(trim())
+        java.time.OffsetDateTime.parse(trim()).toInstant()
     } catch (_: DateTimeParseException) {
         null
     }

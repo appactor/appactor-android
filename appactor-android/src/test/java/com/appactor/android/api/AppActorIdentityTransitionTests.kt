@@ -19,6 +19,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -973,6 +974,8 @@ class AppActorIdentityTransitionTests {
                     options = testOptionsForLocalBackend(),
                 )
             )
+            // This test flow has no replay. configure() launches its collector asynchronously.
+            withTimeout(5_000L) { purchaseUpdates.subscriptionCount.first { it > 0 } }
             scenario(purchaseUpdates, observed)
         }
     }

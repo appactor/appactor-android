@@ -4,8 +4,6 @@ import android.app.job.JobParameters
 import android.app.job.JobService
 import com.appactor.android.api.AppActor
 import com.appactor.android.internal.logging.AppActorLogger
-import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
-import com.appactor.android.storage.AppActorReceiptQueuePhase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -41,9 +39,7 @@ internal class AppActorReceiptRetryJobService : JobService() {
                 needsReschedule = if (processor != null) {
                     processor.drainForScheduler()
                 } else {
-                    AppActorAtomicJsonReceiptQueueStore(applicationContext)
-                        .snapshot()
-                        .any { it.phase != AppActorReceiptQueuePhase.DeadLettered }
+                    AppActor.drainAfterProcessDeath(applicationContext)
                 }
             } catch (throwable: Throwable) {
                 AppActorLogger.warn("[RetryJobService] Receipt retry job failed: ${throwable.message}")

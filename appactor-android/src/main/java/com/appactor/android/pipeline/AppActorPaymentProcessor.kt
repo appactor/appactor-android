@@ -9,6 +9,7 @@ import com.appactor.android.internal.runtime.throwIfCancellation
 import com.appactor.android.backend.dto.AppActorGoogleReceiptResponseDTO
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.billing.AppActorStorePurchase
+import com.appactor.android.billing.AppActorStorePurchaseState
 import com.appactor.android.billing.AppActorStorePurchaseLaunchResult
 import com.appactor.android.cache.AppActorOfflineProductCatalogStore
 import com.appactor.android.managers.AppActorCustomerManager
@@ -37,6 +38,8 @@ import com.appactor.android.storage.AppActorReceiptQueueItem
 import com.appactor.android.storage.AppActorReceiptQueuePhase
 import com.appactor.android.storage.AppActorReceiptQueueStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -68,6 +71,7 @@ internal class AppActorPaymentProcessor(
     private val onPipelineEvent: (AppActorReceiptPipelineEvent) -> Unit = {},
     private val dateProviderMillis: () -> Long = { System.currentTimeMillis() },
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
+    private val headless: Boolean = false,
 ) {
 
     private val purchaseMutex = Mutex()
@@ -122,7 +126,7 @@ internal class AppActorPaymentProcessor(
             }
             drained?.let { onRetryWakeDrained?.invoke(it) }
         },
-        context = configuration.applicationContext,
+        context = configuration.applicationContext.takeUnless { headless },
     )
 
     // Owns the receipt-queue drain / retry / dead-letter engine. The shared
@@ -157,7 +161,7 @@ internal class AppActorPaymentProcessor(
                 emitCallback = emitCallback,
             )
         },
-        scheduleNextRetryWake = { retryWakeScheduler.scheduleNextRetryWake() },
+        scheduleNextRetryWake = { if (!headless) retryWakeScheduler.scheduleNextRetryWake() },
     )
 
     // Owns restore + startup/foreground-sync PLANNING (bulk-restore batch builder,
@@ -300,10 +304,11 @@ internal class AppActorPaymentProcessor(
         purchaseUpdateContextOverrides: Map<String, PurchaseUpdateContext> = emptyMap(),
         emitDeferredPurchaseCallback: Boolean = true,
     ): AppActorPurchaseUpdateProcessingResult? {
-        if (purchases.isEmpty()) return null
+        val paid = purchases.filter { it.purchaseState == AppActorStorePurchaseState.Purchased }
+        if (paid.isEmpty()) return null
         if (appUserIdOverride == null) {
             val overflow = identityTransitionBuffer.bufferIfTransitioning(
-                purchases = purchases,
+                purchases = paid,
                 purchaseUpdateContextOverrides = purchaseUpdateContextOverrides,
                 resolveContext = { purchase -> resolvePurchaseUpdateContext(purchase) },
             )
@@ -329,7 +334,7 @@ internal class AppActorPaymentProcessor(
             processedAppUserId = defaultAppUserId
             val productEntitlements = ensureProductEntitlements()
             var latestCustomer: AppActorCustomerInfo? = null
-            purchases.forEach { purchase ->
+            paid.forEach { purchase ->
                 val updateContext = purchaseUpdateContextOverrides[purchase.purchaseToken]
                     ?: resolvePurchaseUpdateContext(purchase)
                 val receiptAppUserId = updateContext.appUserId?.takeIf { it.isNotBlank() } ?: defaultAppUserId
@@ -414,17 +419,19 @@ internal class AppActorPaymentProcessor(
                 }
 
 	                is AppActorStorePurchaseLaunchResult.Purchased -> {
+                    val paid = launchResult.purchases.filter { it.purchaseState == AppActorStorePurchaseState.Purchased }
+                    if (paid.isEmpty()) return AppActorPurchaseResult.Pending
 	                    val completedContext = clientPurchaseContext.withDeliverySource(
 	                        AppActorClientDeliverySource.PurchaseFlow,
 	                        observedAtMillis = dateProviderMillis(),
 	                    )
 	                    val purchaseResult = pipelineMutex.withLock {
                         val productEntitlements = ensureProductEntitlements()
-                        val primaryPurchase = launchResult.purchases.firstOrNull { purchase ->
+                        val primaryPurchase = paid.firstOrNull { purchase ->
                             target.matches(purchase)
-                        } ?: launchResult.purchases.first()
+                        } ?: paid.first()
                         var primaryOutcome: ProcessingOutcome? = null
-                        launchResult.purchases.forEach { purchase ->
+                        paid.forEach { purchase ->
                             val isPrimary = purchase.purchaseToken == primaryPurchase.purchaseToken
                             val outcome = enqueueAndProcess(
                                 purchase = purchase,
@@ -441,7 +448,7 @@ internal class AppActorPaymentProcessor(
 
                         when (val outcome = requireNotNull(primaryOutcome)) {
                             is ProcessingOutcome.Success -> {
-                                playSnapshotStore.mergePurchases(appUserId, launchResult.purchases)
+                                playSnapshotStore.mergePurchases(appUserId, paid)
                                 AppActorPurchaseResult.Success(
                                     customerInfo = outcome.customerInfo,
                                     purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
@@ -471,7 +478,7 @@ internal class AppActorPaymentProcessor(
                             )
 
                             is ProcessingOutcome.AlreadyPosted -> {
-                                playSnapshotStore.mergePurchases(appUserId, launchResult.purchases)
+                                playSnapshotStore.mergePurchases(appUserId, paid)
                                 AppActorPurchaseResult.Success(
                                     customerInfo = outcome.customerInfo,
                                     purchaseInfo = primaryPurchase.toPurchaseInfo(configuration),
@@ -586,12 +593,13 @@ internal class AppActorPaymentProcessor(
             receiptQueueDrainer.drainAllAssumingLocked(limit)
         }
         drained?.let { onRetryWakeDrained?.invoke(it) }
-        retryWakeScheduler.scheduleNextRetryWake(limit)
+        if (!headless) retryWakeScheduler.scheduleNextRetryWake(limit)
         return queueStore.snapshot().any { it.phase != AppActorReceiptQueuePhase.DeadLettered }
     }
 
     fun shutdown() {
         retryWakeScheduler.shutdown()
+        if (!headless) AppActorRetryConfiguration.clear(configuration.applicationContext)
     }
 
     /**
@@ -655,6 +663,7 @@ internal class AppActorPaymentProcessor(
         sourceIntent: String = SOURCE_INTENT_PURCHASE,
         clientPurchaseContext: AppActorClientPurchaseContext? = null,
     ): ProcessingOutcome {
+        if (purchase.purchaseState != AppActorStorePurchaseState.Purchased) return ProcessingOutcome.Queued
         val normalizedPurchase = normalizePurchaseForPosting(purchase)
         val rawItem = makeQueueItem(
             normalizedPurchase,
@@ -710,10 +719,11 @@ internal class AppActorPaymentProcessor(
         }
         queueStore.upsert(item)
         val mergedItem = queueStore.get(item.key) ?: item
-        return receiptQueueDrainer.processClaimedItem(mergedItem.copy(phase = AppActorReceiptQueuePhase.Posting), productEntitlements)
+        return receiptQueueDrainer.processClaimedItem(mergedItem, productEntitlements)
     }
 
     private suspend fun finalizePostedPurchase(item: AppActorReceiptQueueItem): Boolean {
+        if (item.purchaseState != "PURCHASED") return false
         if (item.finishedOnDevice) return true
         return runCatching {
             if (item.shouldConsume) {
@@ -722,7 +732,10 @@ internal class AppActorPaymentProcessor(
                 storeAdapter.acknowledgePurchase(item.purchaseToken)
             }
             true
-        }.getOrElse { false }
+        }.getOrElse {
+            currentCoroutineContext().ensureActive()
+            false
+        }
     }
 
     /**
