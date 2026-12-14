@@ -757,6 +757,21 @@ internal class GooglePlayBillingClientBridge(
                                 return@launch
                             }
                             if (!connected || !billingClient.isReady) {
+                                // BILLING_UNAVAILABLE has no reconnect scheduled. Complete all
+                                // waiters instead of leaving the head of the queue suspended.
+                                val unavailable = lastSetupResult?.takeIf {
+                                    it.responseCode == BillingResponseCode.BILLING_UNAVAILABLE
+                                }
+                                if (unavailable != null) {
+                                    val error = unavailable.toBillingError("Billing unavailable.")
+                                    inFlightRequest = null
+                                    request.cancel(error)
+                                    val pending = requestQueueMutex.withLock {
+                                        pendingRequests.toList().also { pendingRequests.clear() }
+                                    }
+                                    pending.forEach { it.cancel(error) }
+                                    return@launch
+                                }
                                 var cancelledForShutdown = false
                                 requestQueueMutex.withLock {
                                     if (isShutDown) {
@@ -807,7 +822,7 @@ internal class GooglePlayBillingClientBridge(
                     if (!isShutDown) {
                         bridgeScope.launch {
                             val hasPending = requestQueueMutex.withLock { !isShutDown && pendingRequests.isNotEmpty() }
-                            if (billingClient.isReady && hasPending) {
+                            if (hasPending && (billingClient.isReady || isBillingUnavailable())) {
                                 drainQueuedRequestsInBackground()
                             }
                         }

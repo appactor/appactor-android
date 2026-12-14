@@ -5,6 +5,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
+import com.appactor.android.cache.AppActorCacheDiskStore
+import com.appactor.android.cache.AppActorETagManager
+import com.appactor.android.cache.AppActorOfflineProductCatalog
+import com.appactor.android.cache.AppActorOfflineProductCatalogStore
 import com.appactor.android.internal.runtime.runtimeTestPurchase
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
@@ -41,6 +45,21 @@ class AppActorSessionIsolationTests {
     fun setUp() {
         resetApiTestState()
         AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+    }
+
+    @Test
+    fun `unsigned customer rejection still resolves the signed in users Play purchase`() = runBlocking {
+        val purchase = runtimeTestPurchase().copy(isAcknowledged = true)
+        AppActor.storeAdapterFactory = { FakeStoreAdapter(activePurchases = listOf(purchase)) }
+        val catalog = AppActorOfflineProductCatalogStore(AppActorETagManager(AppActorCacheDiskStore(context)))
+        catalog.save(AppActorOfflineProductCatalog(mapOf("android:${purchase.productId}" to listOf("pro"))))
+        TestBackendServer { jsonResponse("{}", 403) }.use { backend ->
+            AppActor.configure(configuration(backend, appUserId = "user_runtime_123"))
+            val info = AppActor.getCustomerInfo(forceRefresh = true)
+            assertTrue(info.isComputedOffline)
+            assertEquals(setOf("pro"), info.activeEntitlementKeys)
+            AppActor.reset()
+        }
     }
 
     @Test

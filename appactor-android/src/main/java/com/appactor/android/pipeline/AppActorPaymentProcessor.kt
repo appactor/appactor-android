@@ -38,6 +38,8 @@ import com.appactor.android.storage.AppActorReceiptQueueItem
 import com.appactor.android.storage.AppActorReceiptQueuePhase
 import com.appactor.android.storage.AppActorReceiptQueueStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -730,7 +732,10 @@ internal class AppActorPaymentProcessor(
                 storeAdapter.acknowledgePurchase(item.purchaseToken)
             }
             true
-        }.getOrElse { false }
+        }.getOrElse {
+            currentCoroutineContext().ensureActive()
+            false
+        }
     }
 
     /**

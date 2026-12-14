@@ -15,6 +15,14 @@ import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.storage.AppActorAtomicJsonPostedLedgerStore
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
 import com.appactor.android.models.toLegacyOptions
+import com.appactor.android.billing.AppActorStoreAdapter
+import com.appactor.android.pipeline.AppActorRetryConfiguration
+import com.appactor.android.storage.AppActorReceiptQueuePhase
+import com.appactor.android.storage.AppActorSharedPrefsIdentityStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import org.junit.Assert.assertEquals
@@ -51,6 +59,73 @@ class AppActorConfigureTests {
             AppActor.reset()
             assertNull(com.appactor.android.pipeline.AppActorRetryConfiguration.load(context))
         }
+    }
+
+    private class StalledBilling : AppActorStoreAdapter by FakeStoreAdapter() {
+        val started = CompletableDeferred<Unit>()
+        val closed = CompletableDeferred<Unit>()
+
+        override suspend fun acknowledgePurchase(purchaseToken: String) {
+            started.complete(Unit)
+            awaitCancellation()
+        }
+
+        override fun shutdown() {
+            closed.complete(Unit)
+        }
+    }
+
+    private fun prepareColdRetry(config: AppActorConfiguration): StalledBilling {
+        val context = config.applicationContext
+        AppActorRetryConfiguration.save(config)
+        AppActorSharedPrefsIdentityStore(context).setAppUserId("user_android_123")
+        AppActorAtomicJsonReceiptQueueStore(context).upsert(
+            queueItem(phase = AppActorReceiptQueuePhase.NeedsFinish).copy(shouldAcknowledge = true)
+        )
+        return StalledBilling().also { adapter -> AppActor.storeAdapterFactory = { adapter } }
+    }
+
+    @Test
+    fun `configure takes the queue only after stalled cold billing shuts down and does not reschedule`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        stubBackend().use { backend ->
+            val config = AppActorConfiguration(context, "pk_test", baseUrl = backend.baseUrl, options = testOptionsForLocalBackend())
+            val adapter = prepareColdRetry(config)
+            val job = async { AppActor.drainAfterProcessDeath(context) }
+            withTimeout(5000) { adapter.started.await() }
+            AppActor.storeAdapterFactory = {
+                assertTrue(adapter.closed.isCompleted)
+                FakeStoreAdapter()
+            }
+            withTimeout(3000) { AppActor.configure(config) }
+            assertFalse(job.await())
+            assertTrue(AppActor.isConfigured())
+            assertFalse(AppActor.drainAfterProcessDeath(context))
+            AppActor.reset()
+        }
+    }
+
+    @Test
+    fun `reset stops cold billing even without a configured runtime`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val adapter = prepareColdRetry(AppActorConfiguration(context, "pk_test"))
+        val job = async { AppActor.drainAfterProcessDeath(context) }
+        withTimeout(5000) { adapter.started.await() }
+        withTimeout(3000) { AppActor.reset() }
+        assertTrue(adapter.closed.isCompleted)
+        assertFalse(job.await())
+    }
+
+    @Test
+    fun `cold billing timeout keeps unfinished receipt and requests retry`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val adapter = prepareColdRetry(AppActorConfiguration(context, "pk_test"))
+        assertTrue(withTimeout(5000) { AppActor.drainAfterProcessDeath(context, timeoutMillis = 1000) })
+        assertTrue(adapter.started.isCompleted)
+        assertTrue(adapter.closed.isCompleted)
+        val item = AppActorAtomicJsonReceiptQueueStore(context).snapshot().single()
+        assertEquals(AppActorReceiptQueuePhase.NeedsFinish, item.phase)
+        assertEquals(0, item.retryCount)
     }
 
     @Test

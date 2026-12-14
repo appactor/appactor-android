@@ -304,6 +304,24 @@ class GooglePlayBillingClientBridgeTests {
     }
 
     @Test
+    fun `billing unavailable fails queued acknowledgement without waiting for reconnect`() = runBlocking {
+        val fake = FakeBillingClient(
+            initialReady = false,
+            connectResults = ArrayDeque(listOf(BillingClient.BillingResponseCode.BILLING_UNAVAILABLE)),
+        )
+        val bridge = GooglePlayBillingClientBridge(context = context, billingClientFactory = { _, _ -> fake })
+        try {
+            val error = withTimeout(3000) {
+                runCatching { bridge.acknowledgePurchase("token") }.exceptionOrNull()
+            }
+            assertTrue(error is AppActorError.InvalidConfiguration)
+            assertEquals(1, fake.startConnectionCalls)
+        } finally {
+            bridge.shutdown()
+        }
+    }
+
+    @Test
     fun `failed connection keeps queued requests until a later successful connect`() = runBlocking {
         val fakeBillingClient = FakeBillingClient(
             initialReady = false,

@@ -28,7 +28,10 @@ import com.appactor.android.storage.AppActorSharedPrefsIdentityStore
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 
 internal class AppActorRuntimeFactory(
     private val storeAdapterFactory: (Context) -> AppActorStoreAdapter,
@@ -72,6 +75,8 @@ internal class AppActorRuntimeFactory(
         } finally {
             scope.cancel()
             adapter.shutdown()
+            // Shared catalog and customer fetches use a separate scope and may still write caches.
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.join() }
         }
     }
 

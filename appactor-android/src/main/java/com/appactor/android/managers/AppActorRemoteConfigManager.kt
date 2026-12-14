@@ -8,7 +8,6 @@ import com.appactor.android.cache.AppActorRemoteConfigsCacheStore
 import com.appactor.android.models.AppActorConfigValue
 import com.appactor.android.models.AppActorConfigValueType
 import com.appactor.android.models.AppActorDiagnosticsDataSource
-import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorRemoteConfigItem
 import com.appactor.android.models.AppActorRemoteConfigs
 import java.util.Locale
@@ -95,7 +94,7 @@ internal class AppActorRemoteConfigManager(
             // public app's probe has fallen back to its stored public entry. A user-scoped app
             // keeps only the user's entry, since each online probe discards the public one.
             else -> probe.getOrElse { error ->
-                if ((error as? AppActorError)?.isTransient != true) throw error
+                if (!shouldFallbackToCache(error)) throw error
                 storedConfigs(userContext, clearGenerationAtStart) ?: throw error
             }
         }
