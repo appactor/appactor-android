@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.6
+
+- Declare `android.permission.INTERNET` in `appactor-android`'s `AndroidManifest.xml` so host apps do not fail with `SecurityException` if they omit it.
+- Add `-dontwarn com.google.errorprone.annotations.**` to `consumer-rules.pro` to prevent R8 Full Mode build failures on transitive Tink annotations.
+
 ## 3.0.5
 
 - Enforce Android Limit Ad Tracking (LAT) opt-out: emit `$limitAdTracking`, delete `gps_adid` / `fire_adid` when opted out, and never persist GAID or Amazon Fire advertising IDs to SharedPreferences.
