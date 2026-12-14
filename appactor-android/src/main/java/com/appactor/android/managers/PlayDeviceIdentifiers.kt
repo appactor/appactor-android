@@ -1,22 +1,44 @@
 package com.appactor.android.managers
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import com.appactor.android.models.AppActorIntegrationIdentifier
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
+
+/** A missing result means the tracking preference is unknown. */
+internal data class AdvertisingInfo(
+    val id: String?,
+    val limitAdTracking: Boolean,
+    val type: AppActorIntegrationIdentifier = AppActorIntegrationIdentifier.GpsAdid,
+)
 
 /** Optional Play Services APIs. Only invoked on the IO dispatcher after explicit opt-in. */
 internal class PlayDeviceIdentifiers(
     private val context: Context,
     private val resolve: (String) -> Class<*> = { Class.forName(it) },
 ) {
-    fun advertisingId(): String? = optional {
+    fun advertisingId(): AdvertisingInfo? {
+        val google = googleAdvertisingId()
+        if (google != null || !Build.MANUFACTURER.equals("Amazon", ignoreCase = true)) return google
+        return optional {
+            val resolver = context.contentResolver
+            val limited = Settings.Secure.getInt(resolver, "limit_ad_tracking", 1) != 0
+            val id = advertisingId(limited) { Settings.Secure.getString(resolver, "advertising_id") }
+            AdvertisingInfo(id, limited, AppActorIntegrationIdentifier.FireAdid)
+        }
+    }
+
+    private fun googleAdvertisingId(): AdvertisingInfo? = optional {
         val client = resolve("com.google.android.gms.ads.identifier.AdvertisingIdClient")
         val info = client.getMethod("getAdvertisingIdInfo", Context::class.java).invoke(null, context)
             ?: return@optional null
         val limited = info.javaClass.getMethod("isLimitAdTrackingEnabled").invoke(info) as? Boolean
             ?: return@optional null
-        advertisingId(limited) { info.javaClass.getMethod("getId").invoke(info) as? String }
+        val id = advertisingId(limited) { optional { info.javaClass.getMethod("getId").invoke(info) as? String } }
+        AdvertisingInfo(id, limited)
     }
 
     fun appSetId(): String? = optional {
@@ -33,7 +55,7 @@ internal class PlayDeviceIdentifiers(
 
     // The host can include either library independently. Missing or incompatible services
     // must not prevent collection of the other identifier or the existing install ID.
-    private inline fun optional(read: () -> String?): String? = try {
+    private inline fun <T> optional(read: () -> T?): T? = try {
         read()
     } catch (error: InvocationTargetException) {
         when (val cause = error.cause) {
@@ -49,9 +71,9 @@ internal class PlayDeviceIdentifiers(
         null
     } catch (_: LinkageError) {
         null
-    } catch (_: IllegalArgumentException) {
-        null
-    } catch (_: SecurityException) {
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: RuntimeException) {
         null
     }
 

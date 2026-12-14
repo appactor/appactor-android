@@ -31,10 +31,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
+
+internal const val RECEIPT_FLUSH_TIMEOUT_MS = 2_500L
 
 internal class AppActorAttributesManager(
     private val backendClient: AppActorBackendClient,
@@ -43,12 +46,13 @@ internal class AppActorAttributesManager(
     private val packageName: String,
     private val appVersionProvider: () -> String?,
     private val platformInfoProvider: () -> AppActorPlatformInfo? = { null },
-    private val advertisingIdProvider: () -> String? = { null },
+    private val appBuildProvider: () -> String? = { null },
+    private val advertisingIdProvider: () -> AdvertisingInfo? = { null },
     private val appSetIdProvider: () -> String? = { null },
     private val countryProvider: () -> String?,
 ) {
     private val queueMutex = Mutex()
-    // A manual change wins even if the Play Services read started before the DELETE completed.
+    // A later collection or manual change supersedes a slow Play Services lookup.
     private val advertisingRevision = AtomicLong()
     // One flush per user at a time: concurrent flushes of a queue would send it twice, and a
     // DELETE could overtake the PATCH that creates the user on the server and find no user.
@@ -124,7 +128,11 @@ internal class AppActorAttributesManager(
             return
         }
         AppActorAttributesValidation.validateIntegrationIdentifierValue(value)
-        if (normalizedType == AppActorIntegrationIdentifier.GpsAdid.wireValue) advertisingRevision.incrementAndGet()
+        if (isAdvertisingId(normalizedType)) {
+            val revision = advertisingRevision.incrementAndGet()
+            sendAdvertisingId(appUserId, normalizedType, value, revision, isCurrent = { true }, automatic = false)
+            return
+        }
         enqueue(appUserId) { existing ->
             existing.copy(
                 integrationIdentifiers = (existing.integrationIdentifiers + (normalizedType to value))
@@ -140,25 +148,50 @@ internal class AppActorAttributesManager(
         type: String,
     ) {
         val normalizedType = AppActorAttributesValidation.normalizeIntegrationIdentifierType(type)
-        if (normalizedType == AppActorIntegrationIdentifier.GpsAdid.wireValue) advertisingRevision.incrementAndGet()
-        enqueue(appUserId) { existing ->
-            existing.copy(
-                integrationIdentifiers = existing.integrationIdentifiers - normalizedType,
-                unsetIntegrationIdentifiers = (existing.unsetIntegrationIdentifiers + normalizedType)
-                    .distinct()
-                    .takeLastBounded(MAX_PENDING_INTEGRATION_IDENTIFIERS),
-            )
-        }
+        if (isAdvertisingId(normalizedType)) advertisingRevision.incrementAndGet()
+        enqueue(appUserId) { it.withoutIdentifier(normalizedType) }
         flushPending(appUserId)
     }
 
-    suspend fun collectAutomaticProfileContext(appUserId: String) {
+    private fun AppActorQueuedAttributeMutation.withoutIdentifier(type: String) = copy(
+        integrationIdentifiers = integrationIdentifiers - type,
+        unsetIntegrationIdentifiers = (unsetIntegrationIdentifiers + type).distinct()
+            .takeLastBounded(MAX_PENDING_INTEGRATION_IDENTIFIERS),
+    )
+
+    private fun isAdvertisingId(type: String) =
+        type.equals(AppActorIntegrationIdentifier.GpsAdid.wireValue, ignoreCase = true) ||
+            type.equals(AppActorIntegrationIdentifier.FireAdid.wireValue, ignoreCase = true)
+
+    // Receipts can originate from the billing listener, a retry, or a bulk sync.
+    // Wait only for this receipt's owner. Never stamp another user's receipt with this device's profile.
+    suspend fun prepareForReceipt(
+        appUserId: String,
+        timeoutMillis: Long = RECEIPT_FLUSH_TIMEOUT_MS,
+        collectProfile: Boolean = true,
+    ) {
+        try {
+            withTimeoutOrNull(timeoutMillis) {
+                if (collectProfile && identityStore.currentAppUserId == appUserId) {
+                    collectAutomaticProfileContext(appUserId, flushUnchanged = true)
+                } else {
+                    flushPending(appUserId)
+                }
+            }
+        } catch (error: Exception) {
+            throwIfCancellation(error)
+            AppActorLogger.debug("Attribute delivery deferred before receipt.")
+        }
+    }
+
+    suspend fun collectAutomaticProfileContext(appUserId: String, flushUnchanged: Boolean = false) {
         val normalized = normalizeAttributes(buildAutomaticProfileContextAttributes(), allowReservedKeys = true)
         if (normalized.isEmpty()) return
         // Change-detection: skip the redundant per-launch PATCH when the device context is
         // identical to what was last confirmed delivered for this user.
         val fingerprint = profileContextFingerprint(normalized)
         if (queueStore.loadProfileContextFingerprint(appUserId) == fingerprint) {
+            if (flushUnchanged) flushPending(appUserId)
             AppActorLogger.debug("Automatic profile context unchanged since last delivery; skipping attribute write.")
             return
         }
@@ -170,7 +203,7 @@ internal class AppActorAttributesManager(
                 withOpenQueue { queueStore.saveProfileContextFingerprint(appUserId, fingerprint) }
             }
         } catch (throwable: Throwable) {
-            if (throwable is CancellationException) throw throwable
+            if (throwable is CancellationException || throwable is VirtualMachineError) throw throwable
             dropQueuedAttributeValues(
                 appUserId = appUserId,
                 attributes = normalized.mapNotNull { (key, value) ->
@@ -181,11 +214,17 @@ internal class AppActorAttributesManager(
         }
     }
 
-    private suspend fun readPlayId(read: () -> String?): String? =
+    private suspend fun <T> readPlayId(read: () -> T?): T? =
         withTimeoutOrNull(2_500L) { runInterruptible(Dispatchers.IO, read) }
 
     suspend fun collectDeviceIdentifiers(appUserId: String, isCurrent: () -> Boolean = { true }) {
-        val revision = advertisingRevision.get()
+        if (!isCurrent()) return
+        val revision = advertisingRevision.incrementAndGet()
+        val advertising = readPlayId(advertisingIdProvider)
+        if (!isCurrent()) return
+        if (advertising != null) {
+            queueAdvertisingPreference(appUserId, advertising, revision, isCurrent)
+        }
         collectAutomaticProfileContext(appUserId)
         if (!isCurrent()) return
         val appSetId = readPlayId(appSetIdProvider)
@@ -195,16 +234,63 @@ internal class AppActorAttributesManager(
             appSetId?.let { put(AppActorIntegrationIdentifier.AppSetId.wireValue, it) }
         }
         enqueue(appUserId) { it.withIdentifiers(ids) }
-        if (!flushPending(appUserId)) return
+        if (advertising?.id == null || advertising.limitAdTracking) {
+            flushPending(appUserId)
+            return
+        }
+        sendAdvertisingId(appUserId, advertising.type.wireValue, advertising.id, revision, isCurrent, automatic = true)
+    }
 
-        // Never persist an advertising ID for replay after the user has opted out.
-        if (!isCurrent() || revision != advertisingRevision.get()) return
-        val gaid = readPlayId(advertisingIdProvider) ?: return
+    // Persist the flag and deletion together, even if other writes are offline.
+    private suspend fun queueAdvertisingPreference(
+        appUserId: String,
+        info: AdvertisingInfo,
+        revision: Long,
+        isCurrent: () -> Boolean,
+    ) {
+        withOpenQueue {
+            if (!isCurrent() || revision != advertisingRevision.get()) return@withOpenQueue
+            val pending = queueStore.load(appUserId) ?: AppActorQueuedAttributeMutation()
+            val key = AppActorAttributeReservedKeys.limitAdTracking
+            val updated = pending.copy(
+                attributes = pending.attributes + (key to JsonPrimitive(info.limitAdTracking.toString())),
+                unsetAttributes = pending.unsetAttributes - key,
+            )
+            val mutation = if (info.limitAdTracking) updated.withoutIdentifier(info.type.wireValue) else updated
+            queueStore.save(appUserId, mutation.takeBounded())
+        }
+    }
+
+    // Never persist an advertising ID for replay after the user has opted out.
+    private suspend fun sendAdvertisingId(
+        appUserId: String,
+        type: String,
+        value: String,
+        revision: Long,
+        isCurrent: () -> Boolean,
+        automatic: Boolean,
+    ) {
         flushMutex(appUserId).withLock {
+            if (!flushLocked(appUserId)) return
+            if (queueMutex.withLock { isCleared } || !isCurrent() || revision != advertisingRevision.get()) return
+            // The profile and install ID writes may have waited through a long network backoff.
+            // Re-read at send time, including after an opt-out or an advertising ID reset.
+            val currentValue = if (automatic) {
+                val fresh = readPlayId(advertisingIdProvider) ?: return
+                if (fresh.limitAdTracking) {
+                    queueAdvertisingPreference(appUserId, fresh, revision, isCurrent)
+                    flushLocked(appUserId)
+                    return
+                }
+                if (fresh.type.wireValue != type) return
+                fresh.id ?: return
+            } else {
+                value
+            }
             if (queueMutex.withLock { isCleared } || !isCurrent() || revision != advertisingRevision.get()) return
             try {
-                postIdentifier(appUserId, AppActorIntegrationIdentifier.GpsAdid.wireValue, gaid)
-            } catch (error: Throwable) {
+                postIdentifier(appUserId, type, currentValue)
+            } catch (error: Exception) {
                 throwIfCancellation(error)
                 val failure = error.toAppActorError(defaultMessage = "Advertising ID delivery failed.")
                 if (!failure.isTransient) throw failure
@@ -246,6 +332,10 @@ internal class AppActorAttributesManager(
                     MAX_PLATFORM_INFO_LENGTH,
                 )
             }
+            putProfileString(AppActorAttributeReservedKeys.appBuild, appBuildProvider(), MAX_VERSION_LENGTH)
+            putProfileString(AppActorAttributeReservedKeys.manufacturer, Build.MANUFACTURER, MAX_DEVICE_MODEL_LENGTH)
+            putProfileString(AppActorAttributeReservedKeys.osBuild, Build.ID, MAX_VERSION_LENGTH)
+            putProfileString(AppActorAttributeReservedKeys.osApiLevel, Build.VERSION.SDK_INT.toString(), 16)
             putProfileString(AppActorAttributeReservedKeys.deviceModel, Build.MODEL, MAX_DEVICE_MODEL_LENGTH)
             putProfileString(AppActorAttributeReservedKeys.osVersion, Build.VERSION.RELEASE, MAX_VERSION_LENGTH)
             putProfileString(AppActorAttributeReservedKeys.sdkVersion, AppActorSDK.version, MAX_VERSION_LENGTH)
@@ -450,20 +540,32 @@ internal class AppActorAttributesManager(
                 }
                 flushed = flushed.copy(unsetAttributes = flushed.unsetAttributes + key)
             }
-            pending.integrationIdentifiers.forEach { (type, value) ->
-                postIdentifier(appUserId, type, value)
-                flushed = flushed.copy(integrationIdentifiers = flushed.integrationIdentifiers + (type to value))
-            }
-            pending.unsetIntegrationIdentifiers.forEach { type ->
-                deliver { backendClient.deleteIntegrationIdentifier(appUserId = appUserId, type = type) }
+            suspend fun deleteIdentifier(type: String) {
+                deliver {
+                    try {
+                        backendClient.deleteIntegrationIdentifier(appUserId = appUserId, type = type)
+                    } catch (error: AppActorBackendException.Http) {
+                        if (error.statusCode != 404 || !error.signatureVerified) throw error
+                    }
+                }
                 flushed = flushed.copy(unsetIntegrationIdentifiers = flushed.unsetIntegrationIdentifiers + type)
             }
+            // Do not put a revoked ad ID behind unrelated integration requests.
+            val (adDeletes, otherDeletes) = pending.unsetIntegrationIdentifiers.partition(::isAdvertisingId)
+            adDeletes.forEach { deleteIdentifier(it) }
+            pending.integrationIdentifiers.forEach { (type, value) ->
+                // Older SDKs could persist manually supplied ad IDs. Do not replay them.
+                if (!isAdvertisingId(type)) postIdentifier(appUserId, type, value)
+                flushed = flushed.copy(integrationIdentifiers = flushed.integrationIdentifiers + (type to value))
+            }
+            otherDeletes.forEach { deleteIdentifier(it) }
             pending.attribution?.let { request ->
                 attributionDelivered = deliver { backendClient.postAttribution(appUserId, request.clippedToServerLimits()) }
                 flushed = flushed.copy(attribution = request)
             }
             true
         } catch (throwable: Throwable) {
+            if (throwable is VirtualMachineError) throw throwable
             throwIfCancellation(throwable)
             val error = throwable.toAppActorError(defaultMessage = "Attribute flush failed.")
             if (!error.isTransient) throw error

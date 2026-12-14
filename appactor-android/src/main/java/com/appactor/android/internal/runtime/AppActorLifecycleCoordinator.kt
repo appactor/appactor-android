@@ -10,6 +10,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import com.appactor.android.managers.RECEIPT_FLUSH_TIMEOUT_MS
 
 internal interface AppActorLifecycleCoordinatorHost {
     fun currentRuntimeSnapshot(): AppActorRuntimeState?
@@ -78,6 +80,22 @@ internal class AppActorLifecycleCoordinator(
                 return@launch
             }
             try {
+                withTimeoutOrNull(RECEIPT_FLUSH_TIMEOUT_MS) {
+                    host.flushPendingAttributes(currentRuntime)
+                }
+            } catch (throwable: Throwable) {
+                throwIfCancellation(throwable)
+                AppActorLogger.debug("Foreground attribute flush failed: ${throwable.message}")
+                host.emitDebugEvent(
+                    runtimeSessionId = currentRuntime.sessionId,
+                    category = AppActorDebugCategory.Network,
+                    level = AppActorLogLevel.Warn,
+                    name = "foreground_attribute_flush_failed",
+                    message = "Foreground customer attribute flush failed.",
+                    attributes = debugAttributes("reason" to throwable.message),
+                )
+            }
+            try {
                 host.drainReceipts(currentRuntime)
             } catch (throwable: Throwable) {
                 throwIfCancellation(throwable)
@@ -88,20 +106,6 @@ internal class AppActorLifecycleCoordinator(
                     level = AppActorLogLevel.Warn,
                     name = "foreground_drain_failed",
                     message = "Foreground receipt drain failed.",
-                    attributes = debugAttributes("reason" to throwable.message),
-                )
-            }
-            try {
-                host.flushPendingAttributes(currentRuntime)
-            } catch (throwable: Throwable) {
-                throwIfCancellation(throwable)
-                AppActorLogger.debug("Foreground attribute flush failed: ${throwable.message}")
-                host.emitDebugEvent(
-                    runtimeSessionId = currentRuntime.sessionId,
-                    category = AppActorDebugCategory.Network,
-                    level = AppActorLogLevel.Warn,
-                    name = "foreground_attribute_flush_failed",
-                    message = "Foreground customer attribute flush failed.",
                     attributes = debugAttributes("reason" to throwable.message),
                 )
             }

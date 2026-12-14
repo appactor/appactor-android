@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.5
+
+- Enforce Android Limit Ad Tracking (LAT) opt-out: emit `$limitAdTracking`, delete `gps_adid` / `fire_adid` when opted out, and never persist GAID or Amazon Fire advertising IDs to SharedPreferences.
+- Add Amazon Fire `Settings.Secure` advertising ID fallback with fail-closed `limit_ad_tracking` handling, and send Android `Dalvik/...` `User-Agent` and `X-Platform-Version` headers.
+- Parse plaintext `gclid`, `gbraid`, `wbraid`, and `ttclid` from Google Play Install Referrer into `/integration-identifiers`, and format `fbclid -> fbc` in milliseconds.
+- Automatically collect `$appBuild`, `$manufacturer`, `$osBuild`, and JSON-string `$osApiLevel`, and wire bounded 2.5s pre-purchase/lifecycle attribute flushes (`prepareForReceipt`).
+- Add 11 new `AppActorIntegrationIdentifier` keys (53 total wire keys), `setAdConsent(adUserData, adPersonalization, tcString)`, `collectIabTcfConsent()`, and matching `appactor-plugin` bridge methods (`set_ad_consent`, `collect_iab_tcf_consent`).
+
 ## 3.0.4
 
 - Persist Google Play `NeedsFinish` ack/consume flags ahead of customer cache writes and drain `NeedsFinish` regardless of backend rate-limit cooldown, eliminating 3-day auto-refund risk on disk write failures.

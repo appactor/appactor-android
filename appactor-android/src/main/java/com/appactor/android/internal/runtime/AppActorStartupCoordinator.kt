@@ -200,7 +200,7 @@ internal class AppActorStartupCoordinator(
             if (snapshot.runtime.sessionId != runtimeState.sessionId) {
                 return@timedPhase
             }
-            snapshot.runtime.attributesManager.collectAutomaticProfileContext(snapshot.appUserId)
+            snapshot.runtime.attributesManager.prepareForReceipt(snapshot.appUserId)
         }
     }
 

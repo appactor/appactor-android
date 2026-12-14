@@ -1,6 +1,7 @@
 package com.appactor.android.internal.runtime
 
 import android.content.Context
+import androidx.core.content.pm.PackageInfoCompat
 import com.appactor.android.backend.client.AppActorHttpBackendClient
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.cache.AppActorCacheDiskStore
@@ -63,9 +64,19 @@ internal class AppActorRuntimeFactory(
                 identityStore = identity, offeringsManager = offerings, offlineProductCatalogStore = catalog,
                 storeAdapter = adapter, backgroundScope = scope,
             )
+            // Only deliver already queued mutations. No new profile or identifier collection in a job.
+            val attributes = AppActorAttributesManager(
+                backendClient = backend,
+                queueStore = AppActorSharedPrefsAttributeQueueStore(context),
+                identityStore = identity,
+                packageName = context.packageName,
+                appVersionProvider = { null },
+                countryProvider = { null },
+            )
             val worker = AppActorPaymentProcessor(
                 configuration, backend, adapter, queue, AppActorAtomicJsonPostedLedgerStore(context),
                 customer, identity, offerings, catalog, context.packageName, backgroundScope = scope, headless = true,
+                beforeReceipt = { user -> attributes.prepareForReceipt(user, collectProfile = false) },
             )
             return try {
                 worker.drainForScheduler()
@@ -158,6 +169,18 @@ internal class AppActorRuntimeFactory(
         val identifiers = PlayDeviceIdentifiers(configuration.applicationContext)
         val attributesManager = AppActorAttributesManager(
             advertisingIdProvider = identifiers::advertisingId,
+            appBuildProvider = {
+                val context = configuration.applicationContext
+                try {
+                    PackageInfoCompat.getLongVersionCode(
+                        context.packageManager.getPackageInfo(context.packageName, 0),
+                    ).toString()
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    null
+                } catch (_: SecurityException) {
+                    null
+                }
+            },
             appSetIdProvider = identifiers::appSetId,
             backendClient = backendClient,
             queueStore = attributeQueueStore,
@@ -197,6 +220,7 @@ internal class AppActorRuntimeFactory(
                 offeringsManager = offeringsManager,
                 offlineProductCatalogStore = offlineProductCatalogStore,
                 packageName = configuration.applicationContext.packageName,
+                beforeReceipt = { user -> attributesManager.prepareForReceipt(user) },
                 onPipelineEvent = onPipelineEvent,
                 backgroundScope = scope,
             ),

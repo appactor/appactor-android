@@ -1,6 +1,9 @@
 package com.appactor.android.managers
 
 import android.content.Context
+import android.provider.Settings
+import com.appactor.android.models.AppActorIntegrationIdentifier
+import org.robolectric.shadows.ShadowBuild
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -28,7 +31,7 @@ class PlayDeviceIdentifiersTests {
                 else -> throw ClassNotFoundException(name)
             }
         }
-        assertEquals("12345678-1234-1234-1234-123456789abc", play.advertisingId())
+        assertEquals(AdvertisingInfo("12345678-1234-1234-1234-123456789abc", false), play.advertisingId())
         assertEquals("app-set", play.appSetId())
     }
 
@@ -53,8 +56,25 @@ class PlayDeviceIdentifiersTests {
     fun `limited tracking does not call the identifier getter`() {
         val play = PlayDeviceIdentifiers(context) { LimitedClient::class.java }
         LimitedClient.reads = 0
-        assertNull(play.advertisingId())
+        assertEquals(AdvertisingInfo(null, true), play.advertisingId())
         assertEquals(0, LimitedClient.reads)
+    }
+
+    @Test
+    fun `Fire falls back only without Google and defaults to limited tracking`() {
+        val play = PlayDeviceIdentifiers(context) { throw ClassNotFoundException(it) }
+        val id = "12345678-1234-1234-1234-123456789abc"
+        val resolver = context.contentResolver
+        Settings.Secure.putString(resolver, "advertising_id", id)
+        ShadowBuild.setManufacturer("other")
+        assertNull(play.advertisingId())
+        ShadowBuild.setManufacturer("aMaZoN")
+        assertEquals(AdvertisingInfo(null, true, AppActorIntegrationIdentifier.FireAdid), play.advertisingId())
+        Settings.Secure.putInt(resolver, "limit_ad_tracking", 0)
+        assertEquals(AdvertisingInfo(id, false, AppActorIntegrationIdentifier.FireAdid), play.advertisingId())
+        Settings.Secure.putInt(resolver, "limit_ad_tracking", 1)
+        assertEquals(AdvertisingInfo(null, true, AppActorIntegrationIdentifier.FireAdid), play.advertisingId())
+        assertEquals(AdvertisingInfo(null, true), PlayDeviceIdentifiers(context) { LimitedClient::class.java }.advertisingId())
     }
 
     class Task

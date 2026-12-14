@@ -13,6 +13,11 @@ internal object AttributionUrl {
     fun parse(url: String): Map<String, String> {
         if (url.length > 8192 || !scheme.containsMatchIn(url)) return emptyMap()
         val query = url.substringBefore('#').substringAfter('?', "")
+        return parseQuery(query)
+    }
+
+    fun parseQuery(query: String): Map<String, String> {
+        if (query.length > 8192) return emptyMap()
         val fields = mutableMapOf<String, String>()
         for (pair in query.split('&')) {
             val key = pair.substringBefore('=')
@@ -38,8 +43,11 @@ internal object AttributionUrl {
         return fields
     }
 
-    fun identifiers(fields: Map<String, String>): Map<String, String> =
-        fields.filterKeys { it in clicks && it != "fbclid" }
+    fun identifiers(fields: Map<String, String>, timestampMs: Long = System.currentTimeMillis()): Map<String, String> =
+        buildMap {
+            putAll(fields.filterKeys { it in clicks && it != "fbclid" })
+            fields["fbclid"]?.let { put("fbc", "fb.1.$timestampMs.$it") }
+        }
 
     fun attribution(fields: Map<String, String>) = AppActorAttribution(
         provider = "deep_link",

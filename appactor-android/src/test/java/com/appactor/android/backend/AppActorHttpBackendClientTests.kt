@@ -1,5 +1,7 @@
 package com.appactor.android.backend
 
+import com.appactor.android.backend.auth.AppActorAuthHeaderProvider
+import com.appactor.android.internal.AppActorSDK
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendException
@@ -255,11 +257,17 @@ class AppActorHttpBackendClientTests {
 
     @Test
     fun `platform info headers are attached to backend requests`() = runBlocking {
+        val unsafe = AppActorAuthHeaderProvider.userAgent("14\n", "ü".repeat(800), "id\r")
+        assertTrue(unsafe.length <= 512 && unsafe.all { it in ' '..'~' })
         var capturedFlavor: String? = null
         var capturedVersion: String? = null
         val client = backendClient(
             okHttpClient = OkHttpClient.Builder()
                 .addInterceptor { chain ->
+                    val ua = requireNotNull(chain.request().header("User-Agent"))
+                    assertTrue(ua.startsWith("Dalvik/2.1.0 (Linux; U; Android "))
+                    assertTrue(ua.endsWith("AppActor-Android/" + AppActorSDK.version))
+                    assertEquals("3.0.0", chain.request().header("X-Platform-Version"))
                     capturedFlavor = chain.request().header("X-Platform-Flavor")
                     capturedVersion = chain.request().header("X-Platform-Flavor-Version")
                     response(

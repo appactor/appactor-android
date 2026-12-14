@@ -72,6 +72,7 @@ internal class AppActorPaymentProcessor(
     private val dateProviderMillis: () -> Long = { System.currentTimeMillis() },
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
     private val headless: Boolean = false,
+    beforeReceipt: suspend (String) -> Unit = {},
 ) {
 
     private val purchaseMutex = Mutex()
@@ -138,6 +139,7 @@ internal class AppActorPaymentProcessor(
     // stays in this orchestrator and is supplied as callbacks so there is a
     // single implementation.
     private val receiptQueueDrainer: AppActorReceiptQueueDrainer = AppActorReceiptQueueDrainer(
+        beforeReceipt = beforeReceipt,
         backendClient = backendClient,
         storeAdapter = storeAdapter,
         queueStore = queueStore,
@@ -174,6 +176,7 @@ internal class AppActorPaymentProcessor(
     // supplied as callbacks so there is a single implementation. The post-lock
     // retry-wake scheduling also stays in this orchestrator.
     private val restoreSyncCoordinator: AppActorRestoreSyncCoordinator = AppActorRestoreSyncCoordinator(
+        beforeReceipt = beforeReceipt,
         backendClient = backendClient,
         storeAdapter = storeAdapter,
         queueStore = queueStore,

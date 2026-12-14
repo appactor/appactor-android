@@ -7,6 +7,7 @@ import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.billing.AppActorStoreProduct
 import com.appactor.android.managers.PlayDeviceIdentifiers
+import com.appactor.android.managers.AdvertisingInfo
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorProductType
@@ -63,7 +64,7 @@ class AppActorStartupTests {
                 check(releaseLookup.await(5, TimeUnit.SECONDS))
                 "app-set"
             }
-            every { anyConstructed<PlayDeviceIdentifiers>().advertisingId() } returns gaid
+            every { anyConstructed<PlayDeviceIdentifiers>().advertisingId() } returns AdvertisingInfo(gaid, false)
             TestBackendServer { request ->
                 when (request.path?.substringBefore("?")) {
                     "/v1/customers/user_ids" -> jsonResponse(customerEnvelope("req_customer", "user_ids"))
@@ -644,6 +645,11 @@ class AppActorStartupTests {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val receiptPosted = CountDownLatch(1)
         val postedAppUserId = AtomicReference<String?>()
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context).save(
+            "local_user_123",
+            com.appactor.android.storage.AppActorQueuedAttributeMutation(integrationIdentifiers = mapOf("gclid" to "pending")),
+        )
         val fakeStoreAdapter = FakeStoreAdapter(
             activePurchases = listOf(
                 com.appactor.android.billing.AppActorStorePurchase(
@@ -666,7 +672,16 @@ class AppActorStartupTests {
 
         TestBackendServer { request ->
             when (request.path?.substringBefore("?")) {
+                "/v1/payment/users/local_user_123/attributes" -> {
+                    calls += "profile"
+                    MockResponse().setResponseCode(204)
+                }
+                "/v1/payment/users/local_user_123/integration-identifiers" -> {
+                    calls += "id"
+                    MockResponse().setResponseCode(204)
+                }
                 "/v1/payment/receipts/google" -> {
+                    calls += "receipt"
                     val payload = AppActorBackendJson.instance.decodeFromString<AppActorGoogleReceiptRequestDTO>(
                         request.body.readUtf8()
                     )
@@ -717,6 +732,7 @@ class AppActorStartupTests {
 
             assertTrue(receiptPosted.await(5, TimeUnit.SECONDS))
             assertEquals("local_user_123", postedAppUserId.get())
+            assertEquals(listOf("profile", "id", "receipt"), calls.toList())
         }
     }
 
@@ -739,6 +755,53 @@ class AppActorStartupTests {
                 )
                 else -> jsonResponse("{}", 404)
             }
+        }
+    }
+
+    @Test
+    fun consentAndOptInPreferencesSendOnlyValidSignals() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
+        val key = "IABTCF_TCString"
+        val received = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        prefs.edit().putString(key, "CO.test").commit()
+        try {
+            TestBackendServer { request ->
+                when (request.path?.substringBefore("?")) {
+                    "/v1/customers/consent" -> jsonResponse(customerEnvelope("customer", "consent"))
+                    "/v1/payment/users/consent/attributes" -> {
+                        received.add(JSONObject(request.body.readUtf8()).getJSONObject("attributes"))
+                        MockResponse().setResponseCode(204)
+                    }
+                    else -> jsonResponse("{}", 404)
+                }
+            }.use { backend ->
+                backend.configure("consent")
+                AppActor.awaitBootstrapForTests()
+                val profile = received.first()
+                assertFalse(profile.has("\$tcString"))
+                assertEquals(android.os.Build.VERSION.SDK_INT.toString(), profile.get("\$osApiLevel"))
+                val info = context.packageManager.getPackageInfo(context.packageName, 0)
+                assertEquals(androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info).toString(), profile.get("\$appBuild"))
+                received.clear()
+                AppActor.setAdConsent(adUserData = false, adPersonalization = true, tcString = "CO.manual")
+                assertEquals(false, received.single().get("\$adUserData"))
+                assertEquals(true, received.single().get("\$adPersonalization"))
+                assertEquals("CO.manual", received.single().get("\$tcString"))
+                AppActor.collectIabTcfConsent()
+                assertEquals("CO.test", received.last().get("\$tcString"))
+                for (invalid in listOf("", " ", "bad tc", "a".repeat(1025))) {
+                    prefs.edit().putString(key, invalid).commit()
+                    AppActor.collectIabTcfConsent()
+                }
+                prefs.edit().putInt(key, 1).commit()
+                AppActor.collectIabTcfConsent()
+                assertTrue(runCatching { AppActor.setAdConsent(tcString = "a".repeat(1025)) }.isFailure)
+                assertEquals(2, received.size)
+            }
+        } finally {
+            prefs.edit().remove(key).commit()
         }
     }
 

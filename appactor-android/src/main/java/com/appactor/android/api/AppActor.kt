@@ -28,6 +28,7 @@ import com.appactor.android.managers.AppActorCustomerManager
 import com.appactor.android.managers.AttributionUrl
 import com.appactor.android.managers.shouldFallbackToCache
 import com.appactor.android.managers.normalizeAlpha2Country
+import com.appactor.android.managers.RECEIPT_FLUSH_TIMEOUT_MS
 import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.android.models.AppActorAttributesValidation
@@ -520,8 +521,8 @@ public object AppActor {
             var transitionResults = emptyList<AppActorPurchaseUpdateProcessingResult>()
             currentRuntime.paymentProcessor.beginIdentityTransition()
             val (info, targetAppUserId) = try {
-                currentRuntime.paymentProcessor.drainAll()
                 flushOutgoingUserAttributes(currentRuntime, currentAppUserId)
+                currentRuntime.paymentProcessor.drainAll()
                 val isCurrentAnonymous = isAnonymousAppUserId(currentAppUserId)
                 val incomingAnonymousStickyToken = if (isCurrentAnonymous) {
                     currentRuntime.experimentManager.stickyTokenFor(currentAppUserId)
@@ -611,8 +612,8 @@ public object AppActor {
             var transitionResults = emptyList<AppActorPurchaseUpdateProcessingResult>()
             currentRuntime.paymentProcessor.beginIdentityTransition()
             val callbacks = try {
-                currentRuntime.paymentProcessor.drainAll()
                 flushOutgoingUserAttributes(currentRuntime, currentAppUserId)
+                currentRuntime.paymentProcessor.drainAll()
                 currentRuntime.customerManager.clearCache(currentAppUserId)
                 currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
                 currentRuntime.experimentManager.clearCache(currentAppUserId)
@@ -937,6 +938,53 @@ public object AppActor {
         phoneNumber?.let(AppActorAttributesValidation::validatePhoneNumber)
         setReservedString(AppActorAttributeReservedKeys.phoneNumber, phoneNumber)
     }
+
+    /** Updates only the supplied DMA and IAB TCF signals. Omitted fields are unchanged. */
+    public suspend fun setAdConsent(
+        adUserData: Boolean? = null,
+        adPersonalization: Boolean? = null,
+        tcString: String? = null,
+    ) {
+        val values = buildMap {
+            adUserData?.let { put(AppActorAttributeReservedKeys.adUserData, AppActorAttributeValue.bool(it)) }
+            adPersonalization?.let { put(AppActorAttributeReservedKeys.adPersonalization, AppActorAttributeValue.bool(it)) }
+            tcString?.let {
+                require(isValidTcString(it)) { "Invalid TC string." }
+                put(AppActorAttributeReservedKeys.tcString, AppActorAttributeValue.string(it))
+            }
+        }
+        if (values.isEmpty()) return
+        executeWrite { snapshot ->
+            snapshot.runtime.attributesManager.setAttributes(snapshot.appUserId, values, allowReservedKeys = true)
+        }
+    }
+
+    /** Explicitly reads the default preferences once. Never invoked automatically. */
+    public suspend fun collectIabTcfConsent() {
+        executeWrite { snapshot ->
+            val context = snapshot.runtime.configuration.applicationContext
+            val tcString = withContext(Dispatchers.IO) {
+                try {
+                    context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
+                        .getString("IABTCF_TCString", null)
+                } catch (_: ClassCastException) {
+                    null
+                } catch (_: SecurityException) {
+                    null
+                } catch (_: IllegalStateException) {
+                    null
+                }
+            } ?: return@executeWrite
+            if (isValidTcString(tcString) && tcString.matches(Regex("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*"))) {
+                snapshot.runtime.attributesManager.setReservedString(
+                    snapshot.appUserId, AppActorAttributeReservedKeys.tcString, tcString,
+                )
+            }
+        }
+    }
+
+    private fun isValidTcString(value: String): Boolean =
+        value.isNotEmpty() && value.length <= 1024 && value.none(Char::isWhitespace) && value.toByteArray().size <= 1024
 
     public suspend fun setPushToken(pushToken: String?) {
         setReservedString(AppActorAttributeReservedKeys.fcmToken, pushToken)
@@ -1281,7 +1329,9 @@ public object AppActor {
         appUserId: String,
     ) {
         flushAttributesBestEffort("before the identity change") {
-            currentRuntime.attributesManager.flushPending(appUserId, waitForRunningFlush = false)
+            withTimeoutOrNull(RECEIPT_FLUSH_TIMEOUT_MS) {
+                currentRuntime.attributesManager.flushPending(appUserId, waitForRunningFlush = false)
+            }
         }
     }
 

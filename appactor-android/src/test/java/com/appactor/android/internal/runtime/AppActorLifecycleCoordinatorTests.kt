@@ -40,7 +40,7 @@ class AppActorLifecycleCoordinatorTests {
         callbacks!!.onActivityStarted(Activity())
 
         assertTrue(host.operationsExpected!!.await(5, TimeUnit.SECONDS))
-        assertEquals(listOf("drain", "attributes", "refresh"), host.operationOrder.toList())
+        assertEquals(listOf("attributes", "drain", "refresh"), host.operationOrder.toList())
         runtime.scope.cancel()
     }
 

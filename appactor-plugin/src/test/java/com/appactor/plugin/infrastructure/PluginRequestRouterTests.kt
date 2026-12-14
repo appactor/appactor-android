@@ -116,6 +116,8 @@ class PluginRequestRouterTests {
         assertTrue(methods.contains("quiet_sync_purchases"))
         assertTrue(methods.contains("drain_receipt_queue_and_refresh_customer"))
         assertTrue(methods.contains("set_attributes"))
+        assertTrue(methods.contains("set_ad_consent"))
+        assertTrue(methods.contains("collect_iab_tcf_consent"))
         assertTrue(methods.contains("set_integration_identifier"))
         assertTrue(methods.contains("update_attribution"))
         assertFalse(methods.contains("set_media_source"))
@@ -492,6 +494,88 @@ class PluginRequestRouterTests {
     }
 
     @Test
+    fun `set ad consent accepts snake case and camel case without changing booleans`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.setAdConsent(any(), any(), any()) } returns Unit
+
+            val snake = PluginRequestRouter.route(
+                "set_ad_consent",
+                """{"ad_user_data":false,"ad_personalization":true,"tc_string":"CO.snake"}""",
+            )
+            val camel = PluginRequestRouter.route(
+                "set_ad_consent",
+                """{"adUserData":true,"adPersonalization":false,"tcString":"CO.camel"}""",
+            )
+
+            assertEquals(PluginResult.successVoid, snake)
+            assertEquals(PluginResult.successVoid, camel)
+            coVerify(exactly = 1) { AppActor.setAdConsent(false, true, "CO.snake") }
+            coVerify(exactly = 1) { AppActor.setAdConsent(true, false, "CO.camel") }
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
+    @Test
+    fun `set ad consent passes null for absent or explicitly null fields`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.setAdConsent(any(), any(), any()) } returns Unit
+
+            val partial = PluginRequestRouter.route("set_ad_consent", """{"ad_personalization":false}""")
+            val mixed = PluginRequestRouter.route("set_ad_consent", """{"adUserData":null,"tc_string":"CO.test"}""")
+            val empty = PluginRequestRouter.route("set_ad_consent", "{}")
+
+            assertEquals(PluginResult.successVoid, partial)
+            assertEquals(PluginResult.successVoid, mixed)
+            assertEquals(PluginResult.successVoid, empty)
+            coVerify(exactly = 1) { AppActor.setAdConsent(null, false, null) }
+            coVerify(exactly = 1) { AppActor.setAdConsent(null, null, "CO.test") }
+            coVerify(exactly = 1) { AppActor.setAdConsent(null, null, null) }
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
+    @Test
+    fun `set ad consent rejects invalid types before calling the SDK`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            for (payload in listOf(
+                """{"ad_user_data":"true"}""",
+                """{"adUserData":1}""",
+                """{"adPersonalization":"false"}""",
+                """{"ad_personalization":0}""",
+                """{"adUserData":true,"tc_string":false}""",
+                """{"tcString":42}""",
+                """{"ad_user_data":[]}""",
+                """{"tc_string":{}}""",
+                """{"ad_user_data":false,"adUserData":true}""",
+            )) {
+                val result = PluginRequestRouter.route("set_ad_consent", payload)
+                assertEquals(payload, PluginError.DECODING_FAILED, (result as PluginResult.Error).error.code)
+            }
+            coVerify(exactly = 0) { AppActor.setAdConsent(any(), any(), any()) }
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
+    @Test
+    fun `collect iab tcf consent routes to the native helper once`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.collectIabTcfConsent() } returns Unit
+            val result = PluginRequestRouter.route("collect_iab_tcf_consent", "{}")
+            assertEquals(PluginResult.successVoid, result)
+            coVerify(exactly = 1) { AppActor.collectIabTcfConsent() }
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
+    @Test
     fun `every integration identifier reaches the SDK without renaming`() = runBlocking {
         val identifiers = com.appactor.android.models.AppActorIntegrationIdentifier.entries
         assertEquals(
@@ -507,6 +591,8 @@ class PluginRequestRouterTests {
                 "gclid", "gbraid", "wbraid", "sc_click_id",
                 "sc_cookie1", "ga_client_id", "idfa", "idfv",
                 "gps_adid", "app_set_id",
+                "appmetrica_profile_id", "appmetrica_device_id", "clevertap_object_id", "clevertap_identity",
+                "mpid", "appsflyer_customer_user_id", "braze_id", "braze_alias", "cio_id", "fire_adid", "android_id",
             ),
             identifiers.map { it.wireValue },
         )

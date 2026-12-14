@@ -9,6 +9,7 @@ import com.appactor.android.storage.AppActorAttributeQueueStore
 import com.appactor.android.storage.AppActorIdentityStore
 import com.appactor.android.storage.AppActorQueuedAttributeMutation
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.slot
 import io.mockk.every
 import io.mockk.mockk
@@ -99,7 +100,7 @@ class AppActorInstallReferrerManagerTests {
         val persisted = manager.persistAndSendReferrer(
             appUserId = "user_123",
             details = AppActorInstallReferrerDetails(
-                installReferrer = "utm_source=google&utm_campaign=spring&gclid=raw-click-id",
+                installReferrer = "utm_source=google&utm_campaign=spring&gclid=raw-click-id&gbraid=hello%2Dworld&wbraid=w&ttclid=t&gclid=second",
                 referrerClickTimestampSeconds = 1710000000,
                 installBeginTimestampSeconds = 1710000100,
                 googlePlayInstant = false,
@@ -114,7 +115,12 @@ class AppActorInstallReferrerManagerTests {
         assertEquals("spring", request.campaign)
         assertEquals(false, request.metadata.values.any { it.toString().contains("raw-click-id") })
         assertEquals(false, request.identifiers.values.any { it.contains("raw-click-id") })
-        assertEquals(true, request.identifiers["gclidSha256"]?.isNotBlank())
+        assertEquals(emptyMap<String, String>(), request.identifiers)
+        for ((key, id) in mapOf("gclid" to "raw-click-id", "gbraid" to "hello-world", "wbraid" to "w", "ttclid" to "t")) {
+            coVerify(exactly = 1) {
+                backend.postIntegrationIdentifier("user_123", match { it.type == key && it.value == id })
+            }
+        }
     }
 
     @Test

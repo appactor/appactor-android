@@ -43,6 +43,8 @@ internal object PluginRequestRouter {
             SetDisplayNameRequest,
             SetPhoneNumberRequest,
             SetPushTokenRequest,
+            SetAdConsentRequest,
+            CollectIabTcfConsentRequest,
             CollectDeviceIdentifiersRequest,
             SetIntegrationIdentifierRequest,
             UpdateAttributionRequest,

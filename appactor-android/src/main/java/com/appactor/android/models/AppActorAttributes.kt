@@ -138,6 +138,17 @@ public enum class AppActorIntegrationIdentifier(public val wireValue: String) {
     Idfv("idfv"),
     GpsAdid("gps_adid"),
     AppSetId("app_set_id"),
+    AppMetricaProfileId("appmetrica_profile_id"),
+    AppMetricaDeviceId("appmetrica_device_id"),
+    CleverTapObjectId("clevertap_object_id"),
+    CleverTapIdentity("clevertap_identity"),
+    MParticleMpid("mpid"),
+    AppsFlyerCustomerUserId("appsflyer_customer_user_id"),
+    BrazeId("braze_id"),
+    BrazeAlias("braze_alias"),
+    CustomerIoCioId("cio_id"),
+    FireAdid("fire_adid"),
+    AndroidId("android_id"),
 }
 
 public data class AppActorAttribution(
@@ -222,6 +233,13 @@ internal object AppActorAttributeReservedKeys {
     const val osVersion = "\$osVersion"
     const val sdkVersion = "\$sdkVersion"
     const val appVersion = "\$appVersion"
+    const val manufacturer = "\$manufacturer"
+    const val osBuild = "\$osBuild"
+    const val osApiLevel = "\$osApiLevel"
+    const val limitAdTracking = "\$limitAdTracking"
+    const val tcString = "\$tcString"
+    const val adUserData = "\$adUserData"
+    const val adPersonalization = "\$adPersonalization"
     const val appBuild = "\$appBuild"
     const val storefrontCountry = "\$storefrontCountry"
     const val ipCountry = "\$ipCountry"
@@ -257,6 +275,13 @@ internal object AppActorAttributeReservedKeys {
         sdkVersion,
         appVersion,
         appBuild,
+        manufacturer,
+        osBuild,
+        osApiLevel,
+        limitAdTracking,
+        tcString,
+        adUserData,
+        adPersonalization,
         storefrontCountry,
         ipCountry,
         localeCountry,

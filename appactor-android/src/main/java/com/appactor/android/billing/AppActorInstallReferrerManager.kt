@@ -7,6 +7,7 @@ import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.internal.AppActorSDK
 import com.appactor.android.managers.AppActorAttributesManager
+import com.appactor.android.managers.AttributionUrl
 import com.appactor.android.models.AppActorIso8601
 import com.appactor.android.storage.AppActorIdentityStore
 import kotlinx.serialization.json.JsonElement
@@ -54,6 +55,8 @@ internal class AppActorInstallReferrerManager(
         attributesManager?.enqueueAttributionRequest(
             appUserId = appUserId,
             request = details.toAttributionRequest(referrerHash),
+            integrationIds = AttributionUrl.identifiers(AttributionUrl.parseQuery(rawReferrer))
+                .filterKeys { it in REFERRER_IDENTIFIER_KEYS },
         )
         identityStore.setInstallReferrer(persistedValue)
         return persistedValue
@@ -125,16 +128,11 @@ internal class AppActorInstallReferrerManager(
             }
         }
 
-        val identifiers = REFERRER_IDENTIFIER_KEYS.mapNotNull { key ->
-            parsed[key]?.takeIf { it.isNotBlank() }?.let { value -> "${key}Sha256" to sha256(value) }
-        }.toMap()
-
         return AppActorAttributionRequestDTO(
             provider = "google_play_install_referrer",
             source = parsed["utm_source"]?.takeIf { it.isNotBlank() },
             medium = parsed["utm_medium"]?.takeIf { it.isNotBlank() },
             campaign = parsed["utm_campaign"]?.takeIf { it.isNotBlank() },
-            identifiers = identifiers,
             metadata = metadata,
             observedAt = AppActorIso8601.format(Date()),
             sdkVersion = AppActorSDK.version,
@@ -177,6 +175,7 @@ internal class AppActorInstallReferrerManager(
             "gclid",
             "gbraid",
             "wbraid",
+            "ttclid",
         )
     }
 }

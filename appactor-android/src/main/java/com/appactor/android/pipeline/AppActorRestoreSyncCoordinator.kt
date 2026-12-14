@@ -86,6 +86,7 @@ internal class AppActorRestoreSyncCoordinator(
     ) -> AppActorReceiptQueueItem,
     private val queueItemForIncomingPurchase: (AppActorReceiptQueueItem) -> AppActorReceiptQueueItem,
     private val playSnapshotStore: AppActorPlaySnapshotStore? = null,
+    private val beforeReceipt: suspend (String) -> Unit = {},
     private val hasPendingEntryForUser: (purchaseToken: String, appUserId: String) -> Boolean = { _, _ -> false },
 ) {
 
@@ -246,6 +247,7 @@ internal class AppActorRestoreSyncCoordinator(
             if (deferSyncChunk(chunk, syncAppUserId, metadata)) return@forEach
             try {
                 val syncContext = metadata.clientPurchaseContext(dateProviderMillis())
+                beforeReceipt(syncAppUserId)
                 val response = backendClient.postGoogleSync(
                     AppActorGoogleSyncRequestDTO(
                         appUserId = syncAppUserId,
@@ -441,6 +443,7 @@ internal class AppActorRestoreSyncCoordinator(
                 }
                 try {
                     val syncContext = syncMetadata.clientPurchaseContext(dateProviderMillis())
+                    beforeReceipt(syncAppUserId)
                     val response = backendClient.postGoogleSync(
                         AppActorGoogleSyncRequestDTO(
                             appUserId = syncAppUserId,
@@ -567,6 +570,7 @@ internal class AppActorRestoreSyncCoordinator(
                 val activeCandidates = batch
                     .filter { it.isActive }
                     .map { it.purchase }
+                beforeReceipt(currentAppUserId)
                 val response = backendClient.postGoogleRestore(
                     AppActorGoogleRestoreRequestDTO(
                         appUserId = currentAppUserId,

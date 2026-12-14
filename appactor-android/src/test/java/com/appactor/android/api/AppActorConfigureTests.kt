@@ -45,13 +45,30 @@ class AppActorConfigureTests {
     fun `cold retry drains without installing a runtime and reset clears configuration`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         AppActor.storeAdapterFactory = { FakeStoreAdapter() }
-        TestBackendServer { jsonResponse(googleReceiptEnvelope("retry", "user_android_123")) }.use { backend ->
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context).save(
+            "user_android_123",
+            com.appactor.android.storage.AppActorQueuedAttributeMutation(integrationIdentifiers = mapOf("gclid" to "pending")),
+        )
+        TestBackendServer { request ->
+            when {
+                request.path.orEmpty().endsWith("/integration-identifiers") -> {
+                    calls += "identifier"
+                    okhttp3.mockwebserver.MockResponse().setResponseCode(204)
+                }
+                else -> {
+                    if (request.path.orEmpty().endsWith("/receipts/google")) calls += "receipt"
+                    jsonResponse(googleReceiptEnvelope("retry", "user_android_123"))
+                }
+            }
+        }.use { backend ->
             val config = AppActorConfiguration(context, "pk_test", baseUrl = backend.baseUrl, options = testOptionsForLocalBackend())
             com.appactor.android.pipeline.AppActorRetryConfiguration.save(config)
             com.appactor.android.storage.AppActorSharedPrefsIdentityStore(context).setAppUserId("user_android_123")
             AppActorAtomicJsonReceiptQueueStore(context).upsert(queueItem())
             assertNull(AppActor.captureOsRetryJobProcessor())
             assertFalse(AppActor.drainAfterProcessDeath(context))
+            assertEquals(listOf("identifier", "receipt"), calls.toList())
             assertTrue(AppActorAtomicJsonReceiptQueueStore(context).snapshot().isEmpty())
             assertFalse(AppActor.isConfigured())
             assertNotNull(com.appactor.android.pipeline.AppActorRetryConfiguration.load(context))

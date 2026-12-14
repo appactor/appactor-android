@@ -63,6 +63,7 @@ internal class AppActorReceiptQueueDrainer(
         emitCallback: Boolean,
     ) -> AppActorCustomerInfo?,
     private val scheduleNextRetryWake: () -> Unit,
+    private val beforeReceipt: suspend (String) -> Unit = {},
 ) {
 
     suspend fun drainReadyQueueAssumingLocked(limit: Int = 20): AppActorCustomerInfo? =
@@ -245,6 +246,7 @@ internal class AppActorReceiptQueueDrainer(
 
         var accepted = false
         return try {
+            beforeReceipt(normalizedItem.appUserId)
             val response = backendClient.postGoogleReceipt(
                 AppActorReceiptRequestBuilder.buildGoogleReceiptRequest(normalizedItem)
             )

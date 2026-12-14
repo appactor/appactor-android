@@ -191,6 +191,64 @@ internal class SetPushTokenRequest private constructor(
     }
 }
 
+internal class SetAdConsentRequest private constructor(
+    private val adUserData: Boolean?,
+    private val adPersonalization: Boolean?,
+    private val tcString: String?,
+) : PluginRequest {
+
+    override suspend fun execute(): PluginResult {
+        AppActor.setAdConsent(adUserData, adPersonalization, tcString)
+        return PluginResult.successVoid
+    }
+
+    companion object : PluginRequestFactory {
+        override val method: String = "set_ad_consent"
+
+        override fun create(json: String): PluginRequest {
+            val root = PluginCoder.json.parseToJsonElement(json).jsonObject
+
+            fun field(snake: String, camel: String): JsonElement? {
+                val first = root[snake]
+                val second = root[camel]
+                require(first == null || second == null || first == second) {
+                    "$method received conflicting values for '$snake' and '$camel'."
+                }
+                return (first ?: second)?.takeUnless { it is JsonNull }
+            }
+
+            fun boolean(snake: String, camel: String): Boolean? {
+                val value = field(snake, camel) ?: return null
+                return (value as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    ?: throw IllegalArgumentException("$method '$snake' must be a boolean or null.")
+            }
+
+            val tcString = field("tc_string", "tcString")?.let {
+                require(it is JsonPrimitive && it.isString) { "$method 'tc_string' must be a string or null." }
+                it.content
+            }
+            return SetAdConsentRequest(
+                adUserData = boolean("ad_user_data", "adUserData"),
+                adPersonalization = boolean("ad_personalization", "adPersonalization"),
+                tcString = tcString,
+            )
+        }
+    }
+}
+
+internal class CollectIabTcfConsentRequest : PluginRequest {
+
+    override suspend fun execute(): PluginResult {
+        AppActor.collectIabTcfConsent()
+        return PluginResult.successVoid
+    }
+
+    companion object : PluginRequestFactory {
+        override val method: String = "collect_iab_tcf_consent"
+        override fun create(json: String): PluginRequest = CollectIabTcfConsentRequest()
+    }
+}
+
 internal class CollectDeviceIdentifiersRequest : PluginRequest {
 
     override suspend fun execute(): PluginResult {
