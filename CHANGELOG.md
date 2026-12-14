@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.4
+
+- Persist Google Play `NeedsFinish` ack/consume flags ahead of customer cache writes and drain `NeedsFinish` regardless of backend rate-limit cooldown, eliminating 3-day auto-refund risk on disk write failures.
+- Filter `PurchaseState.PENDING` purchases out of active queries, sync, restore, and receipt posting until Play transitions them to `PURCHASED`.
+- Chunk `queryProductDetailsAsync` requests into batches of 20 SKUs to prevent `DEVELOPER_ERROR` on large catalogs.
+- Support bounded headless receipt draining in `AppActorReceiptRetryJobService` after process death with safe handoff to `AppActor.configure()`/`reset()` and explicit `BILLING_UNAVAILABLE` failure propagation.
+- Prevent 21× amplification on failed `/sync`, add jitter and a `3600s` cap to `AppActorRetryPolicy`, and parse numeric ISO-8601 offsets (`+00:00`) in `toInstantOrNull()`.
+- Guard unsigned HTTP `404` responses and unify `408`/`429`/`!signatureVerified` cache fallback across Customer, Offerings, Remote Config, and Experiment managers.
+- Catch `CancellationException` and unexpected throwables in `AppActorPlugin.execute(method, json, callback)` so Flutter and React Native bridges never hang.
+
 ## 3.0.3
 
 - Keep device identifier collection running when customer info, offerings or remote config refresh within the same session.
