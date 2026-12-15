@@ -1132,7 +1132,7 @@ class AppActorConfigureTests {
     @Test
     fun `configure debug event is emitted through log handler`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val logs = mutableListOf<Triple<String, String, String>>()
+        val logs = CopyOnWriteArrayList<Triple<String, String, String>>()
         AppActor.setLogHandler { level, message, category, _ ->
             logs += Triple(level, message, category)
         }
