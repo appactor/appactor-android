@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.8
+
+- Defer per-item `retryable_error` results returned inside HTTP 200 `/v1/payment/sync/google` and `/v1/payment/restore/google` responses into the retry queue with exponential backoff (`AppActorRetryPolicy`) instead of firing immediate individual receipt requests per failed purchase (`O3`).
+- Preserve the 60-second foreground lifecycle sync cooldown when a batch sync defers retryable items, while still retaining `AppActorPlaySnapshotStore` until a clean snapshot confirms vanished subscriptions.
+
 ## 3.0.7
 
 - Centrally normalize and block all advertising ID aliases (`gaid`, `aaid`, `aifa`, `google_aid`, `advertising_id`, `amid`, `idfa`, etc.) from ever being persisted to `SharedPreferences` across `setIntegrationIdentifier`, `unsetIntegrationIdentifier`, and `updateAttribution(identifiers)`, with startup scrubbing of legacy queues (`P1-05`, `P2-13`).
