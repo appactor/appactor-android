@@ -575,33 +575,57 @@ class PluginRequestRouterTests {
         }
     }
 
+    private fun bridgeContract() = PluginCoder.json.parseToJsonElement(
+        java.io.File("../contract/bridge.json").readText(),
+    ).jsonObject
+
+    @Test
+    fun `hybrid wire requests reach native and preserve plugin errors`() = runBlocking {
+        val contract = bridgeContract()
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.setEmail(null) } returns Unit
+            coEvery { AppActor.setDisplayName(null) } returns Unit
+            coEvery { AppActor.setPhoneNumber(null) } returns Unit
+            coEvery { AppActor.setPushToken(null) } returns Unit
+            coEvery { AppActor.collectIabTcfConsent() } returns Unit
+            coEvery { AppActor.collectAttributionFromUrl(any()) } returns Unit
+            for (group in listOf("calls", "errors")) {
+                for (entry in contract.getValue(group).jsonArray) {
+                    val call = entry.jsonObject
+                    val method = call.getValue("method").jsonPrimitive.content
+                    val result = PluginRequestRouter.route(method, call.getValue("payload").toString())
+                    if (group == "errors") {
+                        assertEquals(method, call.getValue("code").jsonPrimitive.content.toInt(), (result as PluginResult.Error).error.code)
+                    } else {
+                        assertEquals(method, PluginResult.successVoid, result)
+                    }
+                }
+            }
+            coVerify(exactly = 1) { AppActor.setEmail(null) }
+            coVerify(exactly = 1) { AppActor.setDisplayName(null) }
+            coVerify(exactly = 1) { AppActor.setPhoneNumber(null) }
+            coVerify(exactly = 1) { AppActor.setPushToken(null) }
+            coVerify(exactly = 1) { AppActor.collectIabTcfConsent() }
+            coVerify(exactly = 1) { AppActor.collectAttributionFromUrl("app://open?fbclid=f&gbraid=b&gclid=g&ttclid=t&utm_campaign=yaz%20🔥") }
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
     @Test
     fun `every integration identifier reaches the SDK without renaming`() = runBlocking {
+        val contract = bridgeContract()
         val identifiers = com.appactor.android.models.AppActorIntegrationIdentifier.entries
-        assertEquals(
-            listOf(
-                "appsflyer_id", "adjust_adid", "branch_id", "firebase_app_instance_id",
-                "amplitude_user_id", "amplitude_device_id", "mixpanel_distinct_id", "fb_anon_id",
-                "onesignal_id", "posthog_distinct_id", "segment_anonymous_id", "segment_user_id",
-                "braze_external_id", "customer_io_id", "clevertap_id", "mparticle_id",
-                "iterable_user_id", "statsig_user_id", "onesignal_external_id", "intercom_user_id",
-                "airship_channel_id", "airship_named_user_id", "singular_id", "tenjin_id",
-                "airbridge_device_id", "kochava_device_id", "fbp", "fbc",
-                "fb_login_id", "ttclid", "ttp", "tiktok_external_id",
-                "gclid", "gbraid", "wbraid", "sc_click_id",
-                "sc_cookie1", "ga_client_id", "idfa", "idfv",
-                "gps_adid", "app_set_id",
-                "appmetrica_profile_id", "appmetrica_device_id", "clevertap_object_id", "clevertap_identity",
-                "mpid", "appsflyer_customer_user_id", "braze_id", "braze_alias", "cio_id", "fire_adid", "android_id",
-            ),
-            identifiers.map { it.wireValue },
-        )
+        assertEquals(53, identifiers.size)
+        assertEquals(contract.getValue("identifiers").jsonArray.map { it.jsonPrimitive.content }, identifiers.map { it.wireValue })
+        val method = contract.getValue("identifierMethod").jsonPrimitive.content
         mockkObject(AppActor)
         try {
             coEvery { AppActor.setIntegrationIdentifier(any<String>(), "id") } returns Unit
             for (identifier in identifiers) {
                 val key = identifier.wireValue
-                val result = PluginRequestRouter.route("set_integration_identifier", """{"type":"$key","value":"id"}""")
+                val result = PluginRequestRouter.route(method, """{"type":"$key","value":"id"}""")
                 assertTrue(result is PluginResult.Success)
                 coVerify(exactly = 1) { AppActor.setIntegrationIdentifier(key, "id") }
             }

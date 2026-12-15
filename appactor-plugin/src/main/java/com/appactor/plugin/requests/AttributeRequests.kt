@@ -236,6 +236,23 @@ internal class SetAdConsentRequest private constructor(
     }
 }
 
+internal class CollectAttributionFromUrlRequest private constructor(private val url: String) : PluginRequest {
+    override suspend fun execute(): PluginResult {
+        AppActor.collectAttributionFromUrl(url)
+        return PluginResult.successVoid
+    }
+
+    companion object : PluginRequestFactory {
+        override val method: String = "collect_attribution_from_url"
+
+        override fun create(json: String): PluginRequest {
+            val url = PluginCoder.json.parseToJsonElement(json).jsonObject["url"]
+            require(url is JsonPrimitive && url.isString) { "$method requires a URL string." }
+            return CollectAttributionFromUrlRequest(url.content)
+        }
+    }
+}
+
 internal class CollectIabTcfConsentRequest : PluginRequest {
 
     override suspend fun execute(): PluginResult {

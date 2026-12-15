@@ -45,6 +45,7 @@ internal object PluginRequestRouter {
             SetPushTokenRequest,
             SetAdConsentRequest,
             CollectIabTcfConsentRequest,
+            CollectAttributionFromUrlRequest,
             CollectDeviceIdentifiersRequest,
             SetIntegrationIdentifierRequest,
             UpdateAttributionRequest,

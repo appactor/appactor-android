@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.11
+
+- Add `collect_attribution_from_url` bridge method to `appactor-plugin` so hybrid SDKs delegate URL attribution parsing and writes atomically to native `AppActor.collectAttributionFromUrl`.
+- Add cross-SDK bridge contract tests and fixtures (`contract/bridge.json`) covering all 53 canonical integration identifier keys, profile clearing, IAB TCF consent, and 22 attribution URL vectors.
+
 ## 3.0.10
 
 - Skip stale advertising IDs after rotation or a provider change and compare IDs case-insensitively. Only an explicit Limit Ad Tracking signal triggers revocation across accounts.
