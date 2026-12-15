@@ -1,5 +1,6 @@
 package com.appactor.android.managers
 
+import com.appactor.android.storage.appActorPreferences
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendClient
@@ -18,6 +19,7 @@ import com.appactor.android.cache.AppActorCacheDiskStore
 import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.cache.AppActorETagManager
 import com.appactor.android.cache.AppActorExperimentCacheStore
+import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.models.AppActorExperimentTarget
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -49,10 +51,10 @@ class AppActorExperimentManagerTests {
 
     @Before
     fun setUp() {
-        context.getSharedPreferences("appactor_experiment_exposures", Context.MODE_PRIVATE)
+        context.appActorPreferences("appactor_experiment_exposures")
             .edit()
             .clear()
-            .commit()
+            .apply()
     }
 
     private fun mockClient(
@@ -332,6 +334,101 @@ class AppActorExperimentManagerTests {
                     variantId = "var_holdout",
                 ),
             )
+        }
+    }
+
+    @Test
+    fun `exposure persistence write failure logs warning without failing exposure or user cache clear`() = runBlocking {
+        val warnings = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val debugs = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val previousHandler = AppActorLogger.logHandler
+        AppActorLogger.logHandler = { level, message, _, _ ->
+            if (level == "warn") warnings += message
+            if (level == "debug") debugs += message
+        }
+        try {
+            val mock = mockClient(
+                response = AppActorBackendHttpResponse(
+                    body = AppActorExperimentsEvaluateEnvelopeDTO(
+                        data = AppActorExperimentsEvaluateDataDTO(
+                            assignments = mapOf(
+                                "explicit_exp" to AppActorExperimentAssignmentResponseDTO(
+                                    inExperiment = true,
+                                    experiment = AppActorExperimentDTO(
+                                        id = "exp_explicit",
+                                        key = "explicit_exp",
+                                        exposureMode = "explicit",
+                                        shouldReportExposure = true,
+                                    ),
+                                    variant = AppActorExperimentVariantDTO(
+                                        id = "var_treat",
+                                        key = "treatment",
+                                        valueType = "string",
+                                        payload = JsonPrimitive("hero"),
+                                    ),
+                                    assignedAt = "2026-12-08T10:00:00Z",
+                                ),
+                            ),
+                        ),
+                        requestId = "req_exp_eval_blocked",
+                    ),
+                    statusCode = 200,
+                    requestId = "req_exp_eval_blocked",
+                    signatureVerified = true,
+                ),
+            )
+            val blockedDir = File(context.noBackupFilesDir, "tests/exp-write-blocked-${UUID.randomUUID()}").apply { mkdirs() }
+            File(blockedDir, "preferences").writeText("blocked")
+            val manager = AppActorExperimentManager(
+                backendClient = mock,
+                cacheStore = createCacheStore("experiment-blocked-${UUID.randomUUID()}"),
+                appVersionProvider = { "1.0.0" },
+                countryProvider = { "TR" },
+                context = context,
+                directory = blockedDir,
+            )
+
+            manager.getAssignment("explicit_exp", "user_exp_blocked")
+            delay(50)
+            manager.getAssignment("explicit_exp", "user_exp_blocked")
+            delay(50)
+
+            coVerify(exactly = 1) {
+                mock.postExperimentExposure(
+                    "user_exp_blocked",
+                    AppActorExperimentExposureRequestDTO(
+                        experimentId = "exp_explicit",
+                        variantId = "var_treat",
+                    ),
+                )
+            }
+            assertTrue(warnings.any { "Failed to persist reported exposures" in it })
+            assertTrue(debugs.none { "Auto experiment exposure report failed" in it })
+
+            val clearDir = File(context.noBackupFilesDir, "tests/exp-clear-blocked-${UUID.randomUUID()}")
+            val clearPrefs = File(clearDir, "preferences").apply { mkdirs() }
+            val clearFile = File(clearPrefs, "appactor_experiment_exposures.json")
+            clearFile.writeText(
+                """{"reported_keys":["user_a|exp_explicit|var_treat|2026-12-08T10:00:00Z","user_b|exp_explicit|var_treat|2026-12-08T10:00:00Z"]}""",
+            )
+            val clearManager = AppActorExperimentManager(
+                backendClient = mock,
+                cacheStore = createCacheStore("experiment-clear-blocked-${UUID.randomUUID()}"),
+                appVersionProvider = { "1.0.0" },
+                countryProvider = { "TR" },
+                context = context,
+                directory = clearDir,
+            )
+            assertTrue(clearFile.delete())
+            assertTrue(clearFile.mkdirs())
+            File(clearFile, "block").writeText("blocked")
+            assertTrue(File(clearPrefs, "appactor_experiment_exposures.json.new").mkdirs())
+            warnings.clear()
+
+            clearManager.clearCache("user_a")
+            assertTrue(warnings.any { "Failed to persist reported exposures" in it })
+        } finally {
+            AppActorLogger.logHandler = previousHandler
         }
     }
 

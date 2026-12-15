@@ -124,11 +124,11 @@ internal class AppActorCustomerManager(
         val mapped = body.toCustomerEnvelope(finalAppUserId).toModel(
             productEntitlements = offeringsManager.currentProductEntitlements(),
         )
-        identityStore.setAppUserId(finalAppUserId)
-        // The backend folds an anonymous user into the one logged in to (see foldedAppUser).
-        if (isAnonymousAppUserId(currentAppUserId) && finalAppUserId != currentAppUserId) {
-            identityStore.setFoldedAppUser(AppActorFoldedAppUser(anonymousId = currentAppUserId, into = finalAppUserId))
-        }
+        // Commit the new identity and its purchase ownership together.
+        val fold = if (isAnonymousAppUserId(currentAppUserId) && finalAppUserId != currentAppUserId) {
+            AppActorFoldedAppUser(anonymousId = currentAppUserId, into = finalAppUserId)
+        } else null
+        identityStore.setAppUserId(finalAppUserId, fold)
         identityStore.setLastRequestId(response.requestId ?: body.requestId)
         saveEnvelope(
             appUserId = finalAppUserId,

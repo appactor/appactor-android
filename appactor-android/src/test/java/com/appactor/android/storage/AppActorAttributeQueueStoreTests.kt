@@ -27,14 +27,12 @@ class AppActorAttributeQueueStoreTests {
         store.clearAll()
     }
 
-    private fun scopedPreferences() = context.getSharedPreferences(
-        "appactor_attribute_queue_${AppActorCacheResource.apiKeyScopeHash("pk_test_123")}", Context.MODE_PRIVATE,
-    )
+    private fun scopedPreferences() = context.appActorPreferences("appactor_attribute_queue_${AppActorCacheResource.apiKeyScopeHash("pk_test_123")}")
 
     @Test
     fun coldLaunchIsolatesProjectsAndDiscardsOwnerlessQueues() {
         val legacy = context.getSharedPreferences("appactor_attribute_queue", Context.MODE_PRIVATE)
-        legacy.edit().putString("pending:unknown", """{"integrationIdentifiers":{"gaid":"legacy-secret"}}""").commit()
+        legacy.edit().putString("pending:unknown", """{"integrationIdentifiers":{"gaid":"legacy-secret"}}""").apply()
         val pending = AppActorQueuedAttributeMutation(
             attributes = mapOf("tier" to JsonPrimitive("gold")),
             integrationIdentifiers = mapOf("adjust_adid" to "partner"),
@@ -76,7 +74,7 @@ class AppActorAttributeQueueStoreTests {
             ),
         )
         val json = com.appactor.android.backend.client.AppActorBackendJson.instance
-        prefs.edit().putString("pending:legacy", json.encodeToString(unsafe)).commit()
+        prefs.edit().putString("pending:legacy", json.encodeToString(unsafe)).apply()
         assertTrue("secret" in prefs.all.toString())
         val clean = requireNotNull(store.load("legacy"))
         assertEquals(mapOf("gclid" to "fresh", "adjust_adid" to "valid"), clean.integrationIdentifiers)
@@ -152,7 +150,7 @@ class AppActorAttributeQueueStoreTests {
             (1..5).forEach { index ->
                 putString("attribution_snapshot:legacy_%02d".format(index), """{"provider":"custom"}""")
             }
-        }.commit()
+        }.apply()
 
         (1..8).forEach { index ->
             store.save(

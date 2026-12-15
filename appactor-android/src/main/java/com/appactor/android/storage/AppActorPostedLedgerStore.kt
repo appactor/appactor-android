@@ -21,7 +21,7 @@ internal interface AppActorPostedLedgerStore {
 
 internal class AppActorAtomicJsonPostedLedgerStore(
     context: Context,
-    directory: File = File(context.filesDir, "appactor"),
+    directory: File = AppActorProjectStorage.migrateReceipts(context),
 ) : AppActorPostedLedgerStore {
 
     private val lock = ReentrantLock()

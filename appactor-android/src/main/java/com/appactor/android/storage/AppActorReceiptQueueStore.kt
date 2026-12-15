@@ -5,6 +5,7 @@ import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.models.AppActorProductType
 import com.appactor.android.models.appActorPublicReceiptId
+import com.appactor.android.pipeline.AppActorPendingPurchaseRegistry
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.util.concurrent.locks.ReentrantLock
@@ -120,6 +121,7 @@ internal data class AppActorReceiptQueueItem(
 }
 
 internal interface AppActorReceiptQueueStore {
+    fun pendingInAnotherProject(purchaseToken: String): Boolean
     fun upsert(item: AppActorReceiptQueueItem)
     fun upsertAll(items: List<AppActorReceiptQueueItem>)
     fun get(key: String): AppActorReceiptQueueItem?
@@ -143,7 +145,7 @@ internal interface AppActorReceiptQueueStore {
 
 internal class AppActorAtomicJsonReceiptQueueStore(
     context: Context,
-    directory: File = File(context.filesDir, "appactor"),
+    directory: File = AppActorProjectStorage.migrateReceipts(context),
 ) : AppActorReceiptQueueStore {
 
     companion object {
@@ -195,6 +197,33 @@ internal class AppActorAtomicJsonReceiptQueueStore(
 
     private val lock = ReentrantLock()
     private val file: File = File(directory, "receipt_queue.json")
+    // Play may redeliver an unfinished purchase after a key change. Read the other
+    // queues only on first automatic delivery and never modify them from this session.
+    private val otherProjectTokens by lazy {
+        val root = AppActorProjectStorage.root(context)
+        val projects = File(root, "projects")
+        // An independently supplied queue directory has no sibling projects.
+        if (directory != root && directory.parentFile != projects) return@lazy emptySet<String>()
+        buildSet {
+            for (dir in listOf(root) + projects.listFiles().orEmpty()) {
+                val queue = File(dir, file.name)
+                if (queue == file) continue
+                addAll(AppActorPendingPurchaseRegistry.activeTokens(dir))
+                if (!queue.isFile) continue
+                val data = queue.readText()
+                val state = try {
+                    AppActorBackendJson.instance.decodeFromString<PersistedQueueState>(data)
+                } catch (_: IllegalArgumentException) {
+                    AppActorLogger.warn("Could not decode another project's receipt queue.")
+                    continue
+                }
+                state.items.mapTo(this) { it.purchaseToken }
+            }
+        }
+    }
+
+    override fun pendingInAnotherProject(purchaseToken: String): Boolean = purchaseToken in otherProjectTokens
+
     private val corruptSidecarFile: File get() = File(file.parentFile, file.name + CORRUPT_SIDECAR_SUFFIX)
     private var items: MutableMap<String, AppActorReceiptQueueItem>? = null
     private var wiped = false

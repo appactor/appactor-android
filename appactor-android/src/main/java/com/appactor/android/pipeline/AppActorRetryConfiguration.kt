@@ -5,6 +5,7 @@ import android.util.AtomicFile
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorEnvironment
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.Properties
 
 /** Public SDK credentials and transport policy only. Identity stays in the identity store. */
@@ -31,7 +32,7 @@ internal object AppActorRetryConfiguration {
         }
     }
 
-    fun load(context: Context): AppActorConfiguration? = runCatching {
+    fun load(context: Context): AppActorConfiguration? = try {
         val properties = Properties()
         file(context).openRead().use { properties.load(it) }
         fun field(key: String) = requireNotNull(properties.getProperty(key))
@@ -44,7 +45,13 @@ internal object AppActorRetryConfiguration {
                 requireResponseSignatures = field("require").toBooleanStrict(),
             ),
         )
-    }.getOrNull()
+    } catch (missing: FileNotFoundException) {
+        // Propagate transient read failures so the OS job can reschedule.
+        if (file(context).baseFile.exists()) throw missing
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 
     fun clear(context: Context) = file(context).delete()
 }

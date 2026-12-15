@@ -1,5 +1,6 @@
 package com.appactor.android.api
 
+import com.appactor.android.storage.appActorPreferences
 import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
@@ -152,7 +153,7 @@ class AppActorIdentityTransitionTests {
     @Test
     fun `logout clears legacy server user id state`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val preferences = context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
+        val preferences = context.appActorPreferences("appactor_identity")
         AppActor.storeAdapterFactory = { FakeStoreAdapter() }
 
         stubBackend().use { backend ->
@@ -168,7 +169,7 @@ class AppActorIdentityTransitionTests {
 
             preferences.edit()
                 .putString("appactor_billing_server_user_id", "legacy_server_user_123")
-                .commit()
+                .apply()
 
             AppActor.logOut()
             assertNull(preferences.getString("appactor_billing_server_user_id", null))
@@ -652,10 +653,10 @@ class AppActorIdentityTransitionTests {
         AppActor.storeAdapterFactory = {
             FakeStoreAdapter(purchaseUpdatesFlow = purchaseUpdates)
         }
-        context.getSharedPreferences("com.appactor.android.pending_purchases", Context.MODE_PRIVATE)
+        context.appActorPreferences("com.appactor.android.pending_purchases")
             .edit()
             .putString("token_same_user_appactor_deferred_123", "com.appactor.pro.monthly|${System.currentTimeMillis()}")
-            .commit()
+            .apply()
 
         TestBackendServer { request ->
             val path = request.path?.substringBefore("?") ?: ""
@@ -835,7 +836,7 @@ class AppActorIdentityTransitionTests {
             assertEquals(1L, observed.deferredResolved.count)
             assertEquals(listOf(ANONYMOUS_BUYER), observed.receiptAppUserIds)
             val identity = ApplicationProvider.getApplicationContext<Context>()
-                .getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
+                .appActorPreferences("appactor_identity")
             assertNull(identity.getString("appactor_billing_folded_app_user", null))
         }
     }
@@ -887,7 +888,7 @@ class AppActorIdentityTransitionTests {
         AppActor.storeAdapterFactory = {
             FakeStoreAdapter(activePurchases = activePurchases, purchaseUpdatesFlow = purchaseUpdates)
         }
-        val identity = context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE).edit()
+        val identity = context.appActorPreferences("appactor_identity").edit()
         if (relaunchedAfterLogin) {
             identity.putString("appactor_billing_app_user_id", LOGGED_IN_USER)
             // As the login stored it.
@@ -898,17 +899,17 @@ class AppActorIdentityTransitionTests {
         } else {
             identity.putString("appactor_billing_app_user_id", ANONYMOUS_BUYER)
         }
-        identity.commit()
+        identity.apply()
         if (pendingPurchase) {
             val now = System.currentTimeMillis()
-            context.getSharedPreferences("com.appactor.android.pending_purchases", Context.MODE_PRIVATE)
+            context.appActorPreferences("com.appactor.android.pending_purchases")
                 .edit()
                 .putString(
                     PENDING_TOKEN,
                     AppActorClientPurchaseContext.purchaseAttempt(startedAtMillis = now)
                         .toPendingEntry(productId = PENDING_PRODUCT_ID, recordedAtMillis = now, appUserId = ANONYMOUS_BUYER),
                 )
-                .commit()
+                .apply()
         }
         val customerFetches = AtomicInteger(0)
 

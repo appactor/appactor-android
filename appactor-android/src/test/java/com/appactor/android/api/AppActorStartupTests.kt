@@ -797,7 +797,9 @@ class AppActorStartupTests {
                 }
                 prefs.edit().putInt(key, 1).commit()
                 AppActor.collectIabTcfConsent()
-                assertTrue(runCatching { AppActor.setAdConsent(tcString = "a".repeat(1025)) }.isFailure)
+                for (invalid in listOf("a".repeat(1025), "a\u200bb", "a\u0085b", "a\uFEFFb", "a\u001cb")) {
+                    assertTrue(runCatching { AppActor.setAdConsent(tcString = invalid) }.isFailure)
+                }
                 assertEquals(2, received.size)
             }
         } finally {

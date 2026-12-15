@@ -1,5 +1,6 @@
 package com.appactor.android.pipeline
 
+import com.appactor.android.storage.appActorPreferences
 import android.app.Activity
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
@@ -306,11 +307,8 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `pending purchase persists normalized placement until completion update`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
-        pendingPrefs.edit().clear().commit()
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
+        pendingPrefs.edit().clear().apply()
         try {
             val now = 1_710_000_000_000L
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -348,7 +346,7 @@ class AppActorPaymentProcessorTests {
             val entry = PendingPurchaseEntry.parse(requireNotNull(pendingPrefs.getString("token_pending_launch", null)))
             assertEquals("paywall_pending_launch", entry?.placement)
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
@@ -891,10 +889,7 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `pending purchase update keeps original attempt and refreshes observed time`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val attemptStartedAt = 1_710_000_000_000L
         val pendingRecordedAt = 1_710_000_030_000L
         val completedAt = 1_710_003_600_000L
@@ -904,7 +899,7 @@ class AppActorPaymentProcessorTests {
                 "token_pending_modern_123",
                 "com.appactor.pro.monthly|$pendingRecordedAt|$attemptStartedAt|attempt-google-pending||${PendingPurchaseEntry.encodePlacement("paywall_pending")}",
             )
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -943,16 +938,13 @@ class AppActorPaymentProcessorTests {
             assertEquals("paywall_pending", receipt.placement)
             assertFalse(pendingPrefs.contains("token_pending_modern_123"))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
     @Test
     fun `pending purchase update posts with captured app user after identity changes`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val attemptStartedAt = 1_710_000_000_000L
         val pendingRecordedAt = 1_710_000_030_000L
         val completedAt = 1_710_003_600_000L
@@ -962,7 +954,7 @@ class AppActorPaymentProcessorTests {
                 "token_pending_identity_123",
                 "com.appactor.pro.monthly|$pendingRecordedAt|$attemptStartedAt|attempt-google-pending-identity|${PendingPurchaseEntry.encodeAppUserId("user_old")}",
             )
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -1006,16 +998,13 @@ class AppActorPaymentProcessorTests {
             assertTrue(deferredCallbacks.isEmpty())
             assertFalse(pendingPrefs.contains("token_pending_identity_123"))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
     @Test
     fun `legacy pending purchase update keeps purchase intent without synthetic update context`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val pendingRecordedAt = 1_710_000_030_000L
         val completedAt = 1_710_003_600_000L
         pendingPrefs.edit()
@@ -1024,7 +1013,7 @@ class AppActorPaymentProcessorTests {
                 "token_pending_legacy_123",
                 "com.appactor.pro.monthly|$pendingRecordedAt",
             )
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -1064,16 +1053,13 @@ class AppActorPaymentProcessorTests {
             assertNull(receipt.sdkVersion)
             assertFalse(pendingPrefs.contains("token_pending_legacy_123"))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
     @Test
     fun `startup sync posts pending purchase with original attempt context`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val attemptStartedAt = 1_710_000_000_000L
         val pendingRecordedAt = 1_710_000_030_000L
         val completedAt = 1_710_003_600_000L
@@ -1083,7 +1069,7 @@ class AppActorPaymentProcessorTests {
                 "token_pending_startup_sync",
                 "com.appactor.pro.monthly|$pendingRecordedAt|$attemptStartedAt|attempt-google-startup-sync",
             )
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -1124,16 +1110,13 @@ class AppActorPaymentProcessorTests {
             assertEquals("attempt-google-startup-sync", receipt.clientPurchaseAttemptId)
             assertFalse(pendingPrefs.contains("token_pending_startup_sync"))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
     @Test
     fun `startup sync posts pending purchase with captured app user after identity changes`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val attemptStartedAt = 1_710_000_000_000L
         val pendingRecordedAt = 1_710_000_030_000L
         val completedAt = 1_710_003_600_000L
@@ -1143,7 +1126,7 @@ class AppActorPaymentProcessorTests {
                 "token_pending_startup_identity",
                 "com.appactor.pro.monthly|$pendingRecordedAt|$attemptStartedAt|attempt-google-startup-identity|${PendingPurchaseEntry.encodeAppUserId("user_old")}",
             )
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -1187,7 +1170,7 @@ class AppActorPaymentProcessorTests {
             assertTrue(deferredCallbacks.isEmpty())
             assertFalse(pendingPrefs.contains("token_pending_startup_identity"))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
@@ -1235,6 +1218,46 @@ class AppActorPaymentProcessorTests {
         )
 
         assertEquals("user_a", dependencies.postedReceipts.single().appUserId)
+    }
+
+    @Test
+    fun deferredPlayApprovalStaysWithTheOriginatingProjectBeforeAnyReceiptExists() = runBlocking {
+        val config = AppActorConfiguration(context, "pk_test_123")
+        val pending = AppActorPendingPurchaseRegistry(config)
+        val now = System.currentTimeMillis()
+        pending.putPendingEntry("deferred", "monthly|$now")
+        pending.putPendingEntry("expired", "monthly|0")
+        pending.persist()
+        val other = AppActorAtomicJsonReceiptQueueStore(context, File(config.storageDirectory, "projects/other"))
+        assertFalse(other.pendingInAnotherProject("expired"))
+        assertTrue(other.pendingInAnotherProject("deferred"))
+        assertFalse(AppActorAtomicJsonReceiptQueueStore(context, config.storageDirectory).pendingInAnotherProject("deferred"))
+        assertTrue(pending.hasPendingEntryForUser("deferred", "alice"))
+    }
+
+    @Test
+    fun playRedeliveryCannotMoveAnUnfinishedPurchaseToAnotherProject() = runBlocking {
+        val root = File(context.noBackupFilesDir, "appactor")
+        val original = AppActorAtomicJsonReceiptQueueStore(context, root)
+        val queued = purchaseFlowReceipt(token = "paid_by_a", appUserId = "alice")
+        original.upsert(queued)
+        val purchase = queued.toStorePurchase().copy(isAcknowledged = false)
+        val response = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
+        val next = createDependencies(
+            directory = File(root, "projects/other"),
+            activePurchases = listOf(purchase),
+            receiptResponse = AppActorBackendHttpResponse(response, 200, signatureVerified = true),
+        )
+
+        next.processor.syncCurrentPurchases(unfinishedOnly = true)
+        next.processor.syncLifecyclePurchases(isLaunch = true)
+        next.processor.processLivePurchaseUpdates(listOf(purchase))
+
+        assertTrue(next.syncRequests.isEmpty())
+        assertTrue(next.postedReceipts.isEmpty())
+        assertTrue(next.acknowledgedTokens.isEmpty())
+        assertTrue(next.queueStore.snapshot().isEmpty())
+        assertEquals("paid_by_a", original.snapshot().single().purchaseToken)
     }
 
     @Test
@@ -1619,16 +1642,13 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `deferred pending purchase retry success clears pending state and emits callback`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val token = "token_pending_retry_123"
         val now = 1_710_000_000_000L
         pendingPrefs.edit()
             .clear()
             .putString(token, "com.appactor.pro.monthly|$now|$now|attempt-pending-retry")
-            .commit()
+            .apply()
 
         try {
             val retryableResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_retryable.json")
@@ -1702,7 +1722,7 @@ class AppActorPaymentProcessorTests {
                 dependencies.postedReceipts.last().clientPurchaseAttemptId,
             )
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
@@ -2043,14 +2063,11 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `buffered identity transition purchases do not emit deferred callback for old user`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         pendingPrefs.edit()
             .clear()
             .putString("token_transition_buffer_deferred_123", "com.appactor.pro.monthly|${System.currentTimeMillis()}")
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -2093,20 +2110,17 @@ class AppActorPaymentProcessorTests {
             assertTrue(deferredCallbacks.isEmpty())
             assertFalse(pendingPrefs.contains("token_transition_buffer_deferred_123"))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
     @Test
     fun `buffered same user transition purchases emit deferred callback`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         pendingPrefs.edit()
             .clear()
             .putString("token_same_user_transition_deferred_123", "com.appactor.pro.monthly|${System.currentTimeMillis()}")
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -2150,22 +2164,19 @@ class AppActorPaymentProcessorTests {
             assertEquals(listOf("com.appactor.pro.monthly"), deferredCallbacks.map { it.first })
             assertFalse(pendingPrefs.contains("token_same_user_transition_deferred_123"))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
     @Test
     fun `identity transition overflow does not emit deferred callback for captured old user`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val overflowToken = "token_transition_overflow_deferred_50"
         val now = System.currentTimeMillis()
         pendingPrefs.edit()
             .clear()
             .putString(overflowToken, "com.appactor.pro.monthly|$now|$now|attempt-overflow")
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -2209,7 +2220,7 @@ class AppActorPaymentProcessorTests {
             assertTrue(callbacks.isEmpty())
             assertFalse(pendingPrefs.contains(overflowToken))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
@@ -2515,10 +2526,7 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `pending replay revives unknown dead letter with purchase source and attempt context`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val attemptStartedAt = 1_710_000_000_000L
         val completedAt = 1_710_003_600_000L
         pendingPrefs.edit()
@@ -2527,7 +2535,7 @@ class AppActorPaymentProcessorTests {
                 "token_unknown_pending_replay",
                 "com.appactor.coins.100|${attemptStartedAt + 30_000}|$attemptStartedAt|attempt-unknown-pending-replay||${PendingPurchaseEntry.encodePlacement("coin_store")}",
             )
-            .commit()
+            .apply()
 
         try {
             val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
@@ -2587,7 +2595,7 @@ class AppActorPaymentProcessorTests {
             assertEquals("attempt-unknown-pending-replay", receipt.clientPurchaseAttemptId)
             assertEquals("coin_store", receipt.placement)
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 
@@ -2787,16 +2795,13 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `restore purchases clears deferred pending state after successful bulk restore`() = runBlocking {
-        val pendingPrefs = context.getSharedPreferences(
-            "com.appactor.android.pending_purchases",
-            Context.MODE_PRIVATE,
-        )
+        val pendingPrefs = context.appActorPreferences("com.appactor.android.pending_purchases")
         val now = 1_710_000_000_000L
         val token = "token_restore_pending_123"
         pendingPrefs.edit()
             .clear()
             .putString(token, "com.appactor.pro.monthly|$now|$now|attempt-restore-pending")
-            .commit()
+            .apply()
         try {
             val restoreResponse = fixtureRestoreResponse("fixtures/backend/google_restore_sample.json")
             val activePurchase = AppActorStorePurchase(
@@ -2839,7 +2844,7 @@ class AppActorPaymentProcessorTests {
             assertEquals(listOf("com.appactor.pro.monthly"), deferredCallbacks)
             assertFalse(pendingPrefs.contains(token))
         } finally {
-            pendingPrefs.edit().clear().commit()
+            pendingPrefs.edit().clear().apply()
         }
     }
 

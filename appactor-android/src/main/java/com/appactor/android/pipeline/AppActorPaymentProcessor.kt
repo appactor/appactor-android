@@ -87,7 +87,7 @@ internal class AppActorPaymentProcessor(
         configuration = configuration,
         dateProviderMillis = dateProviderMillis,
     )
-    private val playSnapshotStore = AppActorPlaySnapshotStore(configuration.applicationContext)
+    private val playSnapshotStore = AppActorPlaySnapshotStore(configuration.applicationContext, configuration.storageDirectory)
 
     private val offlineCustomerInfoBuilder = AppActorOfflineCustomerInfoBuilder(
         configuration = configuration,
@@ -296,7 +296,7 @@ internal class AppActorPaymentProcessor(
         purchases: List<AppActorStorePurchase>,
     ): AppActorPurchaseUpdateProcessingResult? {
         return processPurchaseUpdatesInternal(
-            purchases = purchases,
+            purchases = purchases.filterNot { queueStore.pendingInAnotherProject(it.purchaseToken) },
             appUserIdOverride = null,
         )
     }

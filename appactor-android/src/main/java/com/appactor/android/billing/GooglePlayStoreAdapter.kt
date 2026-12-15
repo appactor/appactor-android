@@ -1,8 +1,10 @@
 package com.appactor.android.billing
 
+import java.io.File
+import com.appactor.android.storage.AppActorProjectStorage
+import com.appactor.android.storage.appActorPreferences
 import android.app.Activity
 import android.content.Context
-import android.content.SharedPreferences
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.models.AppActorError
@@ -18,14 +20,15 @@ import java.util.concurrent.ConcurrentHashMap
 internal class GooglePlayStoreAdapter(
     context: Context,
     private val billingClient: AppActorGoogleBillingClient = GooglePlayBillingClientBridge(context),
+    directory: File? = null,
 ) : AppActorStoreAdapter {
 
     // Keyed by the offer each product resolved to, never by the request: a package shows the
     // resolved offer, and two requests can share a key while resolving to different offers.
     private val resolvedProductsByKey = ConcurrentHashMap<String, ResolvedProduct>()
     private val appContext = context.applicationContext
-    private val tokenPlanPrefs: SharedPreferences by lazy {
-        appContext.getSharedPreferences(TOKEN_PLAN_PREFS_NAME, Context.MODE_PRIVATE)
+    private val tokenPlanPrefs by lazy {
+        appContext.appActorPreferences(TOKEN_PLAN_PREFS_NAME, directory ?: AppActorProjectStorage.root(appContext))
     }
     private val tokenPlansByToken = ConcurrentHashMap<String, StoredTokenPlan>()
 

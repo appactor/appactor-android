@@ -13,6 +13,7 @@ class AppActorValidationTests {
             "auth0|abc123",
             " user_android_123 ",
             "nullable",
+            "user@example.com",
             "a".repeat(255),
         ).forEach { appUserId ->
             assertTrue(appUserId, AppActorValidation.isValidAppUserId(appUserId))
@@ -33,6 +34,10 @@ class AppActorValidationTests {
             "-1",
             "undefined",
             "[object Object]",
+            "appactor-deleted-123",
+            " APPACTOR-DELETED-123 ",
+            "AppActor-Deleted-xyz",
+            "appactor-deleted-",
             "user/123",
             "user\n123",
             "user\u007F",

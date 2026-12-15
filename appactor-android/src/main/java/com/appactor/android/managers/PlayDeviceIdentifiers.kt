@@ -35,9 +35,10 @@ internal class PlayDeviceIdentifiers(
         val client = resolve("com.google.android.gms.ads.identifier.AdvertisingIdClient")
         val info = client.getMethod("getAdvertisingIdInfo", Context::class.java).invoke(null, context)
             ?: return@optional null
-        val limited = info.javaClass.getMethod("isLimitAdTrackingEnabled").invoke(info) as? Boolean
+        val infoType = resolve("com.google.android.gms.ads.identifier.AdvertisingIdClient\$Info")
+        val limited = infoType.getMethod("isLimitAdTrackingEnabled").invoke(info) as? Boolean
             ?: return@optional null
-        val id = advertisingId(limited) { optional { info.javaClass.getMethod("getId").invoke(info) as? String } }
+        val id = advertisingId(limited) { optional { infoType.getMethod("getId").invoke(info) as? String } }
         AdvertisingInfo(id, limited)
     }
 

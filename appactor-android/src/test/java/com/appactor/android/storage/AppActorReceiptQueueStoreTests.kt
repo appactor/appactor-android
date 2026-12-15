@@ -87,7 +87,7 @@ class AppActorReceiptQueueStoreTests {
 
     @Test
     fun `wipe removes the quarantined corrupt sidecar`() {
-        val appactorDir = File(context.filesDir, "appactor").apply { mkdirs() }
+        val appactorDir = File(context.noBackupFilesDir, "appactor").apply { mkdirs() }
         File(appactorDir, "receipt_queue.json").writeText("{broken")
 
         // Quarantine it, then run the reset cleanup path.

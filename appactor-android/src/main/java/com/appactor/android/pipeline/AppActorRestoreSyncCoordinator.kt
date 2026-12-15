@@ -198,7 +198,9 @@ internal class AppActorRestoreSyncCoordinator(
         val revivablePurchaseTokens = revivableItems.mapTo(HashSet()) { it.purchaseToken }
 
         storeAdapter.queryActivePurchases().filter { it.purchaseState == AppActorStorePurchaseState.Purchased }.forEach { purchase ->
-            if (purchase.purchaseToken in skippedPurchaseTokens || (unfinishedOnly && purchase.isAcknowledged)) {
+            if (purchase.purchaseToken in skippedPurchaseTokens ||
+                (unfinishedOnly && (purchase.isAcknowledged || queueStore.pendingInAnotherProject(purchase.purchaseToken)))
+            ) {
                 return@forEach
             }
             val normalized = normalizePurchaseForPosting(purchase)
@@ -317,7 +319,9 @@ internal class AppActorRestoreSyncCoordinator(
             return null
         }
 
-        val activePurchases = storeAdapter.queryActivePurchases().filter { it.purchaseState == AppActorStorePurchaseState.Purchased }
+        val activePurchases = storeAdapter.queryActivePurchases().filter {
+            it.purchaseState == AppActorStorePurchaseState.Purchased && !queueStore.pendingInAnotherProject(it.purchaseToken)
+        }
         lastLifecycleSyncAtMillis = dateProviderMillis()
         lastLifecycleSyncUserId = initialAppUserId
 

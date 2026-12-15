@@ -20,8 +20,11 @@ class PlayDeviceIdentifiersTests {
 
     @Test
     fun `reflective calls reach both optional APIs`() {
+        val resolved = mutableListOf<String>()
         val play = PlayDeviceIdentifiers(context) { name ->
+            resolved += name
             when (name) {
+                "com.google.android.gms.ads.identifier.AdvertisingIdClient\$Info",
                 "com.google.android.gms.ads.identifier.AdvertisingIdClient",
                 "com.google.android.gms.appset.AppSet",
                 "com.google.android.gms.tasks.Tasks" -> Stub::class.java
@@ -32,6 +35,7 @@ class PlayDeviceIdentifiersTests {
             }
         }
         assertEquals(AdvertisingInfo("12345678-1234-1234-1234-123456789abc", false), play.advertisingId())
+        assertTrue("com.google.android.gms.ads.identifier.AdvertisingIdClient\$Info" in resolved)
         assertEquals("app-set", play.appSetId())
     }
 

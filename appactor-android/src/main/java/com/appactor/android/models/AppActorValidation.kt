@@ -42,6 +42,7 @@ internal object AppActorValidation {
         appUserId.length > MAX_APP_USER_ID_LENGTH -> "appUserId must be at most $MAX_APP_USER_ID_LENGTH characters."
         '/' in appUserId -> "appUserId must not contain '/'."
         CONTROL_CHARACTERS.containsMatchIn(appUserId) -> "appUserId must not contain control characters."
+        appUserId.backendTrim().startsWith("appactor-deleted-", ignoreCase = true) -> "appUserId uses a reserved deletion prefix."
         isPlaceholderAppUserId(appUserId) ->
             "appUserId '$appUserId' is a placeholder the backend rejects."
         else -> null

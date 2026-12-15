@@ -1,11 +1,12 @@
 package com.appactor.android.storage
 
 import android.content.Context
-import android.content.SharedPreferences
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.internal.logging.AppActorLogger
+import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorValidation
 import kotlinx.serialization.Serializable
+import java.io.File
 import java.util.UUID
 
 private const val ANONYMOUS_APP_USER_ID_PREFIX: String = "appactor-anon-"
@@ -34,7 +35,8 @@ internal interface AppActorIdentityStore {
     fun ensureAppUserId(): String
     fun resolveAppUserId(explicitAppUserId: String?): String
     fun clearLegacyIdentityState()
-    fun setAppUserId(appUserId: String?)
+    fun setAppUserId(appUserId: String?, fold: AppActorFoldedAppUser? = null)
+    fun newAnonymousAppUserId(): String
     /** Sets [appUserId] only while [expected] is still current, atomically with the other identity writes. */
     fun replaceAppUserId(expected: String, appUserId: String)
     fun setLastRequestId(requestId: String?)
@@ -44,8 +46,9 @@ internal interface AppActorIdentityStore {
 
 internal class AppActorSharedPrefsIdentityStore(
     context: Context,
-    private val preferences: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    directory: File = AppActorProjectStorage.root(context),
 ) : AppActorIdentityStore {
+    private val preferences = context.appActorPreferences(PREFS_NAME, directory)
 
     override val currentAppUserId: String?
         get() = preferences.getString(KEY_APP_USER_ID, null)
@@ -97,17 +100,22 @@ internal class AppActorSharedPrefsIdentityStore(
         return ensureAppUserId()
     }
 
-    private fun newAnonymousAppUserId(): String {
+    override fun newAnonymousAppUserId(): String = synchronized(WRITE_LOCK) {
         val generated = "$ANONYMOUS_APP_USER_ID_PREFIX${UUID.randomUUID()}".lowercase()
-        setAppUserId(generated)
-        return generated
+        preferences.edit()
+            .putString(KEY_APP_USER_ID, generated)
+            .remove(KEY_LEGACY_SERVER_USER_ID)
+            .remove(KEY_FOLDED_APP_USER)
+            .remove(KEY_LAST_REQUEST_ID)
+            .apply()
+        generated
     }
 
-    override fun setAppUserId(appUserId: String?) {
+    override fun setAppUserId(appUserId: String?, fold: AppActorFoldedAppUser?) {
         synchronized(WRITE_LOCK) {
-            preferences.edit().apply {
-                if (appUserId.isNullOrBlank()) remove(KEY_APP_USER_ID) else putString(KEY_APP_USER_ID, appUserId)
-            }.apply()
+            val editor = preferences.edit().putString(KEY_APP_USER_ID, appUserId?.takeUnless(String::isBlank))
+            if (fold != null) editor.putString(KEY_FOLDED_APP_USER, encodeFold(fold))
+            editor.apply()
         }
     }
 
@@ -123,20 +131,20 @@ internal class AppActorSharedPrefsIdentityStore(
             runCatching { AppActorBackendJson.instance.decodeFromString(AppActorFoldedAppUser.serializer(), stored) }.getOrNull()
         }
 
+    private fun encodeFold(fold: AppActorFoldedAppUser) =
+        AppActorBackendJson.instance.encodeToString(AppActorFoldedAppUser.serializer(), fold)
+
     override fun setFoldedAppUser(fold: AppActorFoldedAppUser?) {
-        preferences.edit().apply {
-            if (fold == null) {
-                remove(KEY_FOLDED_APP_USER)
-            } else {
-                putString(KEY_FOLDED_APP_USER, AppActorBackendJson.instance.encodeToString(AppActorFoldedAppUser.serializer(), fold))
-            }
-        }.apply()
+        preferences.edit().putString(KEY_FOLDED_APP_USER, fold?.let(::encodeFold)).apply()
     }
 
     override fun setLastRequestId(requestId: String?) {
-        preferences.edit().apply {
-            if (requestId.isNullOrBlank()) remove(KEY_LAST_REQUEST_ID) else putString(KEY_LAST_REQUEST_ID, requestId)
-        }.apply()
+        // Diagnostic metadata must not turn a successful customer operation into a failure.
+        try {
+            preferences.edit().putString(KEY_LAST_REQUEST_ID, requestId?.takeUnless(String::isBlank)).apply()
+        } catch (_: AppActorError.Unknown) {
+            // The device store already logged the failed write.
+        }
     }
 
     override fun setInstallReferrer(referrer: String?) {

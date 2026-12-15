@@ -95,6 +95,7 @@ public object AppActor {
     private var runtime: AppActorRuntimeState? = null
     private val transitionMutex = Mutex()
     private var headlessDrain: Job? = null
+    private var headlessContext: Context? = null
     private const val HEADLESS_DRAIN_TIMEOUT_MS = 60_000L
     private var preconfiguredCallbacks = AppActorCallbackState()
     // The app's bundled fallback offerings, for the whole process as on iOS: every runtime gets
@@ -114,8 +115,8 @@ public object AppActor {
     private var resetWipe: CompletableDeferred<Unit>? = null
     private val installReferrerEnabled = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    internal var storeAdapterFactory: (Context) -> AppActorStoreAdapter = { context ->
-        GooglePlayStoreAdapter(context)
+    internal var storeAdapterFactory: (AppActorConfiguration) -> AppActorStoreAdapter = { config ->
+        GooglePlayStoreAdapter(config.applicationContext, directory = config.storageDirectory)
     }
 
     /** For tests, which share this object: reset() keeps the fallback offerings. */
@@ -123,7 +124,7 @@ public object AppActor {
 
     private val runtimeFactory: AppActorRuntimeFactory
         get() = AppActorRuntimeFactory(
-            storeAdapterFactory = { context -> storeAdapterFactory(context) },
+            storeAdapterFactory = storeAdapterFactory,
             appVersionProvider = ::currentAppVersion,
             countryProvider = ::currentCountryCode,
         )
@@ -396,14 +397,8 @@ public object AppActor {
         }
     }
 
-    internal suspend fun configure(configuration: AppActorConfiguration): Unit {
-        transitionMutex.withLock {
-            if (resetWipe != null || runtime != null) {
-                return@withLock
-            }
-            bumpIdentityEpochLocked()
-            configureInternal(configuration)
-        }
+    internal suspend fun configure(configuration: AppActorConfiguration) {
+        lockedTransition("Failed to configure AppActor.") { configureInternal(configuration) }
     }
 
     public suspend fun configure(
@@ -416,7 +411,6 @@ public object AppActor {
             if (resetWipe != null || runtime != null) {
                 return@lockedTransition
             }
-            bumpIdentityEpochLocked()
             configureInternal(
                 configuration = AppActorConfiguration(
                     context = context,
@@ -429,11 +423,13 @@ public object AppActor {
     }
 
     // The wipe must finish even when the caller is cancelled.
-    public suspend fun reset(): Unit = withContext(NonCancellable) {
+    public suspend fun reset(): Unit = withContext(NonCancellable + Dispatchers.IO) {
         val wipe = CompletableDeferred<Unit>()
         var earlierWipe: CompletableDeferred<Unit>? = null
         val currentRuntime = transitionMutex.withLock {
             stopHeadlessDrainLocked()
+            headlessContext?.let(AppActorRetryConfiguration::clear)
+            headlessContext = null
             bumpIdentityEpochLocked()
             // Under the lock the callback setters take too, so none can write the runtime back.
             val currentRuntime = synchronized(this@AppActor) {
@@ -466,18 +462,26 @@ public object AppActor {
             currentRuntime.scope.cancel()
             currentRuntime.storeAdapter.shutdown()
             currentRuntime.scope.coroutineContext[Job]?.join()
-            currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
-            currentRuntime.experimentManager.clearCache(null)
-            currentRuntime.attributesManager.clearQueue()
-            currentRuntime.identityStore.clearIdentity()
-            // Through the session's own stores, which drop every later write: a restore, sync or
-            // purchase of this session still running in a caller's scope would otherwise write the
-            // previous user's receipts, ledger, customer cache and pending entries back.
-            currentRuntime.eTagManager.wipe()
+            // A damaged store must not prevent the other stores from forgetting this user.
+            var failure: Exception? = null
+            suspend fun clearStore(clear: suspend () -> Unit) {
+                try {
+                    clear()
+                } catch (error: Exception) {
+                    if (failure == null) failure = error else failure?.addSuppressed(error)
+                }
+            }
             installReferrerEnabled.set(false)
-            currentRuntime.receiptQueueStore.wipe()
-            currentRuntime.postedLedgerStore.wipe()
-            currentRuntime.paymentProcessor.wipePendingPurchases()
+            clearStore { currentRuntime.remoteConfigManager.clearCache(currentAppUserId) }
+            clearStore { currentRuntime.experimentManager.clearCache(null) }
+            clearStore { currentRuntime.attributesManager.clearQueue() }
+            clearStore { currentRuntime.identityStore.clearIdentity() }
+            // The session's own stores reject later writes from operations still in flight.
+            clearStore { currentRuntime.eTagManager.wipe() }
+            clearStore { currentRuntime.receiptQueueStore.wipe() }
+            clearStore { currentRuntime.postedLedgerStore.wipe() }
+            clearStore { currentRuntime.paymentProcessor.wipePendingPurchases() }
+            failure?.let { throw it }
         } catch (throwable: Throwable) {
             // A reset waiting on this one must not report a wipe that did not happen.
             wipe.completeExceptionally(throwable)
@@ -492,7 +496,7 @@ public object AppActor {
 
     internal suspend fun identify(): AppActorCustomerInfo {
         cancelStartupBeforeTransition()
-        val (info, callback) = transitionMutex.withLock {
+        val (info, callback) = lockedTransition("Failed to identify.") {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
             val info = currentRuntime.customerManager.identify()
@@ -539,6 +543,8 @@ public object AppActor {
                 val loginTargetUserId = currentRuntime.identityStore.currentAppUserId
                     ?: info.appUserId
                     ?: newAppUserId
+                // Publish the committed identity even if a subsequent cache or queue write fails.
+                callbacks += Triple(publishCustomerInfoLocked(currentRuntime, info, source), info, identityEpoch)
                 // Only once the login has succeeded: move/reconcile queued writes from an
                 // anonymous user into the target identity before any post-login flush runs.
                 if (isCurrentAnonymous && loginTargetUserId != currentAppUserId) {
@@ -565,16 +571,6 @@ public object AppActor {
                         )
                     }
                 }
-                persistCustomerInfoLocked(currentRuntime, info)
-                callbacks += Triple(
-                    publishCustomerInfoLocked(
-                        currentRuntime = currentRuntime,
-                        info = info,
-                        source = source,
-                    ),
-                    info,
-                    identityEpoch,
-                )
                 info to loginTargetUserId
             } finally {
                 transitionResults = currentRuntime.paymentProcessor.endIdentityTransition()
@@ -598,7 +594,7 @@ public object AppActor {
 
     public suspend fun logOut() {
         cancelStartupBeforeTransition()
-        val (callbacks, profileContextTarget) = transitionMutex.withLock {
+        val (callbacks, profileContextTarget) = lockedTransition("Failed to log out.") {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
             val currentAppUserId = currentRuntime.identityStore.currentAppUserId
@@ -618,10 +614,7 @@ public object AppActor {
                 currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
                 currentRuntime.experimentManager.clearCache(currentAppUserId)
                 val callbacks = mutableListOf<Triple<((AppActorCustomerInfo) -> Unit)?, AppActorCustomerInfo, Long>>()
-                currentRuntime.identityStore.setAppUserId(null)
-                currentRuntime.identityStore.setFoldedAppUser(null)
-                val newAppUserId = currentRuntime.identityStore.ensureAppUserId()
-                currentRuntime.identityStore.clearLegacyIdentityState()
+                val newAppUserId = currentRuntime.identityStore.newAnonymousAppUserId()
                 callbacks += Triple(
                     publishCustomerInfoLocked(
                         currentRuntime,
@@ -845,13 +838,14 @@ public object AppActor {
         // Register before starting I/O so configure/reset can always take over the queue.
         val worker = transitionMutex.withLock {
             if (resetWipe != null || runtime != null || headlessDrain != null) return@supervisorScope false
+            headlessContext = context.applicationContext
             async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 withTimeoutOrNull(timeoutMillis) {
-                    val queue = com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore(context)
+                    val config = AppActorRetryConfiguration.load(context) ?: return@withTimeoutOrNull false
+                    val queue = com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore(context, config.storageDirectory)
                     if (queue.snapshot().none { it.phase != com.appactor.android.storage.AppActorReceiptQueuePhase.DeadLettered }) {
                         return@withTimeoutOrNull false
                     }
-                    val config = AppActorRetryConfiguration.load(context) ?: return@withTimeoutOrNull true
                     runtimeFactory.drainHeadless(config, queue)
                 } ?: true
             }.also { headlessDrain = it }
@@ -963,17 +957,15 @@ public object AppActor {
     public suspend fun collectIabTcfConsent() {
         executeWrite { snapshot ->
             val context = snapshot.runtime.configuration.applicationContext
-            val tcString = withContext(Dispatchers.IO) {
-                try {
-                    context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
-                        .getString("IABTCF_TCString", null)
-                } catch (_: ClassCastException) {
-                    null
-                } catch (_: SecurityException) {
-                    null
-                } catch (_: IllegalStateException) {
-                    null
-                }
+            val tcString = try {
+                context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
+                    .getString("IABTCF_TCString", null)
+            } catch (_: ClassCastException) {
+                null
+            } catch (_: SecurityException) {
+                null
+            } catch (_: IllegalStateException) {
+                null
             } ?: return@executeWrite
             if (isValidTcString(tcString) && tcString.matches(Regex("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*"))) {
                 snapshot.runtime.attributesManager.setReservedString(
@@ -984,7 +976,8 @@ public object AppActor {
     }
 
     private fun isValidTcString(value: String): Boolean =
-        value.isNotEmpty() && value.length <= 1024 && value.none(Char::isWhitespace) && value.toByteArray().size <= 1024
+        value.isNotEmpty() && value.length <= 1024 && value.toByteArray().size <= 1024 &&
+            value.none { it.isWhitespace() || it == '\u0085' || it == '\u200B' || it == '\uFEFF' }
 
     public suspend fun setPushToken(pushToken: String?) {
         setReservedString(AppActorAttributeReservedKeys.fcmToken, pushToken)
@@ -1180,22 +1173,23 @@ public object AppActor {
         replacementMode: AppActorSubscriptionReplacementMode? = null,
     ): AppActorPurchaseResult {
         val activityRef = java.lang.ref.WeakReference(activity)
-        val snapshot = captureOperationSnapshot(resolveAppUserId = true)
         require(appActorPackage.productId.isNotBlank()) {
             "purchase package must contain a non-blank productId."
         }
-        val targetActivity = activityRef.get()
-            ?: throw AppActorError.PurchaseFailed("Activity is no longer available to start purchase.")
-        val result = snapshot.runtime.paymentProcessor.purchase(
-            activity = targetActivity,
-            appActorPackage = appActorPackage,
-            appUserIdOverride = snapshot.appUserId,
-            placement = placement,
-            oldPurchaseToken = oldPurchaseToken,
-            replacementMode = replacementMode,
-        )
-        handlePurchaseResult(snapshot, result)
-        return result
+        return executeWrite { snapshot ->
+            val targetActivity = activityRef.get()
+                ?: throw AppActorError.PurchaseFailed("Activity is no longer available to start purchase.")
+            val result = snapshot.runtime.paymentProcessor.purchase(
+                activity = targetActivity,
+                appActorPackage = appActorPackage,
+                appUserIdOverride = snapshot.appUserId,
+                placement = placement,
+                oldPurchaseToken = oldPurchaseToken,
+                replacementMode = replacementMode,
+            )
+            handlePurchaseResult(snapshot, result)
+            result
+        }
     }
 
     public suspend fun restorePurchases(): AppActorCustomerInfo =
@@ -1238,13 +1232,8 @@ public object AppActor {
     }
 
     private suspend fun configureInternal(configuration: AppActorConfiguration) {
-        require(configuration.apiKey.isNotBlank()) {
-            "AppActor apiKey must not be blank."
-        }
-        if (runtime != null) {
-            return
-        }
-
+        if (resetWipe != null || runtime != null) return
+        bumpIdentityEpochLocked()
         stopHeadlessDrainLocked()
         AppActorLogger.applyOverride(configuration.options.logLevel)
         val runtimeSessionId = nextRuntimeSessionId()
@@ -1568,7 +1557,7 @@ public object AppActor {
         while (true) {
             val snapshot = captureOperationSnapshot(resolveAppUserId)
             val result = try {
-                operation(snapshot)
+                withContext(Dispatchers.IO) { operation(snapshot) }
             } catch (throwable: Throwable) {
                 // A caller cancelled itself is not re-run; a stale snapshot is retried only for
                 // callers still active.
@@ -1600,8 +1589,10 @@ public object AppActor {
 
     // A write goes to the user current when it starts. Unlike a read it is never re-run after an
     // identity change, which would copy that user's data onto the next one.
-    private suspend fun <T> executeWrite(operation: suspend (AppActorOperationSnapshot) -> T): T =
-        operation(captureOperationSnapshot(resolveAppUserId = true))
+    private suspend fun <T> executeWrite(operation: suspend (AppActorOperationSnapshot) -> T): T {
+        val snapshot = captureOperationSnapshot(resolveAppUserId = true)
+        return withContext(Dispatchers.IO) { operation(snapshot) }
+    }
 
     // A restore or sync is a write, as on iOS: re-run, it would post the purchases for the next
     // user, whom the backend merges into their owner, undoing a logOut.
@@ -1637,8 +1628,10 @@ public object AppActor {
     }
 
     /** An identity transition, under transitionMutex, whose failure reaches the app as a public error. */
-    private suspend inline fun <T> lockedTransition(defaultMessage: String, block: () -> T): T =
-        throwingPublicErrors(defaultMessage) { transitionMutex.withLock(action = block) }
+    private suspend fun <T> lockedTransition(defaultMessage: String, block: suspend () -> T): T =
+        throwingPublicErrors(defaultMessage) {
+            transitionMutex.withLock { withContext(Dispatchers.IO) { block() } }
+        }
 
     private suspend fun isSnapshotCurrent(snapshot: AppActorOperationSnapshot): Boolean {
         return transitionMutex.withLock { runtimeIfCurrentLocked(snapshot) != null }

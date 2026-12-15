@@ -1,14 +1,18 @@
 package com.appactor.android.pipeline
 
 import com.appactor.android.models.AppActorConfiguration
+import com.appactor.android.storage.AppActorDevicePreferences
+import com.appactor.android.storage.appActorPreferences
+import java.io.File
+import kotlinx.serialization.json.Json
 
 /**
  * Owns the pending-purchase and recent-foreground-purchase bookkeeping for the
  * payment pipeline:
  *  - [pendingPurchaseTokens]: purchaseToken -> serialized [PendingPurchaseEntry]
  *    used to correlate deferred/transaction-update purchases back to the
- *    originating purchase attempt, durably persisted across sessions via
- *    [SharedPreferences].
+ *    originating purchase attempt, durably persisted across sessions in
+ *    the project's device-local preferences.
  *  - [foregroundPurchaseProductExpiries] / [foregroundPurchaseProductContexts]:
  *    short-lived in-memory markers tying a freshly launched foreground purchase
  *    to the [AppActorClientPurchaseContext] that started it.
@@ -29,19 +33,15 @@ internal class AppActorPendingPurchaseRegistry(
     private val pendingPurchaseTokens = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val foregroundPurchaseProductExpiries = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val foregroundPurchaseProductContexts = java.util.concurrent.ConcurrentHashMap<String, AppActorClientPurchaseContext>()
-    private val pendingPrefs = configuration.applicationContext.getSharedPreferences(
-        PENDING_PREFS_NAME, android.content.Context.MODE_PRIVATE,
+    private val pendingPrefs = configuration.applicationContext.appActorPreferences(
+        PENDING_PREFS_NAME, configuration.storageDirectory,
     )
 
     init {
         // Restore persisted pending purchase state from previous session
         val now = dateProviderMillis()
         pendingPrefs.all.forEach { (token, value) ->
-            val entry = value as? String ?: return@forEach
-            val pendingEntry = PendingPurchaseEntry.parse(entry) ?: return@forEach
-            if (now - pendingEntry.recordedAtMillis < PENDING_EXPIRY_MILLIS) {
-                pendingPurchaseTokens[token] = entry
-            }
+            if (value is String && isActive(value, now)) pendingPurchaseTokens[token] = value
         }
     }
 
@@ -153,9 +153,28 @@ internal class AppActorPendingPurchaseRegistry(
         return foregroundPurchaseProductContexts.remove(productId)
     }
 
-    private companion object {
-        const val PENDING_PREFS_NAME = "com.appactor.android.pending_purchases"
-        const val PENDING_EXPIRY_MILLIS: Long = 7 * 24 * 60 * 60 * 1_000L // 7 days
-        const val FOREGROUND_PURCHASE_EXPIRY_MILLIS: Long = 10 * 60 * 1_000L // 10 minutes
+    companion object {
+        private fun isActive(raw: String, now: Long): Boolean {
+            val entry = PendingPurchaseEntry.parse(raw) ?: return false
+            return now - entry.recordedAtMillis < PENDING_EXPIRY_MILLIS
+        }
+
+        // A deferred payment has no receipt yet. Inspect ownership without opening
+        // or migrating the other project's preferences.
+        fun activeTokens(directory: File): Set<String> {
+            val file = AppActorDevicePreferences.location(directory, PENDING_PREFS_NAME)
+            if (!file.isFile) return emptySet()
+            val entries = try {
+                Json.decodeFromString<Map<String, String>>(file.readText())
+            } catch (_: IllegalArgumentException) {
+                return emptySet()
+            }
+            val now = System.currentTimeMillis()
+            return entries.filterValues { isActive(it, now) }.keys
+        }
+
+        private const val PENDING_PREFS_NAME = "com.appactor.android.pending_purchases"
+        private const val PENDING_EXPIRY_MILLIS: Long = 7 * 24 * 60 * 60 * 1_000L // 7 days
+        private const val FOREGROUND_PURCHASE_EXPIRY_MILLIS: Long = 10 * 60 * 1_000L // 10 minutes
     }
 }

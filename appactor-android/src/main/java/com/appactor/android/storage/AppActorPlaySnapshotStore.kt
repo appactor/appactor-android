@@ -1,7 +1,7 @@
 package com.appactor.android.storage
 
+import java.io.File
 import android.content.Context
-import android.content.SharedPreferences
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.internal.logging.AppActorLogger
@@ -31,6 +31,7 @@ internal data class AppActorStoredPlaySnapshot(
  */
 internal class AppActorPlaySnapshotStore(
     context: Context,
+    directory: File = AppActorProjectStorage.root(context),
 ) {
     private companion object {
         const val PREFS_NAME = "appactor_play_snapshots"
@@ -38,8 +39,7 @@ internal class AppActorPlaySnapshotStore(
     }
 
     private val lock = Any()
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = context.appActorPreferences(PREFS_NAME, directory)
     private var wiped = false
 
     fun loadSnapshot(appUserId: String): AppActorStoredPlaySnapshot? = synchronized(lock) {
@@ -50,7 +50,11 @@ internal class AppActorPlaySnapshotStore(
             AppActorBackendJson.instance.decodeFromString<AppActorStoredPlaySnapshot>(raw)
         }.onFailure {
             AppActorLogger.warn("[$TAG] Failed to decode Play snapshot for user; clearing.")
-            prefs.edit().remove(key).apply()
+            runCatching {
+                prefs.edit().remove(key).apply()
+            }.onFailure { error ->
+                AppActorLogger.warn("[$TAG] Failed to clear corrupt Play snapshot: ${error.message}")
+            }
         }.getOrNull()
     }
 
@@ -98,7 +102,11 @@ internal class AppActorPlaySnapshotStore(
         val encoded = runCatching {
             AppActorBackendJson.instance.encodeToString(snapshot)
         }.getOrNull() ?: return
-        prefs.edit().putString(storageKey(appUserId), encoded).apply()
+        runCatching {
+            prefs.edit().putString(storageKey(appUserId), encoded).apply()
+        }.onFailure { error ->
+            AppActorLogger.warn("[$TAG] Failed to persist Play snapshot: ${error.message}")
+        }
     }
 
     private fun storageKey(appUserId: String): String {

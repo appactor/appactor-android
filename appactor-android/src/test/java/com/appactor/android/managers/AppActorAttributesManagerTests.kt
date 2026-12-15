@@ -1,5 +1,6 @@
 package com.appactor.android.managers
 
+import com.appactor.android.storage.appActorPreferences
 import android.content.Context
 import android.os.Build
 import androidx.test.core.app.ApplicationProvider
@@ -62,6 +63,170 @@ import java.util.concurrent.CopyOnWriteArrayList
 // Robolectric, because the paths that drop a rejected write log a warning through android.util.Log.
 @RunWith(RobolectricTestRunner::class)
 class AppActorAttributesManagerTests {
+    @Test
+    fun oneAccountsCustomWritesCannotDelayAnotherAccountsConsent() = runBlocking {
+        val store = InMemoryAttributeQueueStore()
+        val backend = FakeAttributesBackendClient()
+        val custom = mapOf("tier" to JsonPrimitive("v"))
+        store.save("first", AppActorQueuedAttributeMutation(
+            attributes = custom + (AppActorAttributeReservedKeys.limitAdTracking to JsonPrimitive("true")),
+            unsetIntegrationIdentifiers = listOf("gps_adid", "fire_adid"),
+        ))
+        for (user in listOf("second", "third")) {
+            store.save(user, AppActorQueuedAttributeMutation(attributes = custom + consents))
+        }
+        manager(backend, store).flushPendingForAllUsers()
+        val sent = backend.patchRequests.map { it.second.attributes.keys }
+        assertEquals(listOf(setOf(AppActorAttributeReservedKeys.limitAdTracking), consents.keys, consents.keys), sent.take(3))
+        assertEquals(List(3) { custom.keys }, sent.drop(3))
+        assertTrue(store.pendingAppUserIds().isEmpty())
+    }
+
+    @Test
+    fun singleDeletesCannotEvictPendingConsentDeletes() = runBlocking {
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(FakeAttributesBackendClient(failMutations = true), store)
+        store.save("u", AppActorQueuedAttributeMutation(unsetAttributes = consents.keys.toList()))
+        repeat(101) { manager.unsetAttribute("u", "field$it") }
+        val deletes = store.load("u")!!.unsetAttributes
+        assertEquals(100, deletes.size)
+        assertTrue(deletes.containsAll(consents.keys))
+        assertEquals("field100", deletes.last())
+    }
+
+    @Test
+    fun consentUnsetsSurviveSingleUserOverflowAndAnonymousMerge() = runBlocking {
+        val store = InMemoryAttributeQueueStore()
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val manager = manager(backend, store)
+        store.save("target", AppActorQueuedAttributeMutation(unsetAttributes = consents.keys.toList()))
+        manager.setAttributes("anon", (0..105).associate { "field$it" to null })
+        manager.moveQueuedMutations("anon", "target")
+        assertEquals(100, store.load("target")!!.unsetAttributes.size)
+        assertTrue(store.load("target")!!.unsetAttributes.containsAll(consents.keys))
+    }
+
+    private val consents = listOf(
+        AppActorAttributeReservedKeys.adUserData,
+        AppActorAttributeReservedKeys.adPersonalization,
+        AppActorAttributeReservedKeys.tcString,
+    ).associateWith { JsonPrimitive("false") }
+
+    @Test
+    fun offlineConsentSurvivesCapacityAndFold() = runBlocking {
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+        val updates = (0..105).associate { "k$it" to AppActorAttributeValue.string("v") }
+        store.save("u", AppActorQueuedAttributeMutation(attributes = consents))
+        manager.setAttributes("u", updates)
+        assertEquals(100, store.load("u")!!.attributes.size)
+        assertTrue(store.load("u")!!.attributes.keys.containsAll(consents.keys))
+        store.save("dest", AppActorQueuedAttributeMutation(attributes = consents))
+        manager.setAttributes("anon", updates)
+        manager.moveQueuedMutations("anon", "dest")
+        assertTrue(store.load("dest")!!.attributes.keys.containsAll(consents.keys))
+    }
+
+    @Test
+    fun consentSurvivesUserLimitAndRelaunch() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = AppActorSharedPrefsAttributeQueueStore(context, "pk_consent")
+        repeat(12) { store.save("a$it", AppActorQueuedAttributeMutation(attributes = consents)) }
+        repeat(12) { store.save("z$it", AppActorQueuedAttributeMutation(attributes = mapOf("k" to JsonPrimitive("v")))) }
+        val next = AppActorSharedPrefsAttributeQueueStore(context, "pk_consent")
+        repeat(12) { assertEquals(consents, next.load("a$it")?.attributes) }
+        assertEquals(8, next.pendingAppUserIds().count { it.startsWith("z") })
+    }
+
+    @Test
+    fun newestRegularUserWinsOverAlphabeticalOrder() {
+        val store = AppActorSharedPrefsAttributeQueueStore(ApplicationProvider.getApplicationContext(), "pk_order")
+        val mutation = AppActorQueuedAttributeMutation(attributes = mapOf("k" to JsonPrimitive("v")))
+        store.save("z", mutation)
+        repeat(8) { store.save("a$it", mutation) }
+        assertNull(store.load("z"))
+        assertNotNull(store.load("a0"))
+    }
+
+    @Test
+    fun flushPrioritizesLatThenConsentThenCustomWrites() = runBlocking {
+        val store = InMemoryAttributeQueueStore()
+        val backend = FakeAttributesBackendClient()
+        val custom = mapOf("k" to JsonPrimitive("v"))
+        store.save("a", AppActorQueuedAttributeMutation(attributes = custom))
+        store.save("b", AppActorQueuedAttributeMutation(attributes = custom + consents))
+        store.save("c", AppActorQueuedAttributeMutation(
+            attributes = mapOf(AppActorAttributeReservedKeys.limitAdTracking to JsonPrimitive("true")),
+            unsetIntegrationIdentifiers = listOf("gps_adid", "fire_adid"),
+        ))
+        manager(backend, store).flushPendingForAllUsers()
+        assertEquals(listOf("c", "b", "b", "a"), backend.patchRequests.map { it.first })
+        assertEquals(consents, backend.patchRequests[1].second.attributes)
+    }
+
+    @Test
+    fun foldedAdOwnersDoNotConsumeTwoSlots() = runBlocking {
+        val store = InMemoryAttributeQueueStore()
+        val id = "12345678-1234-1234-1234-123456789abc"
+        val manager = manager(FakeAttributesBackendClient(), store, advertisingIdProvider = { AdvertisingInfo(id, false) })
+        repeat(6) {
+            manager.setIntegrationIdentifier("anon$it", "gaid", id)
+            manager.moveQueuedMutations("anon$it", "user$it")
+        }
+        assertEquals((0..5).map { "user$it" }, store.advertisingUsers)
+    }
+
+    @Test
+    fun failedAdAttemptDoesNotEvictConfirmedOwners() = runBlocking {
+        val store = InMemoryAttributeQueueStore()
+        val owners = (0..6).map { "user$it" }
+        store.advertisingUsers = owners
+        val id = "12345678-1234-1234-1234-123456789abc"
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        manager(backend, store, advertisingIdProvider = { AdvertisingInfo(id, false) })
+            .setIntegrationIdentifier("offline", "gaid", id)
+        assertTrue(store.advertisingUsers.containsAll(owners))
+    }
+
+    @Test
+    fun firstDurableOptOutWriteCoversAllOwners() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = AppActorSharedPrefsAttributeQueueStore(context, "pk_interrupted")
+        val owners = listOf("alice", "bob")
+        store.advertisingUsers = owners
+        val interrupted = object : AppActorAttributeQueueStore by store {
+            override fun save(appUserId: String, mutation: AppActorQueuedAttributeMutation?) {
+                store.save(appUserId, mutation)
+                error("Process interrupted immediately after first regular save")
+            }
+        }
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        runCatching {
+            manager(backend, interrupted, advertisingIdProvider = { AdvertisingInfo(null, true) })
+                .collectDeviceIdentifiers("current")
+        }
+        val next = AppActorSharedPrefsAttributeQueueStore(context, "pk_interrupted")
+        for (user in owners + "current") assertTrue(user, next.load(user)?.revokesAdvertising == true)
+    }
+
+    @Test
+    fun allRevocationsSurviveOfflineRelaunchAndQueueChurn() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = AppActorSharedPrefsAttributeQueueStore(context, "pk_latretry")
+        val owners = (0..11).map { "user$it" }
+        store.advertisingUsers = owners
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        manager(backend, store, advertisingIdProvider = { AdvertisingInfo(null, true) })
+            .collectDeviceIdentifiers("current")
+        repeat(18) { store.save("new$it", AppActorQueuedAttributeMutation(attributes = mapOf("k" to JsonPrimitive("v")))) }
+        val next = AppActorSharedPrefsAttributeQueueStore(context, "pk_latretry")
+        backend.failMutations = false
+        manager(backend, next).flushPendingForAllUsers()
+        assertEquals((owners + "current").toSet(), backend.integrationDeleteRequests.map { it.first }.toSet())
+        assertTrue(next.advertisingUsers.isEmpty())
+    }
+
 
     @Test
     fun `queued attribute writes coalesce before a later successful flush`() = runBlocking {
@@ -972,9 +1137,7 @@ class AppActorAttributesManagerTests {
     fun aliasesAndAttributionNeverPersistAdValuesAndOnlyOrdinaryIdsReplay() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val key = "pk_alias"
-        val prefs = context.getSharedPreferences(
-            "appactor_attribute_queue_${AppActorCacheResource.apiKeyScopeHash(key)}", Context.MODE_PRIVATE,
-        )
+        val prefs = context.appActorPreferences("appactor_attribute_queue_${AppActorCacheResource.apiKeyScopeHash(key)}")
         val store = AppActorSharedPrefsAttributeQueueStore(context, key)
         val backend = FakeAttributesBackendClient(failMutations = true)
         val id = "12345678-1234-1234-1234-123456789abc"
@@ -1026,7 +1189,7 @@ class AppActorAttributesManagerTests {
         val id = "12345678-1234-1234-1234-123456789abc"
         val first = manager(backend, store, advertisingIdProvider = { AdvertisingInfo(id, false) })
         repeat(10) { first.setIntegrationIdentifier("user$it", "gaid", id) }
-        assertEquals((3..9).map { "user$it" }, store.advertisingUsers)
+        assertEquals((0..9).map { "user$it" }, store.advertisingUsers)
         val relaunched = AppActorSharedPrefsAttributeQueueStore(context, "pk_lat")
         val second = manager(backend, relaunched, advertisingIdProvider = { AdvertisingInfo(null, true) })
         backend.failingUsers = mapOf("user9" to 503)
@@ -1036,7 +1199,7 @@ class AppActorAttributesManagerTests {
         backend.failingUsers = emptyMap()
         second.flushPendingForAllUsers()
         assertTrue(relaunched.advertisingUsers.isEmpty())
-        for (user in (3..9).map { "user$it" } + "current") {
+        for (user in (0..9).map { "user$it" } + "current") {
             assertTrue(backend.patchRequests.any { (owner, request) ->
                 owner == user && request.attributes[AppActorAttributeReservedKeys.limitAdTracking] == JsonPrimitive("true")
             })

@@ -20,7 +20,7 @@ import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorIso8601
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.android.storage.AD_TYPES
-import com.appactor.android.storage.MAX_AD_USERS
+import com.appactor.android.storage.CONSENT_KEYS
 import com.appactor.android.storage.AppActorAttributeQueueStore
 import com.appactor.android.storage.AppActorIdentityStore
 import com.appactor.android.storage.AppActorQueuedAttributeMutation
@@ -95,9 +95,7 @@ internal class AppActorAttributesManager(
         enqueue(appUserId) { existing ->
             existing.copy(
                 attributes = existing.attributes - normalized,
-                unsetAttributes = (existing.unsetAttributes + normalized)
-                    .distinct()
-                    .takeLastBounded(MAX_PENDING_ATTRIBUTES),
+                unsetAttributes = existing.unsetAttributes + normalized,
             )
         }
         flushPending(appUserId)
@@ -139,8 +137,7 @@ internal class AppActorAttributesManager(
         }
         enqueue(appUserId) { existing ->
             existing.copy(
-                integrationIdentifiers = (existing.integrationIdentifiers + (normalizedType to value))
-                    .takeLastBounded(MAX_PENDING_INTEGRATION_IDENTIFIERS),
+                integrationIdentifiers = existing.integrationIdentifiers + (normalizedType to value),
                 unsetIntegrationIdentifiers = existing.unsetIntegrationIdentifiers - normalizedType,
             )
         }
@@ -160,7 +157,7 @@ internal class AppActorAttributesManager(
 
     private fun AppActorQueuedAttributeMutation.withoutIdentifier(type: String) = copy(
         integrationIdentifiers = integrationIdentifiers - type,
-        unsetIntegrationIdentifiers = (unsetIntegrationIdentifiers + type).distinct().preserveAdDeletes(),
+        unsetIntegrationIdentifiers = unsetIntegrationIdentifiers + type,
     )
 
     private fun isAdvertisingId(type: String) =
@@ -254,27 +251,27 @@ internal class AppActorAttributesManager(
         isCurrent: () -> Boolean,
     ): List<String> = withOpenQueue {
         if (!isCurrent() || revision != advertisingRevision.get()) return@withOpenQueue emptyList()
-        val users = if (limited) (listOf(appUserId) + queueStore.advertisingUsers).distinct() else listOf(appUserId)
-        users.forEach { user ->
-            val pending = queueStore.load(user) ?: AppActorQueuedAttributeMutation()
+        if (limited) {
+            val users = (listOf(appUserId) + queueStore.advertisingUsers).distinct()
+            queueStore.enqueueAdRevocations(users)
+            users
+        } else {
+            val pending = queueStore.load(appUserId) ?: AppActorQueuedAttributeMutation()
             val key = AppActorAttributeReservedKeys.limitAdTracking
             val updated = pending.copy(
-                attributes = (pending.attributes - key) + (key to JsonPrimitive(limited.toString())),
+                attributes = pending.attributes + (key to JsonPrimitive("false")),
                 unsetAttributes = pending.unsetAttributes - key,
             )
-            val mutation = if (limited) {
-                AD_TYPES.fold(updated) { current, type -> current.withoutIdentifier(type) }
-            } else updated
-            queueStore.save(user, mutation.takeBounded())
+            queueStore.save(appUserId, updated.takeBounded())
+            listOf(appUserId)
         }
-        users
     }.orEmpty()
 
     private suspend fun flushRevocations(users: List<String>) {
         // Never take another user's flush lock while holding one.
         users.forEach { user ->
             try {
-                flushPending(user)
+                flushMutex(user).withLock { flushLocked(user, FlushPass.Revocations) }
             } catch (error: Exception) {
                 throwIfCancellation(error)
                 AppActorLogger.debug("Advertising preference delivery deferred.")
@@ -283,7 +280,9 @@ internal class AppActorAttributesManager(
     }
 
     private fun rememberAdvertisingUser(user: String) {
-        queueStore.advertisingUsers = ((queueStore.advertisingUsers - user) + user).takeLast(MAX_AD_USERS)
+        // A timeout is ambiguous. Keep only owner IDs, with no eviction on an
+        // unconfirmed attempt. Remove an owner on fold or confirmed cleanup.
+        queueStore.advertisingUsers = (queueStore.advertisingUsers - user) + user
     }
 
     // Never persist an advertising ID for replay after the user has opted out.
@@ -387,7 +386,7 @@ internal class AppActorAttributesManager(
     private fun profileContextFingerprint(normalized: Map<String, JsonElement?>): String {
         val canonical = normalized.entries
             .sortedBy { it.key }
-            .joinToString("\n") { (key, value) -> "$key=${value?.toString() ?: " "}" }
+            .joinToString("\n") { (key, value) -> "$key=${value?.toString() ?: "\u0000"}" }
         val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
@@ -451,7 +450,10 @@ internal class AppActorAttributesManager(
     ) {
         if (fromAppUserId == toAppUserId) return
         withOpenQueue {
-            if (fromAppUserId in queueStore.advertisingUsers) rememberAdvertisingUser(toAppUserId)
+            val owners = queueStore.advertisingUsers
+            if (fromAppUserId in owners) {
+                queueStore.advertisingUsers = (owners - fromAppUserId - toAppUserId) + toAppUserId
+            }
             val moved = queueStore.load(fromAppUserId)
             val deliveredUsers = queueStore.loadDeliveredAttributionUserIds()
             val wasDelivered = fromAppUserId in deliveredUsers
@@ -560,14 +562,24 @@ internal class AppActorAttributesManager(
         }
     }
 
-    private suspend fun flushLocked(appUserId: String): Boolean {
+    private enum class FlushPass { Revocations, Consent, All }
+
+    private suspend fun flushLocked(appUserId: String, pass: FlushPass = FlushPass.All): Boolean {
         // A manager from before a reset() must not send what the next session queued.
-        val pending = withOpenQueue { queueStore.load(appUserId) } ?: return true
-        if (pending.isEmpty()) {
+        val queued = withOpenQueue { queueStore.load(appUserId) } ?: return true
+        if (queued.isEmpty()) {
             queueMutex.withLock { queueStore.save(appUserId, null) }
             return true
         }
 
+        val pending = when (pass) {
+            FlushPass.Revocations -> {
+                if (!queued.revokesAdvertising) return true
+                AppActorQueuedAttributeMutation().revokingAdvertising()
+            }
+            FlushPass.Consent -> queued.privacyOnly()
+            FlushPass.All -> queued
+        }
         // What was delivered or dropped so far, removed from the queue in one write at the end.
         var flushed = AppActorQueuedAttributeMutation()
         var attributionDelivered = false
@@ -582,21 +594,24 @@ internal class AppActorAttributesManager(
                 flushed = flushed.copy(attributes = preference, unsetIntegrationIdentifiers = AD_TYPES)
             }
             val attributes = pending.attributes - flushed.attributes.keys
-            if (attributes.isNotEmpty()) {
-                patchIsolatingRejections(appUserId, attributes) { done ->
-                    flushed = flushed.copy(attributes = flushed.attributes + done)
-                }
-            }
-            pending.unsetAttributes.forEach { key ->
-                deliver {
-                    try {
-                        backendClient.deleteUserAttribute(appUserId = appUserId, key = key)
-                    } catch (throwable: AppActorBackendException.Http) {
-                        // The server has no such user yet, so there is nothing to unset.
-                        if (throwable.statusCode != 404) throw throwable
+            // A slow custom mutation must not consume the pre-receipt timeout first.
+            for (consent in listOf(true, false)) {
+                val batch = attributes.filterKeys { (it in CONSENT_KEYS) == consent }
+                if (batch.isNotEmpty()) {
+                    patchIsolatingRejections(appUserId, batch) { done ->
+                        flushed = flushed.copy(attributes = flushed.attributes + done)
                     }
                 }
-                flushed = flushed.copy(unsetAttributes = flushed.unsetAttributes + key)
+                pending.unsetAttributes.filter { (it in CONSENT_KEYS) == consent }.forEach { key ->
+                    deliver {
+                        try {
+                            backendClient.deleteUserAttribute(appUserId = appUserId, key = key)
+                        } catch (throwable: AppActorBackendException.Http) {
+                            if (throwable.statusCode != 404) throw throwable
+                        }
+                    }
+                    flushed = flushed.copy(unsetAttributes = flushed.unsetAttributes + key)
+                }
             }
             suspend fun deliverDeletion(type: String) {
                 deliver { deleteIdentifier(appUserId, type) }
@@ -736,15 +751,31 @@ internal class AppActorAttributesManager(
      */
     suspend fun flushPendingForAllUsers() {
         var firstFailure: Throwable? = null
-        queueMutex.withLock { queueStore.pendingAppUserIds() }.forEach { appUserId ->
-            try {
-                flushPending(appUserId)
-            } catch (throwable: Throwable) {
-                throwIfCancellation(throwable)
-                if (throwable.httpStatusCode in AUTH_FAILURE_STATUS_CODES) throw throwable
-                if (firstFailure == null) firstFailure = throwable
+        // A slow custom write for a mixed bucket must not block another user's consent.
+        val users = withOpenQueue {
+            queueStore.pendingAppUserIds().associateWith { queueStore.load(it) }
+        } ?: return
+        val failed = mutableSetOf<String>()
+        suspend fun runPass(ids: Iterable<String>, pass: FlushPass) {
+            for (id in ids) {
+                if (id in failed) continue
+                try {
+                    val completed = flushMutex(id).withLock { flushLocked(id, pass) }
+                    if (!completed) failed += id
+                } catch (throwable: Throwable) {
+                    throwIfCancellation(throwable)
+                    if (throwable.httpStatusCode in AUTH_FAILURE_STATUS_CODES) throw throwable
+                    failed += id
+                    if (firstFailure == null) firstFailure = throwable
+                }
             }
         }
+
+        val revocations = users.filterValues { it?.revokesAdvertising == true }.keys
+        val consent = users.filterValues { it?.hasConsent == true }.keys
+        runPass(revocations, FlushPass.Revocations)
+        runPass(consent, FlushPass.Consent)
+        runPass(consent + users.keys, FlushPass.All)
         firstFailure?.let { throw it }
     }
 
@@ -765,8 +796,7 @@ internal class AppActorAttributesManager(
     ) {
         withOpenQueue {
             val existing = queueStore.load(appUserId) ?: AppActorQueuedAttributeMutation()
-            val updated = transform(existing)
-            queueStore.save(appUserId, updated.takeBounded())
+            queueStore.save(appUserId, transform(existing).takeBounded())
         }
     }
 
@@ -787,8 +817,8 @@ internal class AppActorAttributesManager(
                 }
             }
             existing.copy(
-                attributes = nextAttributes.preservePreference(),
-                unsetAttributes = nextUnset.takeLastBounded(MAX_PENDING_ATTRIBUTES),
+                attributes = nextAttributes,
+                unsetAttributes = nextUnset.toList(),
             )
         }
     }
@@ -863,10 +893,10 @@ internal class AppActorAttributesManager(
 
     private fun AppActorQueuedAttributeMutation.takeBounded(): AppActorQueuedAttributeMutation {
         return copy(
-            attributes = attributes.preservePreference(),
-            unsetAttributes = unsetAttributes.takeLastBounded(MAX_PENDING_ATTRIBUTES),
+            attributes = attributes.preserveConsentValues(),
+            unsetAttributes = unsetAttributes.distinct().preserveConsentDeletes(),
             integrationIdentifiers = integrationIdentifiers.takeLastBounded(MAX_PENDING_INTEGRATION_IDENTIFIERS),
-            unsetIntegrationIdentifiers = unsetIntegrationIdentifiers.preserveAdDeletes(),
+            unsetIntegrationIdentifiers = unsetIntegrationIdentifiers.distinct().preserveAdDeletes(),
             attribution = attribution,
         )
     }
@@ -888,11 +918,16 @@ internal class AppActorAttributesManager(
             attribution = attribution.takeUnless { attribution == flushed.attribution },
         ).takeBounded()
 
-    private fun Map<String, JsonElement>.preservePreference(): Map<String, JsonElement> {
+    private fun Map<String, JsonElement>.preserveConsentValues(): Map<String, JsonElement> {
         if (size <= MAX_PENDING_ATTRIBUTES) return this
-        val key = AppActorAttributeReservedKeys.limitAdTracking
-        val value = get(key) ?: return takeLastBounded(MAX_PENDING_ATTRIBUTES)
-        return (this - key).takeLastBounded(MAX_PENDING_ATTRIBUTES - 1) + (key to value)
+        val consent = filterKeys { it in CONSENT_KEYS }
+        return (this - CONSENT_KEYS).takeLastBounded(MAX_PENDING_ATTRIBUTES - consent.size) + consent
+    }
+
+    private fun List<String>.preserveConsentDeletes(): List<String> {
+        if (size <= MAX_PENDING_ATTRIBUTES) return this
+        val (consent, other) = partition { it in CONSENT_KEYS }
+        return consent + other.takeLast(MAX_PENDING_ATTRIBUTES - consent.size)
     }
 
     private fun List<String>.preserveAdDeletes(): List<String> {
@@ -904,12 +939,6 @@ internal class AppActorAttributesManager(
     private fun <K, V> Map<K, V>.takeLastBounded(max: Int): Map<K, V> {
         if (size <= max) return this
         return entries.toList().takeLast(max).associate { it.key to it.value }
-    }
-
-    private fun <T> Iterable<T>.takeLastBounded(max: Int): List<T> {
-        val list = toList()
-        if (list.size <= max) return list
-        return list.takeLast(max)
     }
 
     private val Throwable.isRejectedPayload: Boolean

@@ -1,5 +1,6 @@
 package com.appactor.android.internal.runtime
 
+import java.io.File
 import android.content.Context
 import androidx.core.content.pm.PackageInfoCompat
 import com.appactor.android.backend.client.AppActorHttpBackendClient
@@ -35,7 +36,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 
 internal class AppActorRuntimeFactory(
-    private val storeAdapterFactory: (Context) -> AppActorStoreAdapter,
+    private val storeAdapterFactory: (AppActorConfiguration) -> AppActorStoreAdapter,
     private val appVersionProvider: (Context) -> String?,
     private val countryProvider: () -> String?,
 ) {
@@ -43,16 +44,17 @@ internal class AppActorRuntimeFactory(
     // No SDK singleton, lifecycle observers, identification, attribution or startup sync.
     suspend fun drainHeadless(configuration: AppActorConfiguration, queue: AppActorAtomicJsonReceiptQueueStore): Boolean {
         val context = configuration.applicationContext
-        val identity = AppActorSharedPrefsIdentityStore(context)
+        val directory = configuration.storageDirectory
+        val identity = AppActorSharedPrefsIdentityStore(context, directory)
         if (identity.currentAppUserId == null) return true
         val backend = AppActorHttpBackendClient(configuration)
         val cache = AppActorETagManager(
-            diskStore = AppActorCacheDiskStore(context),
+            diskStore = AppActorCacheDiskStore(context, File(directory, "http-cache")),
             responseVerificationEnabled = configuration.options.verifyResponseSignatures ||
                 configuration.options.requireResponseSignatures,
         )
         val catalog = AppActorOfflineProductCatalogStore(cache)
-        val adapter = storeAdapterFactory(context)
+        val adapter = storeAdapterFactory(configuration)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + appActorBackgroundExceptionHandler)
         try {
             val offerings = AppActorOfferingsManager(
@@ -67,14 +69,14 @@ internal class AppActorRuntimeFactory(
             // Only deliver already queued mutations. No new profile or identifier collection in a job.
             val attributes = AppActorAttributesManager(
                 backendClient = backend,
-                queueStore = AppActorSharedPrefsAttributeQueueStore(context, configuration.apiKey),
+                queueStore = AppActorSharedPrefsAttributeQueueStore(context, configuration.apiKey, directory),
                 identityStore = identity,
                 packageName = context.packageName,
                 appVersionProvider = { null },
                 countryProvider = { null },
             )
             val worker = AppActorPaymentProcessor(
-                configuration, backend, adapter, queue, AppActorAtomicJsonPostedLedgerStore(context),
+                configuration, backend, adapter, queue, AppActorAtomicJsonPostedLedgerStore(context, directory),
                 customer, identity, offerings, catalog, context.packageName, backgroundScope = scope, headless = true,
                 beforeReceipt = { user -> attributes.prepareForReceipt(user, collectProfile = false) },
             )
@@ -97,8 +99,9 @@ internal class AppActorRuntimeFactory(
         callbackState: AppActorCallbackState = AppActorCallbackState(),
         onPipelineEvent: (AppActorReceiptPipelineEvent) -> Unit,
     ): AppActorRuntimeState {
-        val identityStore = AppActorSharedPrefsIdentityStore(configuration.applicationContext)
-        val cacheDiskStore = AppActorCacheDiskStore(configuration.applicationContext)
+        val directory = configuration.storageDirectory
+        val identityStore = AppActorSharedPrefsIdentityStore(configuration.applicationContext, directory)
+        val cacheDiskStore = AppActorCacheDiskStore(configuration.applicationContext, File(directory, "http-cache"))
         val eTagManager = AppActorETagManager(
             diskStore = cacheDiskStore,
             responseVerificationEnabled = configuration.options.verifyResponseSignatures ||
@@ -111,7 +114,7 @@ internal class AppActorRuntimeFactory(
         identityStore.clearLegacyIdentityState()
 
         val backendClient = AppActorHttpBackendClient(configuration)
-        val storeAdapter = storeAdapterFactory(configuration.applicationContext)
+        val storeAdapter = storeAdapterFactory(configuration)
         val offeringsCacheStore = AppActorOfferingsCacheStore(eTagManager)
         val offlineProductCatalogStore = AppActorOfflineProductCatalogStore(eTagManager)
         val customerCacheStore = AppActorCustomerCacheStore(eTagManager)
@@ -120,7 +123,7 @@ internal class AppActorRuntimeFactory(
             eTagManager = eTagManager,
             apiKeyHash = AppActorCacheResource.apiKeyScopeHash(configuration.apiKey),
         )
-        val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(configuration.applicationContext, configuration.apiKey)
+        val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(configuration.applicationContext, configuration.apiKey, directory)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + appActorBackgroundExceptionHandler)
         var experimentManagerRef: AppActorExperimentManager? = null
         val offeringsManager = AppActorOfferingsManager(
@@ -163,9 +166,10 @@ internal class AppActorRuntimeFactory(
             countryProvider = countryProvider,
             backgroundScope = scope,
             context = configuration.applicationContext,
+            directory = directory,
         ).also { experimentManagerRef = it }
-        val receiptQueueStore = AppActorAtomicJsonReceiptQueueStore(configuration.applicationContext)
-        val postedLedgerStore = AppActorAtomicJsonPostedLedgerStore(configuration.applicationContext)
+        val receiptQueueStore = AppActorAtomicJsonReceiptQueueStore(configuration.applicationContext, directory)
+        val postedLedgerStore = AppActorAtomicJsonPostedLedgerStore(configuration.applicationContext, directory)
         val identifiers = PlayDeviceIdentifiers(configuration.applicationContext)
         val attributesManager = AppActorAttributesManager(
             advertisingIdProvider = identifiers::advertisingId,

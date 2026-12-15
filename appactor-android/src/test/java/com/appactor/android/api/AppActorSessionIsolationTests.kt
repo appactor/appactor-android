@@ -1,5 +1,6 @@
 package com.appactor.android.api
 
+import com.appactor.android.storage.appActorPreferences
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendJson
@@ -227,7 +228,7 @@ class AppActorSessionIsolationTests {
         }
     }
 
-    private fun identityPreferences() = context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
+    private fun identityPreferences() = context.appActorPreferences("appactor_identity")
 
     private fun identityEpoch(): Long = AppActor::class.java.getDeclaredField("identityEpoch")
         .apply { isAccessible = true }

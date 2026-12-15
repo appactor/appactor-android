@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.9
+
+- Move SDK preference, identity, receipt, ledger, Play snapshot, pending-purchase, and attribute stores into device-local, API-key-scoped atomic storage (`AppActorProjectStorage` / `AppActorDevicePreferences`) outside Android Auto Backup, with verified legacy migration and cross-project unfinished Play purchase isolation.
+- Persist Limit Ad Tracking revocations durably before delivery, preserve consent writes (`$limitAdTracking`, `$adUserData`, `$adPersonalization`, `$tcString`) and advertising ID deletions under full-queue eviction and privacy-only retention, and reject reserved `appactor-deleted-` `appUserId` prefixes.
+- Harden R8 Full Mode `consumer-rules.pro`: anchor optional Google Play Services reflection rules on public `com.appactor.android.api.AppActor`, add `-dontwarn javax.annotation.**` and `-dontwarn sun.misc.Unsafe` for Tink 1.23.0, and remove unnecessary global `-keepattributes` from `appactor-android` and `appactor-plugin`.
+- Guard non-critical `AppActorPlaySnapshotStore` and `AppActorExperimentManager` preference writes against `IOException` so disk pressure never fails completed Play purchases or exposure reporting, run `reset()` wipes on `Dispatchers.IO`, clear headless retry config on reset, and preserve transient I/O errors when loading retry configuration.
+
 ## 3.0.8
 
 - Defer per-item `retryable_error` results returned inside HTTP 200 `/v1/payment/sync/google` and `/v1/payment/restore/google` responses into the retry queue with exponential backoff (`AppActorRetryPolicy`) instead of firing immediate individual receipt requests per failed purchase (`O3`).

@@ -22,10 +22,10 @@ class AppActorIdentityStoreTests {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
-        context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
+        context.appActorPreferences("appactor_identity")
             .edit()
             .clear()
-            .commit()
+            .apply()
     }
 
     @Test

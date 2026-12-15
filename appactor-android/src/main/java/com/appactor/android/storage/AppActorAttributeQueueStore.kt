@@ -1,19 +1,24 @@
 package com.appactor.android.storage
 
 import android.content.Context
-import android.content.SharedPreferences
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
 import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributesValidation
 import com.appactor.android.models.AppActorIntegrationIdentifier
+import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 
 internal val AD_TYPES = listOf(AppActorIntegrationIdentifier.GpsAdid.wireValue, AppActorIntegrationIdentifier.FireAdid.wireValue)
-internal const val MAX_AD_USERS = 7
+internal val CONSENT_KEYS = setOf(
+    AppActorAttributeReservedKeys.limitAdTracking,
+    AppActorAttributeReservedKeys.adUserData,
+    AppActorAttributeReservedKeys.adPersonalization,
+    AppActorAttributeReservedKeys.tcString,
+)
 
 internal interface AppActorAttributeQueueStore {
     fun load(appUserId: String): AppActorQueuedAttributeMutation?
@@ -25,6 +30,9 @@ internal interface AppActorAttributeQueueStore {
     fun loadProfileContextFingerprint(appUserId: String): String?
     fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?)
     var advertisingUsers: List<String>
+    fun enqueueAdRevocations(users: List<String>) {
+        for (user in users) save(user, (load(user) ?: AppActorQueuedAttributeMutation()).revokingAdvertising())
+    }
     fun clearAll()
 }
 
@@ -40,6 +48,22 @@ internal data class AppActorQueuedAttributeMutation(
         get() = attributes[AppActorAttributeReservedKeys.limitAdTracking] == JsonPrimitive("true") &&
             unsetIntegrationIdentifiers.containsAll(AD_TYPES)
 
+    fun revokingAdvertising() = copy(
+        attributes = attributes + (AppActorAttributeReservedKeys.limitAdTracking to JsonPrimitive("true")),
+        unsetAttributes = unsetAttributes - AppActorAttributeReservedKeys.limitAdTracking,
+        integrationIdentifiers = integrationIdentifiers - AD_TYPES.toSet(),
+        unsetIntegrationIdentifiers = (AD_TYPES + unsetIntegrationIdentifiers).distinct(),
+    )
+
+    val hasConsent: Boolean
+        get() = attributes.keys.any { it in CONSENT_KEYS } || unsetAttributes.any { it in CONSENT_KEYS }
+
+    fun privacyOnly() = AppActorQueuedAttributeMutation(
+        attributes = attributes.filterKeys { it in CONSENT_KEYS },
+        unsetAttributes = unsetAttributes.filter { it in CONSENT_KEYS },
+        unsetIntegrationIdentifiers = unsetIntegrationIdentifiers.filter { it in AD_TYPES },
+    )
+
     fun isEmpty(): Boolean =
         attributes.isEmpty() &&
             unsetAttributes.isEmpty() &&
@@ -51,10 +75,17 @@ internal data class AppActorQueuedAttributeMutation(
 internal class AppActorSharedPrefsAttributeQueueStore(
     context: Context,
     apiKey: String,
+    directory: File = AppActorProjectStorage.open(context, apiKey),
 ) : AppActorAttributeQueueStore {
-    private val preferences = context.getSharedPreferences(
-        "${PREFS_NAME}_${AppActorCacheResource.apiKeyScopeHash(apiKey)}", Context.MODE_PRIVATE,
-    )
+    private val preferences = context.appActorPreferences(
+        "${PREFS_NAME}_${AppActorCacheResource.apiKeyScopeHash(apiKey)}",
+        directory,
+    ) { key, value ->
+        if (!key.startsWith(KEY_PREFIX)) value else runCatching {
+            val json = AppActorBackendJson.instance
+            json.encodeToString(json.decodeFromString<AppActorQueuedAttributeMutation>(value).sanitized())
+        }.getOrNull()
+    }
 
     init {
         // The old file has no project metadata. Never assign its contents to the first
@@ -74,7 +105,23 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             editor.apply()
         }
 
+    // Record the complete, idempotent LAT operation separately. The owner survives a
+    // restart even if only part of the regular mutation was delivered.
+    private val pendingRevocations: Set<String>
+        get() = preferences.getStringSet(PENDING_REVOCATIONS_KEY, null).orEmpty()
+
+    override fun enqueueAdRevocations(users: List<String>) {
+        // One durable write before any delivery. A process exit must not strand later owners.
+        preferences.edit().putStringSet(PENDING_REVOCATIONS_KEY, pendingRevocations + users).apply()
+    }
+
     override fun load(appUserId: String): AppActorQueuedAttributeMutation? {
+        val pending = readMutation(appUserId)
+        if (appUserId !in pendingRevocations) return pending
+        return (pending ?: AppActorQueuedAttributeMutation()).revokingAdvertising()
+    }
+
+    private fun readMutation(appUserId: String): AppActorQueuedAttributeMutation? {
         val payload = preferences.getString(key(appUserId), null) ?: return null
         val stored = runCatching {
             AppActorBackendJson.instance.decodeFromString<AppActorQueuedAttributeMutation>(payload)
@@ -122,6 +169,12 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         val pendingKey = key(appUserId)
         val isSavingMutation = clean != null && !clean.isEmpty()
         preferences.edit().apply {
+            val revocations = pendingRevocations
+            if (clean?.revokesAdvertising == true) {
+                putStringSet(PENDING_REVOCATIONS_KEY, revocations + appUserId)
+            } else if (appUserId in revocations) {
+                putStringSet(PENDING_REVOCATIONS_KEY, revocations - appUserId)
+            }
             if (!isSavingMutation) {
                 remove(pendingKey)
             } else {
@@ -132,7 +185,7 @@ internal class AppActorSharedPrefsAttributeQueueStore(
                 keepAppUserId = appUserId,
                 willHaveRecord = isSavingMutation,
                 updatingPendingKey = true,
-                keepHasAttribution = isSavingMutation && clean?.attribution != null,
+                mutation = clean,
             )
         }.apply()
     }
@@ -141,6 +194,7 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         return preferences.all.keys
             .filter { it.startsWith(KEY_PREFIX) }
             .map { it.removePrefix(KEY_PREFIX) }
+            .union(pendingRevocations)
             .sorted()
     }
 
@@ -176,7 +230,7 @@ internal class AppActorSharedPrefsAttributeQueueStore(
                 keepAppUserId = appUserId,
                 willHaveRecord = fingerprint != null,
                 updatingPendingKey = false,
-                keepHasAttribution = null,
+                mutation = null,
             )
         }.apply()
     }
@@ -190,41 +244,49 @@ internal class AppActorSharedPrefsAttributeQueueStore(
     private fun fingerprintKey(appUserId: String): String = "$FINGERPRINT_PREFIX$appUserId"
 
     private fun trimToMaxUsers(
-        editor: SharedPreferences.Editor,
+        editor: AppActorDevicePreferences.Editor,
         keepAppUserId: String,
         willHaveRecord: Boolean,
         updatingPendingKey: Boolean,
-        keepHasAttribution: Boolean?,
+        mutation: AppActorQueuedAttributeMutation?,
     ) {
-        val userIds = preferences.all.keys
-            .mapNotNull(::appUserIdForStoredKey)
-            .toMutableSet()
-        if (willHaveRecord) {
+        val records = preferences.all
+        val userIds = records.keys.mapNotNull(::appUserIdForStoredKey).toMutableSet()
+        val pendingUserIds = records.keys.filter { it.startsWith(KEY_PREFIX) }.map { it.removePrefix(KEY_PREFIX) }.toSet()
+        val keepOtherRecord = if (updatingPendingKey) fingerprintKey(keepAppUserId) in records
+            else keepAppUserId in pendingUserIds
+        if (willHaveRecord || keepOtherRecord) {
             userIds.add(keepAppUserId)
+            // Writes can share a millisecond, and the device clock may move backwards.
+            val last = userIds.maxOfOrNull { updatedAtMillis(records, it) } ?: 0L
+            editor.putLong(UPDATED_PREFIX + keepAppUserId, maxOf(System.currentTimeMillis(), last + 1))
         } else {
             userIds.remove(keepAppUserId)
+            editor.remove(UPDATED_PREFIX + keepAppUserId)
         }
-        val overflow = userIds.size - MAX_USERS
+        if (userIds.size <= MAX_USERS) return
+
+        // Only regular payloads and fingerprints consume slots. Never remove a consent
+        // change or advertising delete to make room for a newer profile.
+        val regular = userIds.filter { id ->
+            val pending = if (id == keepAppUserId && updatingPendingKey) mutation else load(id)
+            val fingerprint = if (id == keepAppUserId && !updatingPendingKey) willHaveRecord
+                else fingerprintKey(id) in records
+            fingerprint || (pending != null && pending != pending.privacyOnly())
+        }
+        val overflow = regular.size - MAX_USERS
         if (overflow <= 0) return
-        // Evict users WITHOUT a pending mutation first (fingerprint-only), so a
-        // lingering fingerprint never pushes out a not-yet-delivered pending bucket.
-        val pendingUserIds = preferences.all.keys
-            .filter { it.startsWith(KEY_PREFIX) }
-            .map { it.removePrefix(KEY_PREFIX) }
-            .toSet()
-        // Keep the last ad owners plus one current opt-out even when the regular
-        // queue fills offline. At most one extra regular slot is needed.
-        val tracked = advertisingUsers.toSet()
-        val revocations = pendingUserIds.filter { it != keepAppUserId && load(it)?.revokesAdvertising == true }
-            .sortedByDescending { it in tracked }.take(MAX_AD_USERS + 1)
-        val evicted = userIds
-            .filterNot { it == keepAppUserId || it in revocations }
-            .sortedWith(compareBy({ it in pendingUserIds }, { it }))
+        val evicted = regular.filterNot { it == keepAppUserId }
+            .sortedWith(compareBy({ it in pendingUserIds }, { updatedAtMillis(records, it) }))
             .take(overflow)
         evicted.forEach { appUserId ->
-            editor.remove(key(appUserId))
+            val retained = load(appUserId)?.privacyOnly()
+            if (retained == null || retained.isEmpty()) editor.remove(key(appUserId))
+            else editor.putString(key(appUserId), AppActorBackendJson.instance.encodeToString(retained))
             editor.remove(fingerprintKey(appUserId))
+            editor.remove(UPDATED_PREFIX + appUserId)
         }
+        val keepHasAttribution = mutation?.attribution != null
         pruneDeliveredAttributionUsersAfterEviction(
             editor = editor,
             evicted = evicted.toSet(),
@@ -236,7 +298,7 @@ internal class AppActorSharedPrefsAttributeQueueStore(
     }
 
     private fun pruneDeliveredAttributionUsersAfterEviction(
-        editor: SharedPreferences.Editor,
+        editor: AppActorDevicePreferences.Editor,
         evicted: Set<String>,
         pendingUserIds: Set<String>,
         keepAppUserId: String,
@@ -269,6 +331,9 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         }
     }
 
+    private fun updatedAtMillis(records: Map<String, *>, id: String): Long =
+        records[UPDATED_PREFIX + id] as? Long ?: 0L
+
     private fun appUserIdForStoredKey(key: String): String? {
         return when {
             key.startsWith(KEY_PREFIX) -> key.removePrefix(KEY_PREFIX)
@@ -283,6 +348,8 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         const val FINGERPRINT_PREFIX = "profile_fp:"
         const val DELIVERED_ATTRIBUTION_USERS_KEY = "delivered_attribution_users"
         const val ADVERTISING_USERS_KEY = "advertising_users"
+        const val PENDING_REVOCATIONS_KEY = "pending_ad_revocations"
+        const val UPDATED_PREFIX = "updated:"
         const val MAX_USERS = 8
     }
 }

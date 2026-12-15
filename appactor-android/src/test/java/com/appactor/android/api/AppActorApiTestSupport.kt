@@ -44,7 +44,7 @@ internal fun resetApiTestState() = runBlocking {
     val appactorDir = File(context.filesDir, "appactor")
     if (appactorDir.exists()) appactorDir.deleteRecursively()
     AppActorClock.resetForTests()
-    AppActor.storeAdapterFactory = { appContext -> GooglePlayStoreAdapter(appContext) }
+    AppActor.storeAdapterFactory = { config -> GooglePlayStoreAdapter(config.applicationContext, directory = config.storageDirectory) }
     AppActor.reset()
     AppActor.clearFallbackOfferings()
 }

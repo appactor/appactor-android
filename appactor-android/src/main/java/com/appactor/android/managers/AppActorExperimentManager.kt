@@ -1,7 +1,9 @@
 package com.appactor.android.managers
 
+import java.io.File
+import com.appactor.android.storage.AppActorProjectStorage
+import com.appactor.android.storage.appActorPreferences
 import android.content.Context
-import android.content.SharedPreferences
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.AppActorExperimentStickyHeader
@@ -36,6 +38,7 @@ internal class AppActorExperimentManager(
     private val dateProviderMillis: () -> Long = { AppActorClock.currentTimeMillis() },
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
     context: Context? = null,
+    directory: File? = null,
 ) {
 
     private val stateLock = ReentrantLock()
@@ -48,8 +51,9 @@ internal class AppActorExperimentManager(
     private val exposureLock = Any()
     private val inFlightExposures = hashSetOf<String>()
     private val reportedExposures = hashSetOf<String>()
-    private val exposurePrefs: SharedPreferences? = context?.applicationContext
-        ?.getSharedPreferences(EXPOSURE_PREFS_NAME, Context.MODE_PRIVATE)
+    private val exposurePrefs = context?.let {
+        it.appActorPreferences(EXPOSURE_PREFS_NAME, directory ?: AppActorProjectStorage.root(it))
+    }
 
     @Volatile
     private var lastRequestId: String? = null
@@ -465,9 +469,13 @@ internal class AppActorExperimentManager(
     }
 
     private fun persistReportedExposuresLocked() {
-        exposurePrefs?.edit()
-            ?.putStringSet(EXPOSURE_KEYS_PREF, HashSet(reportedExposures))
-            ?.apply()
+        runCatching {
+            exposurePrefs?.edit()
+                ?.putStringSet(EXPOSURE_KEYS_PREF, HashSet(reportedExposures))
+                ?.apply()
+        }.onFailure { error ->
+            AppActorLogger.warn("[Experiments] Failed to persist reported exposures: ${error.message}")
+        }
     }
 
     private fun useAssignmentsOfLocked(appUserId: String) {

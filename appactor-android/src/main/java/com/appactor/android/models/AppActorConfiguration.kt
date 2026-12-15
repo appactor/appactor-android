@@ -1,5 +1,6 @@
 package com.appactor.android.models
 
+import com.appactor.android.storage.AppActorProjectStorage
 import android.content.Context
 
 internal class AppActorConfiguration(
@@ -25,6 +26,8 @@ internal class AppActorConfiguration(
     }
 
     val applicationContext: Context = context.applicationContext
+
+    val storageDirectory by lazy { AppActorProjectStorage.open(applicationContext, apiKey) }
 
     enum class HeaderMode {
         Bearer,

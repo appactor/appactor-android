@@ -1,6 +1,9 @@
 package com.appactor.android.api
 
+import com.appactor.android.storage.appActorPreferences
 import android.content.Context
+import android.content.ContextWrapper
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.cache.AppActorCacheDiskStore
 import com.appactor.android.cache.AppActorCacheEntry
@@ -40,6 +43,92 @@ import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 class AppActorConfigureTests {
+    @Test
+    fun resetWipesIdentityAndReceiptsEvenIfAttributeStorageIsBlocked() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        stubBackend().use { backend ->
+            val config = AppActorConfiguration(context, "pk_test", "alice", backend.baseUrl, options = testOptionsForLocalBackend())
+            AppActor.configure(config)
+            AppActor.awaitBootstrapForTests()
+            val prefs = File(config.storageDirectory, "preferences")
+            val queue = "appactor_attribute_queue_" + AppActorCacheResource.apiKeyScopeHash(config.apiKey)
+            context.appActorPreferences(queue).edit().putString("pending", "offline").apply()
+            AppActorAtomicJsonPostedLedgerStore(context).markPosted("paid")
+            val file = File(prefs, "$queue.json")
+            file.delete()
+            file.mkdirs()
+            File(file, "block").writeText("blocked")
+            File(prefs, "$queue.json.new").mkdirs()
+            val failure = runCatching { AppActor.reset() }.exceptionOrNull()
+            assertTrue(failure is com.appactor.android.models.AppActorError)
+            assertNull(AppActorSharedPrefsIdentityStore(context).currentAppUserId)
+            assertTrue(AppActorAtomicJsonPostedLedgerStore(context).snapshot().isEmpty())
+        }
+    }
+
+    @Test
+    fun temporaryReadFailureIsNotTreatedAsAMissingRetryConfiguration() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = File(context.noBackupFilesDir, "appactor/receipt-retry.properties")
+        assertNull(AppActorRetryConfiguration.load(context))
+        file.mkdirs()
+        try {
+            assertTrue(runCatching { AppActorRetryConfiguration.load(context) }.exceptionOrNull() is java.io.IOException)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun configurationOpensDeviceStorageOffMainAndResetClearsForegroundRetry() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Context>()
+        val mainAccesses = CopyOnWriteArrayList<String>()
+        val context = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+            override fun getNoBackupFilesDir(): File {
+                if (Looper.myLooper() == Looper.getMainLooper()) mainAccesses += "noBackupFilesDir"
+                return super.getNoBackupFilesDir()
+            }
+        }
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        val retry = File(app.noBackupFilesDir, "appactor/receipt-retry.properties")
+        stubBackend().use { backend ->
+            val config = AppActorConfiguration(context, "pk_test", baseUrl = backend.baseUrl, options = testOptionsForLocalBackend())
+            AppActor.configure(config)
+            assertTrue(retry.exists())
+            AppActor.reset()
+            assertFalse(retry.exists())
+            assertTrue(mainAccesses.toString(), mainAccesses.isEmpty())
+        }
+    }
+
+    @Test
+    fun coldRetryMustSelectProjectBeforeOpeningReceiptFile() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        val posts = CopyOnWriteArrayList<String>()
+        TestBackendServer { request ->
+            posts += request.path.orEmpty()
+            jsonResponse(googleReceiptEnvelope("retry", "user_android_123"))
+        }.use { backend ->
+            val factory = com.appactor.android.internal.runtime.AppActorRuntimeFactory(
+                storeAdapterFactory = { FakeStoreAdapter() }, appVersionProvider = { "1" }, countryProvider = { "TR" },
+            )
+            fun config(key: String) = AppActorConfiguration(context, key, baseUrl = backend.baseUrl, options = testOptionsForLocalBackend())
+            val runtime = factory.create(config("pk_A"), 1, onPipelineEvent = {})
+            runtime.receiptQueueStore.upsert(queueItem())
+            runtime.scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            AppActorRetryConfiguration.save(config("pk_B"))
+            assertFalse(AppActor.drainAfterProcessDeath(context))
+            assertTrue(posts.isEmpty())
+            val again = factory.create(config("pk_A"), 2, onPipelineEvent = {})
+            assertEquals(1, again.receiptQueueStore.snapshot().size)
+            again.scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            Unit
+        }
+    }
+
 
     @Test
     fun `cold retry drains without installing a runtime and reset clears configuration`() = runBlocking {
@@ -131,6 +220,7 @@ class AppActorConfigureTests {
         withTimeout(3000) { AppActor.reset() }
         assertTrue(adapter.closed.isCompleted)
         assertFalse(job.await())
+        assertNull(AppActorRetryConfiguration.load(context))
     }
 
     @Test
@@ -414,8 +504,8 @@ class AppActorConfigureTests {
     @Test
     fun `configure seeds explicit app user id into identity storage`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val preferences = context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
-        preferences.edit().clear().commit()
+        val preferences = context.appActorPreferences("appactor_identity")
+        preferences.edit().clear().apply()
 
         stubBackend().use { backend ->
             AppActor.configure(
@@ -436,9 +526,9 @@ class AppActorConfigureTests {
     @Test
     fun `configure preserves explicit non empty app user id formatting`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val preferences = context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
+        val preferences = context.appActorPreferences("appactor_identity")
         val explicitAppUserId = " user_android_123 "
-        preferences.edit().clear().commit()
+        preferences.edit().clear().apply()
 
         stubBackend().use { backend ->
             AppActor.configure(
@@ -490,7 +580,7 @@ class AppActorConfigureTests {
     @Test
     fun `reset clears persisted identity cache queue and ledger state`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val preferences = context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
+        val preferences = context.appActorPreferences("appactor_identity")
 
         stubBackend().use { backend ->
             AppActor.configure(
@@ -507,7 +597,7 @@ class AppActorConfigureTests {
         preferences.edit()
             .putString("appactor_billing_server_user_id", "server_user_123")
             .putString("appactor_billing_last_request_id", "req_123")
-            .commit()
+            .apply()
 
         AppActorCacheDiskStore(context).save(
             entry = AppActorCacheEntry(
@@ -536,10 +626,10 @@ class AppActorConfigureTests {
     @Test
     fun `configure clears legacy server user id state`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val preferences = context.getSharedPreferences("appactor_identity", Context.MODE_PRIVATE)
+        val preferences = context.appActorPreferences("appactor_identity")
         preferences.edit()
             .putString("appactor_billing_server_user_id", "legacy_server_user_123")
-            .commit()
+            .apply()
 
         stubBackend().use { backend ->
             AppActor.configure(
