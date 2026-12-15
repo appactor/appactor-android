@@ -46,7 +46,7 @@ class AppActorConfigureTests {
         val context = ApplicationProvider.getApplicationContext<Context>()
         AppActor.storeAdapterFactory = { FakeStoreAdapter() }
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
-        com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context).save(
+        com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context, "pk_test").save(
             "user_android_123",
             com.appactor.android.storage.AppActorQueuedAttributeMutation(integrationIdentifiers = mapOf("gclid" to "pending")),
         )

@@ -360,7 +360,25 @@ internal object AppActorAttributesValidation {
     fun normalizeIntegrationIdentifierType(type: String): String {
         val normalized = type.trim()
         validateIntegrationIdentifierType(normalized)
-        return normalized
+        return advertisingIdentifier(normalized)?.wireValue ?: normalized
+    }
+
+    // The backend accepts camel case and several separators in addition to snake case.
+    // Keep Adjust's "adjust_adid" and campaign "ad_id" distinct from device ad IDs.
+    fun advertisingIdentifier(type: String): AppActorIntegrationIdentifier? =
+        when (type.trim().lowercase().filterNot { it in "_.:-" || it.isWhitespace() }) {
+            "gpsadid", "gaid", "aaid", "aifa", "googleaid", "advertisingid", "androidadid" ->
+                AppActorIntegrationIdentifier.GpsAdid
+            "fireadid", "amid", "amazonadid" -> AppActorIntegrationIdentifier.FireAdid
+            "idfa", "iosifa", "ifa" -> AppActorIntegrationIdentifier.Idfa
+            else -> null
+        }
+
+    // The attribution parser excludes the ambiguous Adjust alias and push tokens.
+    fun isSafeAttributionKey(type: String): Boolean {
+        if (advertisingIdentifier(type) != null) return false
+        val key = type.trim().lowercase().filterNot { it in "_.:-" }
+        return key != "fcmtoken" && (key != "adid" || type == "adId" || type == "ad_id")
     }
 
     fun validateIntegrationIdentifierType(type: String) {

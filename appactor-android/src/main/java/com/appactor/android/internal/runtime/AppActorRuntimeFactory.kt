@@ -67,7 +67,7 @@ internal class AppActorRuntimeFactory(
             // Only deliver already queued mutations. No new profile or identifier collection in a job.
             val attributes = AppActorAttributesManager(
                 backendClient = backend,
-                queueStore = AppActorSharedPrefsAttributeQueueStore(context),
+                queueStore = AppActorSharedPrefsAttributeQueueStore(context, configuration.apiKey),
                 identityStore = identity,
                 packageName = context.packageName,
                 appVersionProvider = { null },
@@ -120,7 +120,7 @@ internal class AppActorRuntimeFactory(
             eTagManager = eTagManager,
             apiKeyHash = AppActorCacheResource.apiKeyScopeHash(configuration.apiKey),
         )
-        val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(configuration.applicationContext)
+        val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(configuration.applicationContext, configuration.apiKey)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + appActorBackgroundExceptionHandler)
         var experimentManagerRef: AppActorExperimentManager? = null
         val offeringsManager = AppActorOfferingsManager(

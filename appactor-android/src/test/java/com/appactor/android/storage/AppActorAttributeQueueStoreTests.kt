@@ -3,6 +3,7 @@ package com.appactor.android.storage
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
+import com.appactor.android.cache.AppActorCacheResource
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -22,8 +23,68 @@ class AppActorAttributeQueueStoreTests {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
-        store = AppActorSharedPrefsAttributeQueueStore(context)
+        store = AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123")
         store.clearAll()
+    }
+
+    private fun scopedPreferences() = context.getSharedPreferences(
+        "appactor_attribute_queue_${AppActorCacheResource.apiKeyScopeHash("pk_test_123")}", Context.MODE_PRIVATE,
+    )
+
+    @Test
+    fun coldLaunchIsolatesProjectsAndDiscardsOwnerlessQueues() {
+        val legacy = context.getSharedPreferences("appactor_attribute_queue", Context.MODE_PRIVATE)
+        legacy.edit().putString("pending:unknown", """{"integrationIdentifiers":{"gaid":"legacy-secret"}}""").commit()
+        val pending = AppActorQueuedAttributeMutation(
+            attributes = mapOf("tier" to JsonPrimitive("gold")),
+            integrationIdentifiers = mapOf("adjust_adid" to "partner"),
+            attribution = AppActorAttributionRequestDTO(provider = "custom"),
+        )
+        store.save("user", pending)
+        store.saveDeliveredAttributionUserIds(setOf("delivered"))
+        store.saveProfileContextFingerprint("user", "fp")
+        store.advertisingUsers = listOf("user")
+        val other = AppActorSharedPrefsAttributeQueueStore(context, "pk_other")
+        assertTrue(legacy.all.isEmpty())
+        assertTrue(other.pendingAppUserIds().isEmpty())
+        assertNull(other.load("user"))
+        assertNull(other.loadProfileContextFingerprint("user"))
+        assertTrue(other.loadDeliveredAttributionUserIds().isEmpty())
+        assertTrue(other.advertisingUsers.isEmpty())
+        other.clearAll()
+        val same = AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123")
+        assertEquals(listOf("user"), same.pendingAppUserIds())
+        assertEquals(pending, same.load("user"))
+        assertEquals(setOf("delivered"), same.loadDeliveredAttributionUserIds())
+        assertEquals("fp", same.loadProfileContextFingerprint("user"))
+        assertEquals(listOf("user"), same.advertisingUsers)
+    }
+
+    @Test
+    fun legacyIdsAreScrubbedOnReadAndCannotBeWrittenBack() {
+        val prefs = scopedPreferences()
+        val ids = mapOf("gaid" to "secret-a", "AMID" to "secret-b", "ios_ifa" to "secret-c")
+        val unsafe = AppActorQueuedAttributeMutation(
+            integrationIdentifiers = ids + ("gclid" to "fresh"),
+            unsetIntegrationIdentifiers = listOf("gaid", "amid", "idfa", "fbp"),
+            attribution = AppActorAttributionRequestDTO(
+                provider = "custom",
+                identifiers = ids + mapOf(
+                    "gps_adid" to "secret-d", "adjust_adid" to "valid", "gclid" to "old", "fbp" to "old",
+                    "adid" to "secret-e", "fcm_token" to "secret-f",
+                ),
+            ),
+        )
+        val json = com.appactor.android.backend.client.AppActorBackendJson.instance
+        prefs.edit().putString("pending:legacy", json.encodeToString(unsafe)).commit()
+        assertTrue("secret" in prefs.all.toString())
+        val clean = requireNotNull(store.load("legacy"))
+        assertEquals(mapOf("gclid" to "fresh", "adjust_adid" to "valid"), clean.integrationIdentifiers)
+        assertEquals(listOf("gps_adid", "fire_adid", "fbp"), clean.unsetIntegrationIdentifiers)
+        assertTrue(clean.attribution!!.identifiers.isEmpty())
+        assertTrue("secret" !in prefs.all.toString())
+        store.save("new", unsafe)
+        assertTrue("secret" !in prefs.all.toString())
     }
 
     @Test
@@ -86,7 +147,7 @@ class AppActorAttributeQueueStoreTests {
 
     @Test
     fun `orphaned attribution snapshots do not count toward user limit or evict pending users`() {
-        val prefs = context.getSharedPreferences("appactor_attribute_queue", Context.MODE_PRIVATE)
+        val prefs = scopedPreferences()
         prefs.edit().apply {
             (1..5).forEach { index ->
                 putString("attribution_snapshot:legacy_%02d".format(index), """{"provider":"custom"}""")
@@ -127,7 +188,7 @@ class AppActorAttributeQueueStoreTests {
 
         // Clearing delivered users removes the SharedPreferences entry cleanly.
         store.saveDeliveredAttributionUserIds(emptySet())
-        val prefs = context.getSharedPreferences("appactor_attribute_queue", Context.MODE_PRIVATE)
+        val prefs = scopedPreferences()
         assertTrue(store.loadDeliveredAttributionUserIds().isEmpty())
         assertEquals(false, prefs.contains("delivered_attribution_users"))
     }

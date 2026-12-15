@@ -1016,6 +1016,11 @@ public object AppActor {
                 appUserId = snapshot.appUserId,
                 type = type,
                 value = value,
+                isCurrent = {
+                    runtime?.sessionId == snapshot.runtime.sessionId &&
+                        identityEpoch == snapshot.epoch &&
+                        snapshot.runtime.identityStore.currentAppUserId == snapshot.appUserId
+                },
             )
         }
     }

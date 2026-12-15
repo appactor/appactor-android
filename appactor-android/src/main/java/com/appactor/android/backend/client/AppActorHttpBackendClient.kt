@@ -33,13 +33,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.appactor.android.models.AppActorAttributesValidation
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okio.BufferedSink
 import okio.Buffer
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -257,7 +260,18 @@ internal class AppActorHttpBackendClient(
             method = "POST",
             body = request,
         )
-        return executeRetryable(httpRequest)
+        if (AppActorAttributesValidation.advertisingIdentifier(request.type) == null) return executeRetryable(httpRequest)
+
+        // Only a new collection can authorize another send. Suppress both SDK backoff
+        // and OkHttp's transparent connection, redirect and 503 retries.
+        val body = requireNotNull(httpRequest.body)
+        val oneShot = object : RequestBody() {
+            override fun isOneShot() = true
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+        }
+        return executeSingleAttempt(httpRequest.newBuilder().post(oneShot).build())
     }
 
     override suspend fun deleteIntegrationIdentifier(
@@ -571,7 +585,7 @@ internal class AppActorHttpBackendClient(
      */
     private suspend fun executeResendingReplayedNonce(request: Request, initialRequest: Request): RawBackendResponse {
         val response = executeRaw(request)
-        if (!response.isReplayedNonce()) return response
+        if (request.body?.isOneShot() == true || !response.isReplayedNonce()) return response
         val resent = executeRaw(resigned(initialRequest))
         if (resent.isReplayedNonce()) throw IOException("Response signing nonce was replayed twice.")
         return resent

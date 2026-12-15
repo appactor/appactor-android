@@ -8,7 +8,9 @@ import com.appactor.android.api.TestBackendServer
 import com.appactor.android.api.jsonResponse
 import com.appactor.android.api.resetApiTestState
 import com.appactor.android.api.testOptionsForLocalBackend
+import com.appactor.android.backend.client.AppActorHttpBackendClient
 import com.appactor.android.backend.client.AppActorBackendClient
+import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
@@ -712,7 +714,7 @@ class AppActorAttributesManagerTests {
     @Test
     fun `moveQueuedMutations clears target stale attribution after anonymous delivery across relaunch`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val prefsStore = AppActorSharedPrefsAttributeQueueStore(context)
+        val prefsStore = AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123")
         prefsStore.clearAll()
         try {
             val backend = FakeAttributesBackendClient(failMutations = true)
@@ -734,7 +736,7 @@ class AppActorAttributesManagerTests {
             assertEquals(setOf("anon_a"), prefsStore.loadDeliveredAttributionUserIds())
 
             // App relaunches and anon_a folds into user_b.
-            val relaunchedManager = manager(backend, AppActorSharedPrefsAttributeQueueStore(context))
+            val relaunchedManager = manager(backend, AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123"))
             relaunchedManager.moveQueuedMutations(fromAppUserId = "anon_a", toAppUserId = "user_b")
 
             assertNull(prefsStore.load("user_b"))
@@ -873,14 +875,14 @@ class AppActorAttributesManagerTests {
             limited = true
             manager.collectDeviceIdentifiers("u")
             val pending = requireNotNull(store.load("u"))
-            assertEquals(listOf(type.wireValue), pending.unsetIntegrationIdentifiers)
+            assertEquals(listOf("gps_adid", "fire_adid"), pending.unsetIntegrationIdentifiers)
             assertEquals(JsonPrimitive("true"), pending.attributes[AppActorAttributeReservedKeys.limitAdTracking])
             assertTrue(id !in pending.toString())
             backend.failMutations = false
             manager.flushPending("u")
-            assertEquals(listOf("u" to type.wireValue), backend.integrationDeleteRequests)
+            assertEquals(listOf("u" to "gps_adid", "u" to "fire_adid"), backend.integrationDeleteRequests)
             assertEquals(1, backend.integrationRequests.count { it.second.type == type.wireValue })
-            assertEquals(JsonPrimitive("true"), backend.patchRequests.last().second.attributes[AppActorAttributeReservedKeys.limitAdTracking])
+            assertTrue(backend.patchRequests.any { it.second.attributes[AppActorAttributeReservedKeys.limitAdTracking] == JsonPrimitive("true") })
             assertNull(store.load("u"))
         }
     }
@@ -893,9 +895,9 @@ class AppActorAttributesManagerTests {
             else AdvertisingInfo(null, true)
         })
         manager.collectDeviceIdentifiers("u")
-        assertEquals(listOf("u" to "gps_adid"), backend.integrationDeleteRequests)
+        assertEquals(listOf("u" to "gps_adid", "u" to "fire_adid"), backend.integrationDeleteRequests)
         assertTrue(backend.integrationRequests.none { it.second.type == "gps_adid" })
-        assertEquals(JsonPrimitive("true"), backend.patchRequests.last().second.attributes[AppActorAttributeReservedKeys.limitAdTracking])
+        assertTrue(backend.patchRequests.any { it.second.attributes[AppActorAttributeReservedKeys.limitAdTracking] == JsonPrimitive("true") })
     }
 
     @Test
@@ -933,9 +935,9 @@ class AppActorAttributesManagerTests {
             release.countDown()
         }
         old.await()
-        assertEquals(listOf("u" to "gps_adid"), backend.integrationDeleteRequests)
+        assertEquals(listOf("u" to "gps_adid", "u" to "fire_adid"), backend.integrationDeleteRequests)
         assertTrue(backend.integrationRequests.none { it.second.type == "gps_adid" })
-        assertEquals(JsonPrimitive("true"), backend.patchRequests.last().second.attributes[AppActorAttributeReservedKeys.limitAdTracking])
+        assertTrue(backend.patchRequests.any { it.second.attributes[AppActorAttributeReservedKeys.limitAdTracking] == JsonPrimitive("true") })
     }
 
     @Test
@@ -966,8 +968,175 @@ class AppActorAttributesManagerTests {
         active.await()
     }
 
+    @Test
+    fun aliasesAndAttributionNeverPersistAdValuesAndOnlyOrdinaryIdsReplay() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val key = "pk_alias"
+        val prefs = context.getSharedPreferences(
+            "appactor_attribute_queue_${AppActorCacheResource.apiKeyScopeHash(key)}", Context.MODE_PRIVATE,
+        )
+        val store = AppActorSharedPrefsAttributeQueueStore(context, key)
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val id = "12345678-1234-1234-1234-123456789abc"
+        val gps = listOf("gps_adid", "gaid", "aaid", "aifa", "google_aid", "advertising_id", "gpsAdid", "ANDROID-ADID")
+        val fire = listOf("fire_adid", "amid", "fireAdid")
+        val ios = listOf("idfa", "ios_ifa", "ifa")
+        var type = AppActorIntegrationIdentifier.GpsAdid
+        val manager = manager(backend, store, advertisingIdProvider = { AdvertisingInfo(id, false, type) })
+        val aliases = gps + fire + ios
+        for (alias in aliases) {
+            type = if (alias in fire) AppActorIntegrationIdentifier.FireAdid else AppActorIntegrationIdentifier.GpsAdid
+            manager.setIntegrationIdentifier("u", alias, id)
+            assertTrue(id !in prefs.all.toString())
+        }
+        manager.updateAttribution("u", AppActorAttribution(
+            provider = "partner",
+            identifiers = aliases.associateWith { id } + mapOf(
+                "adjust_adid" to "adjust", "gclid" to "click", "adid" to id, "fcm_token" to id,
+            ),
+            metadata = listOf("gaid", "ADID", "fcmToken").associateWith { AppActorAttributeValue.string(id) },
+            observedAt = java.util.Date(123L),
+        ))
+        val persisted = prefs.all.toString()
+        assertTrue(id !in persisted)
+        assertTrue("observed_at" in persisted && "1970-01-01T00:00:00.123Z" in persisted)
+        assertTrue(requireNotNull(store.load("u")?.attribution).identifiers.isEmpty())
+        backend.failMutations = false
+        manager(backend, AppActorSharedPrefsAttributeQueueStore(context, key)).flushPendingForAllUsers()
+        assertEquals(mapOf("adjust_adid" to "adjust", "gclid" to "click"),
+            backend.integrationRequests.associate { it.second.type to it.second.value })
+        assertEquals("1970-01-01T00:00:00.123Z", backend.attributionRequests.single().second.observedAt)
+        assertTrue(backend.attributionRequests.single().second.identifiers.isEmpty())
+        for (alias in aliases) {
+            type = if (alias in fire) AppActorIntegrationIdentifier.FireAdid else AppActorIntegrationIdentifier.GpsAdid
+            manager.setIntegrationIdentifier("u", alias, id)
+            manager.unsetIntegrationIdentifier("u", alias)
+        }
+        val expected = List(gps.size) { "gps_adid" } + List(fire.size) { "fire_adid" }
+        assertEquals(expected, backend.integrationRequests.filter { it.second.value == id }.map { it.second.type })
+        assertEquals(expected, backend.integrationDeleteRequests.map { it.second })
+        assertTrue(id !in prefs.all.toString())
+    }
+
+    @Test
+    fun latRevokesBothIdsForPreviousAccountsAcrossLaunchAndRetainsFailedCleanup() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = AppActorSharedPrefsAttributeQueueStore(context, "pk_lat")
+        val backend = FakeAttributesBackendClient()
+        val id = "12345678-1234-1234-1234-123456789abc"
+        val first = manager(backend, store, advertisingIdProvider = { AdvertisingInfo(id, false) })
+        repeat(10) { first.setIntegrationIdentifier("user$it", "gaid", id) }
+        assertEquals((3..9).map { "user$it" }, store.advertisingUsers)
+        val relaunched = AppActorSharedPrefsAttributeQueueStore(context, "pk_lat")
+        val second = manager(backend, relaunched, advertisingIdProvider = { AdvertisingInfo(null, true) })
+        backend.failingUsers = mapOf("user9" to 503)
+        second.collectDeviceIdentifiers("current")
+        assertEquals(listOf("user9"), relaunched.advertisingUsers)
+        assertTrue(relaunched.load("user9")!!.unsetIntegrationIdentifiers.containsAll(listOf("gps_adid", "fire_adid")))
+        backend.failingUsers = emptyMap()
+        second.flushPendingForAllUsers()
+        assertTrue(relaunched.advertisingUsers.isEmpty())
+        for (user in (3..9).map { "user$it" } + "current") {
+            assertTrue(backend.patchRequests.any { (owner, request) ->
+                owner == user && request.attributes[AppActorAttributeReservedKeys.limitAdTracking] == JsonPrimitive("true")
+            })
+            assertEquals(listOf("gps_adid", "fire_adid"), backend.integrationDeleteRequests.filter { it.first == user }.map { it.second })
+        }
+        first.setIntegrationIdentifier("another", "gaid", id)
+        assertEquals(listOf("another"), relaunched.advertisingUsers)
+        second.clearQueue()
+        assertTrue(store.advertisingUsers.isEmpty())
+    }
+
+    @Test
+    fun oneShotHttpNeverRetriesTheAdBodyAndRechecksLatOrIdAfterFailure() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val id = "12345678-1234-1234-1234-123456789abc"
+        for (status in listOf(429, 503)) {
+            val posts = CopyOnWriteArrayList<String>()
+            val deletes = CopyOnWriteArrayList<String>()
+            val flags = CopyOnWriteArrayList<String>()
+            TestBackendServer { request ->
+                val path = request.path.orEmpty()
+                when {
+                    request.method == "DELETE" -> deletes += path.substringAfterLast("/")
+                    path.endsWith("/attributes") -> flags += request.body.readUtf8()
+                    path.endsWith("/integration-identifiers") -> {
+                        posts += request.body.readUtf8()
+                        return@TestBackendServer MockResponse().setResponseCode(status).addHeader("Retry-After", "0")
+                    }
+                }
+                MockResponse().setResponseCode(204)
+            }.use { server ->
+                val client = AppActorHttpBackendClient(AppActorConfiguration(
+                    context, "pk_test", baseUrl = server.baseUrl, options = testOptionsForLocalBackend(),
+                ))
+                val manager = manager(client, InMemoryAttributeQueueStore(), advertisingIdProvider = {
+                    when {
+                        posts.isEmpty() -> AdvertisingInfo(id, false)
+                        status == 429 -> AdvertisingInfo(null, true)
+                        else -> AdvertisingInfo("22345678-1234-1234-1234-123456789abc", false)
+                    }
+                })
+                manager.setIntegrationIdentifier("u", "gaid", id)
+                assertTrue(id in posts.single())
+                assertEquals(listOf("gps_adid", "fire_adid"), deletes.toList())
+                assertTrue("true" in flags.single())
+            }
+        }
+    }
+
+    @Test
+    fun fullQueueKeepsBothCurrentAndOldOptOutWhileOffline() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = AppActorSharedPrefsAttributeQueueStore(context, "pk_full")
+        store.advertisingUsers = listOf("owner")
+        val other = AppActorQueuedAttributeMutation(attributes = mapOf("tier" to JsonPrimitive("gold")))
+        repeat(8) { store.save("z$it", other) }
+        val backend = FakeAttributesBackendClient(failMutations = true)
+        val manager = manager(backend, store, advertisingIdProvider = { AdvertisingInfo(null, true) })
+        manager.collectDeviceIdentifiers("current")
+        repeat(8) { store.save("new$it", other) }
+        for (user in listOf("current", "owner")) assertTrue(store.load(user)!!.revokesAdvertising)
+        backend.failMutations = false
+        manager.flushPendingForAllUsers()
+        assertEquals(4, backend.integrationDeleteRequests.size)
+        assertTrue(store.advertisingUsers.isEmpty())
+    }
+
+    @Test
+    fun olderStandaloneDeleteCannotSplitConcurrentRevocation() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        store.advertisingUsers = listOf("u")
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        backend.beforeDelete = {
+            if (started.complete(Unit)) {
+                release.await()
+                throw AppActorBackendException.Http(400)
+            }
+        }
+        val manager = manager(backend, store, advertisingIdProvider = { AdvertisingInfo(null, true) })
+        val unset = async { manager.unsetIntegrationIdentifier("u", "gaid") }
+        withTimeout(2_000) { started.await() }
+        val revoke = async { manager.collectDeviceIdentifiers("u") }
+        try {
+            withTimeout(2_000) {
+                while (store.load("u")?.revokesAdvertising != true) kotlinx.coroutines.yield()
+            }
+        } finally {
+            release.complete(Unit)
+        }
+        unset.await()
+        revoke.await()
+        assertEquals(listOf("u" to "gps_adid", "u" to "fire_adid"), backend.integrationDeleteRequests)
+        assertTrue(store.advertisingUsers.isEmpty())
+        assertNull(store.load("u"))
+    }
+
     private fun manager(
-        backend: FakeAttributesBackendClient,
+        backend: AppActorBackendClient,
         store: AppActorAttributeQueueStore,
         advertisingIdProvider: () -> AdvertisingInfo? = { null },
         appSetIdProvider: () -> String? = { null },
@@ -1019,7 +1188,10 @@ class AppActorAttributesManagerTests {
             if (fingerprint == null) fingerprints.remove(appUserId) else fingerprints[appUserId] = fingerprint
         }
 
+        override var advertisingUsers: List<String> = emptyList()
+
         override fun clearAll() {
+            advertisingUsers = emptyList()
             mutations.clear()
             fingerprints.clear()
             deliveredAttributionUserIds = emptySet()
@@ -1040,6 +1212,7 @@ class AppActorAttributesManagerTests {
         var onAttributionPosted: suspend () -> Unit = {},
     ) : AppActorBackendClient {
         var identifierDeleteError: AppActorBackendException.Http? = null
+        var beforeDelete: suspend () -> Unit = {}
         var patchAttempts = 0
         /** Each attribution post takes the next status here and fails with it, while any are left. */
         val attributionFailures = ArrayDeque<Int>()
@@ -1086,9 +1259,12 @@ class AppActorAttributesManagerTests {
         override suspend fun deleteIntegrationIdentifier(
             appUserId: String,
             type: String,
-        ): AppActorBackendHttpResponse<Unit> = mutation {
-            identifierDeleteError?.let { throw it }
-            integrationDeleteRequests += appUserId to type
+        ): AppActorBackendHttpResponse<Unit> {
+            beforeDelete()
+            return mutation {
+                identifierDeleteError?.let { throw it }
+                integrationDeleteRequests += appUserId to type
+            }
         }
 
         override suspend fun postAttribution(

@@ -4,8 +4,16 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
+import com.appactor.android.cache.AppActorCacheResource
+import com.appactor.android.models.AppActorAttributeReservedKeys
+import com.appactor.android.models.AppActorAttributesValidation
+import com.appactor.android.models.AppActorIntegrationIdentifier
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+
+internal val AD_TYPES = listOf(AppActorIntegrationIdentifier.GpsAdid.wireValue, AppActorIntegrationIdentifier.FireAdid.wireValue)
+internal const val MAX_AD_USERS = 7
 
 internal interface AppActorAttributeQueueStore {
     fun load(appUserId: String): AppActorQueuedAttributeMutation?
@@ -16,6 +24,7 @@ internal interface AppActorAttributeQueueStore {
     /** Fingerprint of the last successfully delivered automatic device-attribute bucket. */
     fun loadProfileContextFingerprint(appUserId: String): String?
     fun saveProfileContextFingerprint(appUserId: String, fingerprint: String?)
+    var advertisingUsers: List<String>
     fun clearAll()
 }
 
@@ -27,6 +36,10 @@ internal data class AppActorQueuedAttributeMutation(
     val unsetIntegrationIdentifiers: List<String> = emptyList(),
     val attribution: AppActorAttributionRequestDTO? = null,
 ) {
+    val revokesAdvertising: Boolean
+        get() = attributes[AppActorAttributeReservedKeys.limitAdTracking] == JsonPrimitive("true") &&
+            unsetIntegrationIdentifiers.containsAll(AD_TYPES)
+
     fun isEmpty(): Boolean =
         attributes.isEmpty() &&
             unsetAttributes.isEmpty() &&
@@ -37,31 +50,89 @@ internal data class AppActorQueuedAttributeMutation(
 
 internal class AppActorSharedPrefsAttributeQueueStore(
     context: Context,
-    private val preferences: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    apiKey: String,
 ) : AppActorAttributeQueueStore {
+    private val preferences = context.getSharedPreferences(
+        "${PREFS_NAME}_${AppActorCacheResource.apiKeyScopeHash(apiKey)}", Context.MODE_PRIVATE,
+    )
+
+    init {
+        // The old file has no project metadata. Never assign its contents to the first
+        // project configured after upgrade, and discard any legacy plaintext ad IDs.
+        val legacy = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (legacy.all.isNotEmpty()) legacy.edit().clear().apply()
+    }
+
+    override var advertisingUsers: List<String>
+        get() = preferences.getString(ADVERTISING_USERS_KEY, null)?.let {
+            runCatching { AppActorBackendJson.instance.decodeFromString<List<String>>(it) }.getOrNull()
+        }.orEmpty()
+        set(value) {
+            val editor = preferences.edit()
+            if (value.isEmpty()) editor.remove(ADVERTISING_USERS_KEY)
+            else editor.putString(ADVERTISING_USERS_KEY, AppActorBackendJson.instance.encodeToString(value))
+            editor.apply()
+        }
 
     override fun load(appUserId: String): AppActorQueuedAttributeMutation? {
         val payload = preferences.getString(key(appUserId), null) ?: return null
-        return runCatching {
+        val stored = runCatching {
             AppActorBackendJson.instance.decodeFromString<AppActorQueuedAttributeMutation>(payload)
         }.getOrNull()
+        val clean = stored?.sanitized()?.takeUnless { it.isEmpty() }
+        if (clean == null) {
+            preferences.edit().remove(key(appUserId)).apply()
+        } else if (clean != stored) {
+            preferences.edit().putString(key(appUserId), AppActorBackendJson.instance.encodeToString(clean)).apply()
+        }
+        return clean
+    }
+
+    // Also enforce the boundary on writes so new producers cannot persist advertising IDs.
+    private fun AppActorQueuedAttributeMutation.sanitized(): AppActorQueuedAttributeMutation {
+        val direct = integrationIdentifiers.filterKeys { AppActorAttributesValidation.advertisingIdentifier(it) == null }
+        val deletes = unsetIntegrationIdentifiers.mapNotNull { key ->
+            when (val ad = AppActorAttributesValidation.advertisingIdentifier(key)) {
+                AppActorIntegrationIdentifier.Idfa -> null
+                null -> key
+                else -> ad.wireValue
+            }
+        }.distinct()
+        // Standalone writes and explicit deletions take precedence over older nested IDs.
+        val nested = attribution?.identifiers.orEmpty().filter { (key, value) ->
+            AppActorAttributesValidation.isSafeAttributionKey(key) && key !in deletes &&
+                runCatching {
+                    AppActorAttributesValidation.validateIntegrationIdentifierType(key)
+                    AppActorAttributesValidation.validateIntegrationIdentifierValue(value)
+                }.isSuccess
+        }
+        return copy(
+            attributes = attributes.filterKeys { AppActorAttributesValidation.advertisingIdentifier(it) == null },
+            integrationIdentifiers = nested + direct,
+            unsetIntegrationIdentifiers = deletes,
+            attribution = attribution?.copy(
+                identifiers = emptyMap(),
+                metadata = attribution.metadata.filterKeys(AppActorAttributesValidation::isSafeAttributionKey),
+            ),
+        )
     }
 
     override fun save(appUserId: String, mutation: AppActorQueuedAttributeMutation?) {
+        val clean = mutation?.sanitized()
         val pendingKey = key(appUserId)
-        val isSavingMutation = mutation != null && !mutation.isEmpty()
+        val isSavingMutation = clean != null && !clean.isEmpty()
         preferences.edit().apply {
             if (!isSavingMutation) {
                 remove(pendingKey)
             } else {
-                putString(pendingKey, AppActorBackendJson.instance.encodeToString(mutation))
+                putString(pendingKey, AppActorBackendJson.instance.encodeToString(clean))
             }
             trimToMaxUsers(
                 editor = this,
                 keepAppUserId = appUserId,
                 willHaveRecord = isSavingMutation,
                 updatingPendingKey = true,
-                keepHasAttribution = isSavingMutation && mutation?.attribution != null,
+                keepHasAttribution = isSavingMutation && clean?.attribution != null,
             )
         }.apply()
     }
@@ -141,8 +212,13 @@ internal class AppActorSharedPrefsAttributeQueueStore(
             .filter { it.startsWith(KEY_PREFIX) }
             .map { it.removePrefix(KEY_PREFIX) }
             .toSet()
+        // Keep the last ad owners plus one current opt-out even when the regular
+        // queue fills offline. At most one extra regular slot is needed.
+        val tracked = advertisingUsers.toSet()
+        val revocations = pendingUserIds.filter { it != keepAppUserId && load(it)?.revokesAdvertising == true }
+            .sortedByDescending { it in tracked }.take(MAX_AD_USERS + 1)
         val evicted = userIds
-            .filterNot { it == keepAppUserId }
+            .filterNot { it == keepAppUserId || it in revocations }
             .sortedWith(compareBy({ it in pendingUserIds }, { it }))
             .take(overflow)
         evicted.forEach { appUserId ->
@@ -206,6 +282,7 @@ internal class AppActorSharedPrefsAttributeQueueStore(
         const val KEY_PREFIX = "pending:"
         const val FINGERPRINT_PREFIX = "profile_fp:"
         const val DELIVERED_ATTRIBUTION_USERS_KEY = "delivered_attribution_users"
+        const val ADVERTISING_USERS_KEY = "advertising_users"
         const val MAX_USERS = 8
     }
 }

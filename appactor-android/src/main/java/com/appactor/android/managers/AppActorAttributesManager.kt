@@ -19,6 +19,8 @@ import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorIso8601
 import com.appactor.android.models.AppActorPlatformInfo
+import com.appactor.android.storage.AD_TYPES
+import com.appactor.android.storage.MAX_AD_USERS
 import com.appactor.android.storage.AppActorAttributeQueueStore
 import com.appactor.android.storage.AppActorIdentityStore
 import com.appactor.android.storage.AppActorQueuedAttributeMutation
@@ -121,8 +123,10 @@ internal class AppActorAttributesManager(
         appUserId: String,
         type: String,
         value: String?,
+        isCurrent: () -> Boolean = { true },
     ) {
         val normalizedType = AppActorAttributesValidation.normalizeIntegrationIdentifierType(type)
+        if (normalizedType == AppActorIntegrationIdentifier.Idfa.wireValue) return
         if (value == null || value.isEmpty()) {
             unsetIntegrationIdentifier(appUserId = appUserId, type = normalizedType)
             return
@@ -130,7 +134,7 @@ internal class AppActorAttributesManager(
         AppActorAttributesValidation.validateIntegrationIdentifierValue(value)
         if (isAdvertisingId(normalizedType)) {
             val revision = advertisingRevision.incrementAndGet()
-            sendAdvertisingId(appUserId, normalizedType, value, revision, isCurrent = { true }, automatic = false)
+            sendAdvertisingId(appUserId, normalizedType, value, revision, isCurrent)
             return
         }
         enqueue(appUserId) { existing ->
@@ -148,6 +152,7 @@ internal class AppActorAttributesManager(
         type: String,
     ) {
         val normalizedType = AppActorAttributesValidation.normalizeIntegrationIdentifierType(type)
+        if (normalizedType == AppActorIntegrationIdentifier.Idfa.wireValue) return
         if (isAdvertisingId(normalizedType)) advertisingRevision.incrementAndGet()
         enqueue(appUserId) { it.withoutIdentifier(normalizedType) }
         flushPending(appUserId)
@@ -155,13 +160,11 @@ internal class AppActorAttributesManager(
 
     private fun AppActorQueuedAttributeMutation.withoutIdentifier(type: String) = copy(
         integrationIdentifiers = integrationIdentifiers - type,
-        unsetIntegrationIdentifiers = (unsetIntegrationIdentifiers + type).distinct()
-            .takeLastBounded(MAX_PENDING_INTEGRATION_IDENTIFIERS),
+        unsetIntegrationIdentifiers = (unsetIntegrationIdentifiers + type).distinct().preserveAdDeletes(),
     )
 
     private fun isAdvertisingId(type: String) =
-        type.equals(AppActorIntegrationIdentifier.GpsAdid.wireValue, ignoreCase = true) ||
-            type.equals(AppActorIntegrationIdentifier.FireAdid.wireValue, ignoreCase = true)
+        AppActorAttributesValidation.advertisingIdentifier(type) != null
 
     // Receipts can originate from the billing listener, a retry, or a bulk sync.
     // Wait only for this receipt's owner. Never stamp another user's receipt with this device's profile.
@@ -223,7 +226,9 @@ internal class AppActorAttributesManager(
         val advertising = readPlayId(advertisingIdProvider)
         if (!isCurrent()) return
         if (advertising != null) {
-            queueAdvertisingPreference(appUserId, advertising, revision, isCurrent)
+            val limited = advertising.limitAdTracking || advertising.id == null
+            val users = queueAdvertisingPreference(appUserId, limited, revision, isCurrent)
+            if (limited) flushRevocations(users)
         }
         collectAutomaticProfileContext(appUserId)
         if (!isCurrent()) return
@@ -238,27 +243,47 @@ internal class AppActorAttributesManager(
             flushPending(appUserId)
             return
         }
-        sendAdvertisingId(appUserId, advertising.type.wireValue, advertising.id, revision, isCurrent, automatic = true)
+        sendAdvertisingId(appUserId, advertising.type.wireValue, advertising.id, revision, isCurrent)
     }
 
-    // Persist the flag and deletion together, even if other writes are offline.
+    // Save all opt-outs before any network work. No advertising value is part of this queue.
     private suspend fun queueAdvertisingPreference(
         appUserId: String,
-        info: AdvertisingInfo,
+        limited: Boolean,
         revision: Long,
         isCurrent: () -> Boolean,
-    ) {
-        withOpenQueue {
-            if (!isCurrent() || revision != advertisingRevision.get()) return@withOpenQueue
-            val pending = queueStore.load(appUserId) ?: AppActorQueuedAttributeMutation()
+    ): List<String> = withOpenQueue {
+        if (!isCurrent() || revision != advertisingRevision.get()) return@withOpenQueue emptyList()
+        val users = if (limited) (listOf(appUserId) + queueStore.advertisingUsers).distinct() else listOf(appUserId)
+        users.forEach { user ->
+            val pending = queueStore.load(user) ?: AppActorQueuedAttributeMutation()
             val key = AppActorAttributeReservedKeys.limitAdTracking
             val updated = pending.copy(
-                attributes = pending.attributes + (key to JsonPrimitive(info.limitAdTracking.toString())),
+                attributes = (pending.attributes - key) + (key to JsonPrimitive(limited.toString())),
                 unsetAttributes = pending.unsetAttributes - key,
             )
-            val mutation = if (info.limitAdTracking) updated.withoutIdentifier(info.type.wireValue) else updated
-            queueStore.save(appUserId, mutation.takeBounded())
+            val mutation = if (limited) {
+                AD_TYPES.fold(updated) { current, type -> current.withoutIdentifier(type) }
+            } else updated
+            queueStore.save(user, mutation.takeBounded())
         }
+        users
+    }.orEmpty()
+
+    private suspend fun flushRevocations(users: List<String>) {
+        // Never take another user's flush lock while holding one.
+        users.forEach { user ->
+            try {
+                flushPending(user)
+            } catch (error: Exception) {
+                throwIfCancellation(error)
+                AppActorLogger.debug("Advertising preference delivery deferred.")
+            }
+        }
+    }
+
+    private fun rememberAdvertisingUser(user: String) {
+        queueStore.advertisingUsers = ((queueStore.advertisingUsers - user) + user).takeLast(MAX_AD_USERS)
     }
 
     // Never persist an advertising ID for replay after the user has opted out.
@@ -268,34 +293,41 @@ internal class AppActorAttributesManager(
         value: String,
         revision: Long,
         isCurrent: () -> Boolean,
-        automatic: Boolean,
     ) {
+        fun current() = isCurrent() && revision == advertisingRevision.get()
+        suspend fun revoked(): Boolean? {
+            val fresh = readPlayId(advertisingIdProvider) ?: return null
+            return fresh.limitAdTracking || fresh.type.wireValue != type || fresh.id != value
+        }
+
+        var revokedUsers = emptyList<String>()
         flushMutex(appUserId).withLock {
-            if (!flushLocked(appUserId)) return
-            if (queueMutex.withLock { isCleared } || !isCurrent() || revision != advertisingRevision.get()) return
-            // The profile and install ID writes may have waited through a long network backoff.
-            // Re-read at send time, including after an opt-out or an advertising ID reset.
-            val currentValue = if (automatic) {
-                val fresh = readPlayId(advertisingIdProvider) ?: return
-                if (fresh.limitAdTracking) {
-                    queueAdvertisingPreference(appUserId, fresh, revision, isCurrent)
-                    flushLocked(appUserId)
-                    return
-                }
-                if (fresh.type.wireValue != type) return
-                fresh.id ?: return
-            } else {
-                value
+            if (!isCurrent() || !flushLocked(appUserId) || !current()) return
+            // This also gates manually supplied values. Unknown permission never authorizes a send.
+            if (revoked() ?: return) {
+                revokedUsers = queueAdvertisingPreference(appUserId, true, revision, isCurrent)
+                return@withLock
             }
-            if (queueMutex.withLock { isCleared } || !isCurrent() || revision != advertisingRevision.get()) return
+            // A lost response may have reached the server. Record the owner before dispatch
+            // so a concurrent account change or opt-out will also clean that account.
+            withOpenQueue {
+                if (!current()) return
+                rememberAdvertisingUser(appUserId)
+            } ?: return
+            if (!current()) return
             try {
-                postIdentifier(appUserId, type, currentValue)
+                postIdentifier(appUserId, type, value)
             } catch (error: Exception) {
                 throwIfCancellation(error)
                 val failure = error.toAppActorError(defaultMessage = "Advertising ID delivery failed.")
                 if (!failure.isTransient) throw failure
+                // No retry of this body. Catch a revocation during the failed attempt, too.
+                if (current() && revoked() == true) {
+                    revokedUsers = queueAdvertisingPreference(appUserId, true, revision, isCurrent)
+                }
             }
         }
+        flushRevocations(revokedUsers)
     }
 
     private fun AppActorQueuedAttributeMutation.withIdentifiers(ids: Map<String, String>) = copy(
@@ -373,7 +405,7 @@ internal class AppActorAttributesManager(
         appUserId: String,
         attribution: AppActorAttribution,
     ) {
-        enqueueAttributionRequest(appUserId, attribution.toRequestDTO())
+        enqueueAttributionRequest(appUserId, attribution.toRequestDTO(), attribution.identifiers)
     }
 
     suspend fun enqueueAttributionRequest(
@@ -381,9 +413,24 @@ internal class AppActorAttributesManager(
         request: AppActorAttributionRequestDTO,
         integrationIds: Map<String, String> = emptyMap(),
     ) {
+        // Attribution writes do not update identifiers on the server. Route only
+        // validated non-ad values through the regular identifier queue.
+        val ids = buildMap {
+            (request.identifiers + integrationIds).forEach { (raw, value) ->
+                val type = AppActorAttributesValidation.normalizeIntegrationIdentifierType(raw)
+                if (AppActorAttributesValidation.isSafeAttributionKey(type)) {
+                    AppActorAttributesValidation.validateIntegrationIdentifierValue(value)
+                    put(type, value)
+                }
+            }
+        }
+        val attribution = request.copy(
+            identifiers = emptyMap(),
+            metadata = request.metadata.filterKeys(AppActorAttributesValidation::isSafeAttributionKey),
+        )
         withOpenQueue {
             val existing = queueStore.load(appUserId) ?: AppActorQueuedAttributeMutation()
-            val updated = existing.withIdentifiers(integrationIds).copy(attribution = request).takeBounded()
+            val updated = existing.withIdentifiers(ids).copy(attribution = attribution).takeBounded()
             queueStore.save(appUserId, updated)
             val deliveredUsers = queueStore.loadDeliveredAttributionUserIds()
             if (appUserId in deliveredUsers) {
@@ -404,6 +451,7 @@ internal class AppActorAttributesManager(
     ) {
         if (fromAppUserId == toAppUserId) return
         withOpenQueue {
+            if (fromAppUserId in queueStore.advertisingUsers) rememberAdvertisingUser(toAppUserId)
             val moved = queueStore.load(fromAppUserId)
             val deliveredUsers = queueStore.loadDeliveredAttributionUserIds()
             val wasDelivered = fromAppUserId in deliveredUsers
@@ -524,8 +572,18 @@ internal class AppActorAttributesManager(
         var flushed = AppActorQueuedAttributeMutation()
         var attributionDelivered = false
         return try {
-            if (pending.attributes.isNotEmpty()) {
-                patchIsolatingRejections(appUserId, pending.attributes) { done ->
+            val lat = AppActorAttributeReservedKeys.limitAdTracking
+            if (pending.revokesAdvertising) {
+                // Treat the flag and both idempotent deletes as one durable operation.
+                // Partial failures must not forget an owner or strand just one deletion.
+                val preference = mapOf(lat to JsonPrimitive("true"))
+                patchAttributes(appUserId, preference)
+                AD_TYPES.forEach { deleteIdentifier(appUserId, it) }
+                flushed = flushed.copy(attributes = preference, unsetIntegrationIdentifiers = AD_TYPES)
+            }
+            val attributes = pending.attributes - flushed.attributes.keys
+            if (attributes.isNotEmpty()) {
+                patchIsolatingRejections(appUserId, attributes) { done ->
                     flushed = flushed.copy(attributes = flushed.attributes + done)
                 }
             }
@@ -540,25 +598,19 @@ internal class AppActorAttributesManager(
                 }
                 flushed = flushed.copy(unsetAttributes = flushed.unsetAttributes + key)
             }
-            suspend fun deleteIdentifier(type: String) {
-                deliver {
-                    try {
-                        backendClient.deleteIntegrationIdentifier(appUserId = appUserId, type = type)
-                    } catch (error: AppActorBackendException.Http) {
-                        if (error.statusCode != 404 || !error.signatureVerified) throw error
-                    }
-                }
+            suspend fun deliverDeletion(type: String) {
+                deliver { deleteIdentifier(appUserId, type) }
                 flushed = flushed.copy(unsetIntegrationIdentifiers = flushed.unsetIntegrationIdentifiers + type)
             }
-            // Do not put a revoked ad ID behind unrelated integration requests.
-            val (adDeletes, otherDeletes) = pending.unsetIntegrationIdentifiers.partition(::isAdvertisingId)
-            adDeletes.forEach { deleteIdentifier(it) }
+            val deletes = pending.unsetIntegrationIdentifiers - flushed.unsetIntegrationIdentifiers.toSet()
+            val (adDeletes, otherDeletes) = deletes.partition(::isAdvertisingId)
+            adDeletes.forEach { deliverDeletion(it) }
             pending.integrationIdentifiers.forEach { (type, value) ->
                 // Older SDKs could persist manually supplied ad IDs. Do not replay them.
                 if (!isAdvertisingId(type)) postIdentifier(appUserId, type, value)
                 flushed = flushed.copy(integrationIdentifiers = flushed.integrationIdentifiers + (type to value))
             }
-            otherDeletes.forEach { deleteIdentifier(it) }
+            otherDeletes.forEach { deliverDeletion(it) }
             pending.attribution?.let { request ->
                 attributionDelivered = deliver { backendClient.postAttribution(appUserId, request.clippedToServerLimits()) }
                 flushed = flushed.copy(attribution = request)
@@ -580,6 +632,25 @@ internal class AppActorAttributesManager(
 
     private fun flushMutex(appUserId: String): Mutex =
         synchronized(flushMutexes) { flushMutexes.getOrPut(appUserId) { Mutex() } }
+
+    private suspend fun deleteIdentifier(appUserId: String, type: String) {
+        try {
+            backendClient.deleteIntegrationIdentifier(appUserId = appUserId, type = type)
+        } catch (error: AppActorBackendException.Http) {
+            if (error.statusCode != 404 || !error.signatureVerified) throw error
+        }
+    }
+
+    private suspend fun patchAttributes(appUserId: String, attributes: Map<String, JsonElement>) {
+        backendClient.patchUserAttributes(
+            appUserId = appUserId,
+            request = AppActorAttributesPatchRequestDTO(
+                attributes = attributes,
+                sdkVersion = AppActorSDK.version,
+                observedAt = AppActorIso8601.format(java.util.Date()),
+            ),
+        )
+    }
 
     /** Sends one request. Returns `false` when the server rejected its payload for good. */
     private suspend fun deliver(send: suspend () -> Unit): Boolean {
@@ -612,16 +683,7 @@ internal class AppActorAttributesManager(
         attributes: Map<String, JsonElement>,
         onDone: (Map<String, JsonElement>) -> Unit,
     ) {
-        val send: suspend () -> Unit = {
-            backendClient.patchUserAttributes(
-                appUserId = appUserId,
-                request = AppActorAttributesPatchRequestDTO(
-                    attributes = attributes,
-                    sdkVersion = AppActorSDK.version,
-                    observedAt = AppActorIso8601.format(java.util.Date()),
-                ),
-            )
-        }
+        val send: suspend () -> Unit = { patchAttributes(appUserId, attributes) }
         if (attributes.size == 1) {
             deliver(send)
         } else if (rejectionOf(send) != null) {
@@ -644,6 +706,9 @@ internal class AppActorAttributesManager(
             val remaining = queueStore.load(appUserId)?.removeFlushed(flushed)
             queueStore.save(appUserId, remaining)
 
+            if (flushed.revokesAdvertising) {
+                queueStore.advertisingUsers = queueStore.advertisingUsers - appUserId
+            }
             if (flushed.attribution == null) return@withOpenQueue
             val currentDelivered = queueStore.loadDeliveredAttributionUserIds()
             val anyOtherQueuedAttribution = hasAnyQueuedAttribution(excludeAppUserId = appUserId)
@@ -722,7 +787,7 @@ internal class AppActorAttributesManager(
                 }
             }
             existing.copy(
-                attributes = nextAttributes.takeLastBounded(MAX_PENDING_ATTRIBUTES),
+                attributes = nextAttributes.preservePreference(),
                 unsetAttributes = nextUnset.takeLastBounded(MAX_PENDING_ATTRIBUTES),
             )
         }
@@ -750,7 +815,7 @@ internal class AppActorAttributesManager(
         attributes: Map<String, AppActorAttributeValue?>,
         allowReservedKeys: Boolean,
     ): Map<String, kotlinx.serialization.json.JsonElement?> {
-        return attributes.mapKeys { (key, _) ->
+        return attributes.filterKeys { !isAdvertisingId(it) }.mapKeys { (key, _) ->
             if (allowReservedKeys) {
                 AppActorAttributesValidation.normalizeReservedKey(key)
             } else {
@@ -784,9 +849,6 @@ internal class AppActorAttributesManager(
             source = source?.trim()?.takeIf { it.isNotEmpty() },
             medium = medium?.trim()?.takeIf { it.isNotEmpty() },
             clickId = clickId?.trim()?.takeIf { it.isNotEmpty() },
-            identifiers = identifiers.mapKeys { (key, _) ->
-                AppActorAttributesValidation.normalizeIntegrationIdentifierType(key)
-            }.filterValues { it.isNotBlank() },
             metadata = metadata.mapKeys { (key, _) ->
                 AppActorAttributesValidation.normalizeCustomKey(key)
             }.mapValues { (_, value) ->
@@ -801,10 +863,10 @@ internal class AppActorAttributesManager(
 
     private fun AppActorQueuedAttributeMutation.takeBounded(): AppActorQueuedAttributeMutation {
         return copy(
-            attributes = attributes.takeLastBounded(MAX_PENDING_ATTRIBUTES),
+            attributes = attributes.preservePreference(),
             unsetAttributes = unsetAttributes.takeLastBounded(MAX_PENDING_ATTRIBUTES),
             integrationIdentifiers = integrationIdentifiers.takeLastBounded(MAX_PENDING_INTEGRATION_IDENTIFIERS),
-            unsetIntegrationIdentifiers = unsetIntegrationIdentifiers.takeLastBounded(MAX_PENDING_INTEGRATION_IDENTIFIERS),
+            unsetIntegrationIdentifiers = unsetIntegrationIdentifiers.preserveAdDeletes(),
             attribution = attribution,
         )
     }
@@ -819,10 +881,25 @@ internal class AppActorAttributesManager(
                 flushed.integrationIdentifiers[type] == value
             },
             unsetIntegrationIdentifiers = unsetIntegrationIdentifiers.filterNot { type ->
-                type in flushed.unsetIntegrationIdentifiers
+                // An older standalone DELETE cannot acknowledge part of a later LAT revocation.
+                type in flushed.unsetIntegrationIdentifiers &&
+                    !(revokesAdvertising && !flushed.revokesAdvertising && type in AD_TYPES)
             },
             attribution = attribution.takeUnless { attribution == flushed.attribution },
         ).takeBounded()
+
+    private fun Map<String, JsonElement>.preservePreference(): Map<String, JsonElement> {
+        if (size <= MAX_PENDING_ATTRIBUTES) return this
+        val key = AppActorAttributeReservedKeys.limitAdTracking
+        val value = get(key) ?: return takeLastBounded(MAX_PENDING_ATTRIBUTES)
+        return (this - key).takeLastBounded(MAX_PENDING_ATTRIBUTES - 1) + (key to value)
+    }
+
+    private fun List<String>.preserveAdDeletes(): List<String> {
+        if (size <= MAX_PENDING_INTEGRATION_IDENTIFIERS) return this
+        val (ads, other) = partition(::isAdvertisingId)
+        return ads + other.takeLast(MAX_PENDING_INTEGRATION_IDENTIFIERS - ads.size)
+    }
 
     private fun <K, V> Map<K, V>.takeLastBounded(max: Int): Map<K, V> {
         if (size <= max) return this

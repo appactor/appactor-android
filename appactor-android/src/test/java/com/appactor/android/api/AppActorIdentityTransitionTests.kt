@@ -1033,7 +1033,7 @@ class AppActorIdentityTransitionTests {
             runCatching {
                 AppActor.shared.updateAttribution(AppActorAttribution(provider = "custom", campaign = "winter"))
             }
-            assertEquals("winter", AppActorSharedPrefsAttributeQueueStore(context).load("user_b")?.attribution?.campaign)
+            assertEquals("winter", AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").load("user_b")?.attribution?.campaign)
             AppActor.shared.logOut()
             val anonId = AppActor.shared.appUserId.orEmpty()
             assertTrue(anonId.startsWith("appactor-anon-"))
@@ -1056,8 +1056,8 @@ class AppActorIdentityTransitionTests {
             assertEquals(1, attributionPosts.size)
             assertEquals("/v1/payment/users/$anonId/attribution", attributionPosts.single().first)
             assertTrue(attributionPosts.single().second.contains("\"campaign\":\"summer\""))
-            assertNull(AppActorSharedPrefsAttributeQueueStore(context).load("user_b"))
-            assertTrue(AppActorSharedPrefsAttributeQueueStore(context).loadDeliveredAttributionUserIds().isEmpty())
+            assertNull(AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").load("user_b"))
+            assertTrue(AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").loadDeliveredAttributionUserIds().isEmpty())
         }
     }
 

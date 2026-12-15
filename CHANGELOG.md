@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.7
+
+- Centrally normalize and block all advertising ID aliases (`gaid`, `aaid`, `aifa`, `google_aid`, `advertising_id`, `amid`, `idfa`, etc.) from ever being persisted to `SharedPreferences` across `setIntegrationIdentifier`, `unsetIntegrationIdentifier`, and `updateAttribution(identifiers)`, with startup scrubbing of legacy queues (`P1-05`, `P2-13`).
+- Track bounded prior local accounts (up to 7 `appUserId`s, without storing raw ad IDs) so enabling Limit Ad Tracking revokes advertising IDs for both current and prior accounts, and send advertising ID POSTs as single-attempt requests with fresh LAT re-checks instead of replaying stale retry bodies (`P1-06`).
+- Scope attribute, attribution, and advertising-user `SharedPreferences` stores by API key hash so cold starts with a different project key never leak prior project queues (`P1-08`).
+
 ## 3.0.6
 
 - Declare `android.permission.INTERNET` in `appactor-android`'s `AndroidManifest.xml` so host apps do not fail with `SecurityException` if they omit it.

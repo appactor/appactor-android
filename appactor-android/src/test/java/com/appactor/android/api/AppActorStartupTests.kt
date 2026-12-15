@@ -646,7 +646,7 @@ class AppActorStartupTests {
         val receiptPosted = CountDownLatch(1)
         val postedAppUserId = AtomicReference<String?>()
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
-        com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context).save(
+        com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").save(
             "local_user_123",
             com.appactor.android.storage.AppActorQueuedAttributeMutation(integrationIdentifiers = mapOf("gclid" to "pending")),
         )

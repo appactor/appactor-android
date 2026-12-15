@@ -190,7 +190,10 @@ class AppActorInstallReferrerManagerTests {
             if (fingerprint == null) fingerprints.remove(appUserId) else fingerprints[appUserId] = fingerprint
         }
 
+        override var advertisingUsers: List<String> = emptyList()
+
         override fun clearAll() {
+            advertisingUsers = emptyList()
             mutations.clear()
             fingerprints.clear()
             deliveredAttributionUserIds = emptySet()
