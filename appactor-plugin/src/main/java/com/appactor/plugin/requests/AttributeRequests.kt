@@ -2,12 +2,10 @@ package com.appactor.plugin.requests
 
 import com.appactor.android.api.AppActor
 import com.appactor.android.models.AppActorAttributeValue
-import com.appactor.android.models.AppActorAttribution
 import com.appactor.plugin.infrastructure.PluginCoder
 import com.appactor.plugin.infrastructure.PluginRequest
 import com.appactor.plugin.infrastructure.PluginRequestFactory
 import com.appactor.plugin.infrastructure.PluginResult
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -15,9 +13,8 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -167,224 +164,6 @@ internal class SetPhoneNumberRequest private constructor(
     }
 }
 
-internal class SetPushTokenRequest private constructor(
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setPushToken(value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_push_token"
-        override fun create(json: String): PluginRequest {
-            return SetPushTokenRequest(
-                ReservedAttributeHelperParsing.value(
-                    json = json,
-                    method = method,
-                    canonicalKey = "value",
-                    legacyKey = "push_token",
-                )
-            )
-        }
-    }
-}
-
-internal class SetAdConsentRequest private constructor(
-    private val adUserData: Boolean?,
-    private val adPersonalization: Boolean?,
-    private val tcString: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setAdConsent(adUserData, adPersonalization, tcString)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_ad_consent"
-
-        override fun create(json: String): PluginRequest {
-            val root = PluginCoder.json.parseToJsonElement(json).jsonObject
-
-            fun field(snake: String, camel: String): JsonElement? {
-                val first = root[snake]
-                val second = root[camel]
-                require(first == null || second == null || first == second) {
-                    "$method received conflicting values for '$snake' and '$camel'."
-                }
-                return (first ?: second)?.takeUnless { it is JsonNull }
-            }
-
-            fun boolean(snake: String, camel: String): Boolean? {
-                val value = field(snake, camel) ?: return null
-                return (value as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
-                    ?: throw IllegalArgumentException("$method '$snake' must be a boolean or null.")
-            }
-
-            val tcString = field("tc_string", "tcString")?.let {
-                require(it is JsonPrimitive && it.isString) { "$method 'tc_string' must be a string or null." }
-                it.content
-            }
-            return SetAdConsentRequest(
-                adUserData = boolean("ad_user_data", "adUserData"),
-                adPersonalization = boolean("ad_personalization", "adPersonalization"),
-                tcString = tcString,
-            )
-        }
-    }
-}
-
-internal class CollectAttributionFromUrlRequest private constructor(private val url: String) : PluginRequest {
-    override suspend fun execute(): PluginResult {
-        AppActor.collectAttributionFromUrl(url)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "collect_attribution_from_url"
-
-        override fun create(json: String): PluginRequest {
-            val url = PluginCoder.json.parseToJsonElement(json).jsonObject["url"]
-            require(url is JsonPrimitive && url.isString) { "$method requires a URL string." }
-            return CollectAttributionFromUrlRequest(url.content)
-        }
-    }
-}
-
-internal class CollectIabTcfConsentRequest : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.collectIabTcfConsent()
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "collect_iab_tcf_consent"
-        override fun create(json: String): PluginRequest = CollectIabTcfConsentRequest()
-    }
-}
-
-internal class CollectDeviceIdentifiersRequest : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.collectDeviceIdentifiers()
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "collect_device_identifiers"
-        override fun create(json: String): PluginRequest = CollectDeviceIdentifiersRequest()
-    }
-}
-
-internal class SetIntegrationIdentifierRequest private constructor(
-    private val type: String,
-    private val value: String?,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.setIntegrationIdentifier(type, value)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "set_integration_identifier"
-        override fun create(json: String): PluginRequest {
-            val root = PluginCoder.json.parseToJsonElement(json).jsonObject
-            require(root.containsKey("value")) {
-                "set_integration_identifier requires value; pass null to clear."
-            }
-            val p = PluginCoder.json.decodeFromJsonElement(Params.serializer(), root)
-            return SetIntegrationIdentifierRequest(p.type, p.value)
-        }
-
-        @Serializable
-        private data class Params(
-            val type: String,
-            val value: String?,
-        )
-    }
-}
-
-internal class UpdateAttributionRequest private constructor(
-    private val attribution: AppActorAttribution,
-) : PluginRequest {
-
-    override suspend fun execute(): PluginResult {
-        AppActor.updateAttribution(attribution)
-        return PluginResult.successVoid
-    }
-
-    companion object : PluginRequestFactory {
-        override val method: String = "update_attribution"
-        override fun create(json: String): PluginRequest {
-            val root = PluginCoder.json.parseToJsonElement(json).jsonObject
-            val payload = root["attribution"]?.jsonObject ?: root
-            val p = PluginCoder.json.decodeFromJsonElement(Params.serializer(), payload)
-            return UpdateAttributionRequest(
-                AppActorAttribution(
-                    provider = p.provider,
-                    status = p.status,
-                    providerName = p.providerName,
-                    campaignId = p.campaignId,
-                    campaignName = p.campaignName,
-                    adGroupId = p.adGroupId,
-                    adGroupName = p.adGroupName,
-                    adId = p.adId,
-                    adName = p.adName,
-                    creativeId = p.creativeId,
-                    creativeName = p.creativeName,
-                    keywordId = p.keywordId,
-                    network = p.network,
-                    campaign = p.campaign ?: p.campaignName,
-                    adGroup = p.adGroup ?: p.adGroupName,
-                    ad = p.ad ?: p.adName,
-                    creative = p.creative ?: p.creativeName,
-                    keyword = p.keyword,
-                    source = p.source,
-                    medium = p.medium,
-                    clickId = p.clickId,
-                    identifiers = p.identifiers,
-                    metadata = AttributePluginParsing.toNonNullAttributeMap(p.metadata),
-                    attributedAt = AttributePluginParsing.parseIsoDate(p.attributedAt),
-                    observedAt = AttributePluginParsing.parseIsoDate(p.observedAt),
-                )
-            )
-        }
-
-        @Serializable
-        private data class Params(
-            val provider: String,
-            val status: String? = null,
-            @SerialName("provider_name") val providerName: String? = null,
-            @SerialName("campaign_id") val campaignId: String? = null,
-            @SerialName("campaign_name") val campaignName: String? = null,
-            @SerialName("ad_group_id") val adGroupId: String? = null,
-            @SerialName("ad_group_name") val adGroupName: String? = null,
-            @SerialName("ad_id") val adId: String? = null,
-            @SerialName("ad_name") val adName: String? = null,
-            @SerialName("creative_id") val creativeId: String? = null,
-            @SerialName("creative_name") val creativeName: String? = null,
-            @SerialName("keyword_id") val keywordId: String? = null,
-            val network: String? = null,
-            val campaign: String? = null,
-            @SerialName("ad_group") val adGroup: String? = null,
-            val ad: String? = null,
-            val creative: String? = null,
-            val keyword: String? = null,
-            val source: String? = null,
-            val medium: String? = null,
-            @SerialName("click_id") val clickId: String? = null,
-            val identifiers: Map<String, String> = emptyMap(),
-            val metadata: Map<String, JsonElement> = emptyMap(),
-            @SerialName("attributed_at") val attributedAt: String? = null,
-            @SerialName("observed_at") val observedAt: String? = null,
-        )
-    }
-}
-
 private object ReservedAttributeHelperParsing {
     fun value(
         json: String,
@@ -416,13 +195,6 @@ private object AttributePluginParsing {
         }
     }
 
-    fun toNonNullAttributeMap(input: Map<String, JsonElement>): Map<String, AppActorAttributeValue> {
-        return input.mapValues { (_, value) ->
-            toAttributeValue(value)
-                ?: throw IllegalArgumentException("Attribution metadata values must not be null.")
-        }
-    }
-
     fun toAttributeValue(element: JsonElement): AppActorAttributeValue? {
         if (element is JsonNull) return null
         if (element is JsonPrimitive) {
@@ -439,7 +211,7 @@ private object AttributePluginParsing {
         throw IllegalArgumentException("Unsupported attribute value shape.")
     }
 
-    fun parseIsoDate(value: String?): Date? {
+    private fun parseIsoDate(value: String?): Date? {
         val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val normalized = normalizeIsoFraction(raw)
         return DATE_FORMATS.firstNotNullOfOrNull { format ->

@@ -35,7 +35,13 @@ internal object AppActorProjectStorage {
         }
         migrateReceipts(context)
         // Also migrate stores that the host might not use until a later session.
-        for (name in listOf("appactor_identity", "appactor_play_snapshots", "appactor_token_plans",
+        context.appActorPreferences(
+            name = "appactor_identity",
+            directory = root,
+            shouldMigrateKey = { it != "appactor_billing_install_referrer" },
+            quarantineCorrupt = false,
+        )
+        for (name in listOf("appactor_play_snapshots", "appactor_token_plans",
             "appactor_experiment_exposures", "com.appactor.android.pending_purchases")) {
             context.appActorPreferences(name, root)
         }
@@ -83,7 +89,8 @@ internal fun AtomicFile.writeAtomically(bytes: ByteArray, verify: Boolean) {
         failWrite(stream)
         throw failure
     }
-    if (!baseFile.isFile || (verify && !readFully().contentEquals(bytes))) {
+    val pendingNewFile = File(baseFile.parentFile, baseFile.name + ".new")
+    if (!baseFile.isFile || pendingNewFile.exists() || (verify && !readFully().contentEquals(bytes))) {
         throw IOException("AppActor storage verification failed")
     }
 }

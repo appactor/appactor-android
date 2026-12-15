@@ -25,14 +25,12 @@ import com.appactor.android.internal.runtime.AppActorStartupCoordinator
 import com.appactor.android.internal.runtime.AppActorStartupCoordinatorHost
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.managers.AppActorCustomerManager
-import com.appactor.android.managers.AttributionUrl
 import com.appactor.android.managers.shouldFallbackToCache
 import com.appactor.android.managers.normalizeAlpha2Country
 import com.appactor.android.managers.RECEIPT_FLUSH_TIMEOUT_MS
 import com.appactor.android.models.AppActorAttributeReservedKeys
 import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.android.models.AppActorAttributesValidation
-import com.appactor.android.models.AppActorAttribution
 import com.appactor.android.models.AppActorConfigValue
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
@@ -42,7 +40,6 @@ import com.appactor.android.models.AppActorEntitlementInfo
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorExperiment
 import com.appactor.android.models.AppActorExperimentAssignment
-import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
 import com.appactor.android.models.AppActorOptions
@@ -82,7 +79,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.InputStream
-import java.util.Date
 
 public object AppActor {
     public val shared: AppActor
@@ -113,7 +109,6 @@ public object AppActor {
 
     // The wipe of a reset() in progress; configure() is a no-op while it runs.
     private var resetWipe: CompletableDeferred<Unit>? = null
-    private val installReferrerEnabled = java.util.concurrent.atomic.AtomicBoolean(false)
 
     internal var storeAdapterFactory: (AppActorConfiguration) -> AppActorStoreAdapter = { config ->
         GooglePlayStoreAdapter(config.applicationContext, directory = config.storageDirectory)
@@ -359,44 +354,6 @@ public object AppActor {
         AppActorLogger.setLevel(level)
     }
 
-    /**
-     * Enables Google Play Install Referrer tracking.
-     *
-     * Must be called **after** `configure()`. Calling before configuration is a no-op.
-     * Calling more than once is a no-op. The referrer fetch runs in the background
-     * and does **not** block this call.
-     *
-     * ```kotlin
-     * AppActor.configure(context, "pk_YOUR_PUBLIC_API_KEY")
-     * AppActor.enableInstallReferrer()
-     * ```
-     */
-    public fun enableInstallReferrer() {
-        val currentRuntime = runtime ?: run {
-            AppActorLogger.warn("enableInstallReferrer() called before configure() — ignored.")
-            return
-        }
-        if (!installReferrerEnabled.compareAndSet(false, true)) return
-        currentRuntime.scope.launch {
-            var referrerRecorded = false
-            try {
-                val manager = com.appactor.android.billing.AppActorInstallReferrerManager(
-                    context = currentRuntime.configuration.applicationContext,
-                    identityStore = currentRuntime.identityStore,
-                    attributesManager = currentRuntime.attributesManager,
-                )
-                referrerRecorded = manager.fetchReferrerOnce() != null
-            } catch (throwable: Throwable) {
-                throwIfCancellation(throwable)
-                AppActorLogger.debug("Install referrer fetch failed: ${throwable.message}")
-            } finally {
-                if (!referrerRecorded) {
-                    installReferrerEnabled.set(false)
-                }
-            }
-        }
-    }
-
     internal suspend fun configure(configuration: AppActorConfiguration) {
         lockedTransition("Failed to configure AppActor.") { configureInternal(configuration) }
     }
@@ -471,7 +428,6 @@ public object AppActor {
                     if (failure == null) failure = error else failure?.addSuppressed(error)
                 }
             }
-            installReferrerEnabled.set(false)
             clearStore { currentRuntime.remoteConfigManager.clearCache(currentAppUserId) }
             clearStore { currentRuntime.experimentManager.clearCache(null) }
             clearStore { currentRuntime.attributesManager.clearQueue() }
@@ -842,6 +798,9 @@ public object AppActor {
             async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 withTimeoutOrNull(timeoutMillis) {
                     val config = AppActorRetryConfiguration.load(context) ?: return@withTimeoutOrNull false
+                    // Purge any retired referrer/queue/corrupt files even if no receipts need draining.
+                    com.appactor.android.storage.AppActorSharedPrefsIdentityStore(context, config.storageDirectory)
+                    com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context, config.apiKey, config.storageDirectory)
                     val queue = com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore(context, config.storageDirectory)
                     if (queue.snapshot().none { it.phase != com.appactor.android.storage.AppActorReceiptQueuePhase.DeadLettered }) {
                         return@withTimeoutOrNull false
@@ -931,166 +890,6 @@ public object AppActor {
     public suspend fun setPhoneNumber(phoneNumber: String?) {
         phoneNumber?.let(AppActorAttributesValidation::validatePhoneNumber)
         setReservedString(AppActorAttributeReservedKeys.phoneNumber, phoneNumber)
-    }
-
-    /** Updates only the supplied DMA and IAB TCF signals. Omitted fields are unchanged. */
-    public suspend fun setAdConsent(
-        adUserData: Boolean? = null,
-        adPersonalization: Boolean? = null,
-        tcString: String? = null,
-    ) {
-        val values = buildMap {
-            adUserData?.let { put(AppActorAttributeReservedKeys.adUserData, AppActorAttributeValue.bool(it)) }
-            adPersonalization?.let { put(AppActorAttributeReservedKeys.adPersonalization, AppActorAttributeValue.bool(it)) }
-            tcString?.let {
-                require(isValidTcString(it)) { "Invalid TC string." }
-                put(AppActorAttributeReservedKeys.tcString, AppActorAttributeValue.string(it))
-            }
-        }
-        if (values.isEmpty()) return
-        executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.setAttributes(snapshot.appUserId, values, allowReservedKeys = true)
-        }
-    }
-
-    /** Explicitly reads the default preferences once. Never invoked automatically. */
-    public suspend fun collectIabTcfConsent() {
-        executeWrite { snapshot ->
-            val context = snapshot.runtime.configuration.applicationContext
-            val tcString = try {
-                context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
-                    .getString("IABTCF_TCString", null)
-            } catch (_: ClassCastException) {
-                null
-            } catch (_: SecurityException) {
-                null
-            } catch (_: IllegalStateException) {
-                null
-            } ?: return@executeWrite
-            if (isValidTcString(tcString) && tcString.matches(Regex("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*"))) {
-                snapshot.runtime.attributesManager.setReservedString(
-                    snapshot.appUserId, AppActorAttributeReservedKeys.tcString, tcString,
-                )
-            }
-        }
-    }
-
-    private fun isValidTcString(value: String): Boolean =
-        value.isNotEmpty() && value.length <= 1024 && value.toByteArray().size <= 1024 &&
-            value.none { it.isWhitespace() || it == '\u0085' || it == '\u200B' || it == '\uFEFF' }
-
-    public suspend fun setPushToken(pushToken: String?) {
-        setReservedString(AppActorAttributeReservedKeys.fcmToken, pushToken)
-    }
-
-    /**
-     * Collects optional device identifiers. Privacy-safe profile context is sent
-     * automatically during configure.
-     */
-    public suspend fun collectDeviceIdentifiers() {
-        executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.collectDeviceIdentifiers(snapshot.appUserId) {
-                runtime?.sessionId == snapshot.runtime.sessionId &&
-                    identityEpoch == snapshot.epoch &&
-                    snapshot.runtime.identityStore.currentAppUserId == snapshot.appUserId
-            }
-        }
-    }
-
-    /**
-     * Sets or clears an integration identifier on the integration-identifiers endpoint.
-     */
-    public suspend fun setIntegrationIdentifier(
-        type: String,
-        value: String?,
-    ) {
-        executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.setIntegrationIdentifier(
-                appUserId = snapshot.appUserId,
-                type = type,
-                value = value,
-                isCurrent = {
-                    runtime?.sessionId == snapshot.runtime.sessionId &&
-                        identityEpoch == snapshot.epoch &&
-                        snapshot.runtime.identityStore.currentAppUserId == snapshot.appUserId
-                },
-            )
-        }
-    }
-
-    public suspend fun unsetIntegrationIdentifier(type: String) {
-        executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.unsetIntegrationIdentifier(
-                appUserId = snapshot.appUserId,
-                type = type,
-            )
-        }
-    }
-
-    public suspend fun setIntegrationIdentifier(
-        type: AppActorIntegrationIdentifier,
-        value: String?,
-    ) {
-        setIntegrationIdentifier(type.wireValue, value)
-    }
-
-    public suspend fun unsetIntegrationIdentifier(type: AppActorIntegrationIdentifier) {
-        unsetIntegrationIdentifier(type.wireValue)
-    }
-
-    /** Collects only supported click IDs and campaign fields from an incoming link. */
-    public suspend fun collectAttributionFromUrl(url: String) {
-        val fields = AttributionUrl.parse(url)
-        if (fields.isEmpty()) return
-        executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.collectAttributionFromUrl(snapshot.appUserId, fields)
-        }
-    }
-
-    /**
-     * Sends acquisition attribution on the attribution endpoint.
-     */
-    public suspend fun updateAttribution(
-        provider: String,
-        network: String? = null,
-        campaign: String? = null,
-        adGroup: String? = null,
-        ad: String? = null,
-        creative: String? = null,
-        keyword: String? = null,
-        source: String? = null,
-        medium: String? = null,
-        clickId: String? = null,
-        identifiers: Map<String, String> = emptyMap(),
-        metadata: Map<String, AppActorAttributeValue> = emptyMap(),
-        observedAt: Date? = null,
-    ) {
-        updateAttribution(
-            AppActorAttribution(
-                provider = provider,
-                network = network,
-                campaign = campaign,
-                adGroup = adGroup,
-                ad = ad,
-                creative = creative,
-                keyword = keyword,
-                source = source,
-                medium = medium,
-                clickId = clickId,
-                identifiers = identifiers,
-                metadata = metadata,
-                observedAt = observedAt,
-            )
-        )
-    }
-
-    public suspend fun updateAttribution(attribution: AppActorAttribution) {
-        executeWrite { snapshot ->
-            snapshot.runtime.attributesManager.updateAttribution(
-                appUserId = snapshot.appUserId,
-                attribution = attribution,
-            )
-        }
     }
 
     public suspend fun getRemoteConfigs(): AppActorRemoteConfigs {

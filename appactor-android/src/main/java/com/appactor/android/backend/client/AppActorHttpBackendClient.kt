@@ -1,7 +1,6 @@
 package com.appactor.android.backend.client
 
 import com.appactor.android.backend.auth.AppActorAuthHeaderProvider
-import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
 import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
 import com.appactor.android.backend.dto.AppActorBackendErrorDTO
 import com.appactor.android.backend.dto.AppActorBackendErrorEnvelopeDTO
@@ -17,7 +16,6 @@ import com.appactor.android.backend.dto.AppActorGoogleRestoreResponseDTO
 import com.appactor.android.backend.dto.AppActorGoogleSyncRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleSyncResponseDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
-import com.appactor.android.backend.dto.AppActorIntegrationIdentifierRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginResponseDTO
 import com.appactor.android.backend.dto.AppActorOfferingsEnvelopeDTO
@@ -33,16 +31,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import com.appactor.android.models.AppActorAttributesValidation
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okio.BufferedSink
 import okio.Buffer
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -207,18 +202,6 @@ internal class AppActorHttpBackendClient(
         return executeRetryable(httpRequest)
     }
 
-    override suspend fun postUserAttributes(
-        appUserId: String,
-        request: AppActorAttributesPatchRequestDTO,
-    ): AppActorBackendHttpResponse<Unit> {
-        val httpRequest = buildJsonRequest(
-            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "users", appUserId, "attributes"),
-            method = "POST",
-            body = request,
-        )
-        return executeRetryable(httpRequest)
-    }
-
     override suspend fun patchUserAttributes(
         appUserId: String,
         request: AppActorAttributesPatchRequestDTO,
@@ -242,69 +225,6 @@ internal class AppActorHttpBackendClient(
             .header("Accept", "application/json")
         AppActorAuthHeaderProvider.apply(builder, configuration, extractPath(path))
         return executeRetryable(builder.build())
-    }
-
-    override suspend fun postIntegrationIdentifier(
-        appUserId: String,
-        request: AppActorIntegrationIdentifierRequestDTO,
-    ): AppActorBackendHttpResponse<Unit> {
-        val httpRequest = buildJsonRequest(
-            url = buildAppActorUrl(
-                configuration.baseUrl,
-                "v1",
-                "payment",
-                "users",
-                appUserId,
-                "integration-identifiers",
-            ),
-            method = "POST",
-            body = request,
-        )
-        if (AppActorAttributesValidation.advertisingIdentifier(request.type) == null) return executeRetryable(httpRequest)
-
-        // Only a new collection can authorize another send. Suppress both SDK backoff
-        // and OkHttp's transparent connection, redirect and 503 retries.
-        val body = requireNotNull(httpRequest.body)
-        val oneShot = object : RequestBody() {
-            override fun isOneShot() = true
-            override fun contentType() = body.contentType()
-            override fun contentLength() = body.contentLength()
-            override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
-        }
-        return executeSingleAttempt(httpRequest.newBuilder().post(oneShot).build())
-    }
-
-    override suspend fun deleteIntegrationIdentifier(
-        appUserId: String,
-        type: String,
-    ): AppActorBackendHttpResponse<Unit> {
-        val path = buildAppActorUrl(
-            configuration.baseUrl,
-            "v1",
-            "payment",
-            "users",
-            appUserId,
-            "integration-identifiers",
-            type,
-        )
-        val builder = Request.Builder()
-            .url(path)
-            .delete()
-            .header("Accept", "application/json")
-        AppActorAuthHeaderProvider.apply(builder, configuration, extractPath(path))
-        return executeRetryable(builder.build())
-    }
-
-    override suspend fun postAttribution(
-        appUserId: String,
-        request: AppActorAttributionRequestDTO,
-    ): AppActorBackendHttpResponse<Unit> {
-        val httpRequest = buildJsonRequest(
-            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "users", appUserId, "attribution"),
-            method = "POST",
-            body = request,
-        )
-        return executeRetryable(httpRequest)
     }
 
     override suspend fun postGoogleReceipt(

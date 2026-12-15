@@ -5,7 +5,6 @@ import android.content.Context
 import com.appactor.android.api.AppActor
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorAttributeValue
-import com.appactor.android.models.AppActorAttribution
 import com.appactor.android.models.AppActorCustomerInfo
 import com.appactor.android.models.AppActorLogLevel
 import com.appactor.android.models.AppActorOffering
@@ -116,10 +115,17 @@ class PluginRequestRouterTests {
         assertTrue(methods.contains("quiet_sync_purchases"))
         assertTrue(methods.contains("drain_receipt_queue_and_refresh_customer"))
         assertTrue(methods.contains("set_attributes"))
-        assertTrue(methods.contains("set_ad_consent"))
-        assertTrue(methods.contains("collect_iab_tcf_consent"))
-        assertTrue(methods.contains("set_integration_identifier"))
-        assertTrue(methods.contains("update_attribution"))
+        assertTrue(methods.contains("set_email"))
+        assertTrue(methods.contains("set_display_name"))
+        assertTrue(methods.contains("set_phone_number"))
+        assertFalse(methods.contains("enable_install_referrer"))
+        assertFalse(methods.contains("set_push_token"))
+        assertFalse(methods.contains("set_ad_consent"))
+        assertFalse(methods.contains("collect_iab_tcf_consent"))
+        assertFalse(methods.contains("collect_attribution_from_url"))
+        assertFalse(methods.contains("collect_device_identifiers"))
+        assertFalse(methods.contains("set_integration_identifier"))
+        assertFalse(methods.contains("update_attribution"))
         assertFalse(methods.contains("set_media_source"))
         assertFalse(methods.contains("set_campaign"))
         assertFalse(methods.contains("set_ad_group"))
@@ -493,88 +499,6 @@ class PluginRequestRouterTests {
         assertTrue(result is PluginResult.Error)
     }
 
-    @Test
-    fun `set ad consent accepts snake case and camel case without changing booleans`() = runBlocking {
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.setAdConsent(any(), any(), any()) } returns Unit
-
-            val snake = PluginRequestRouter.route(
-                "set_ad_consent",
-                """{"ad_user_data":false,"ad_personalization":true,"tc_string":"CO.snake"}""",
-            )
-            val camel = PluginRequestRouter.route(
-                "set_ad_consent",
-                """{"adUserData":true,"adPersonalization":false,"tcString":"CO.camel"}""",
-            )
-
-            assertEquals(PluginResult.successVoid, snake)
-            assertEquals(PluginResult.successVoid, camel)
-            coVerify(exactly = 1) { AppActor.setAdConsent(false, true, "CO.snake") }
-            coVerify(exactly = 1) { AppActor.setAdConsent(true, false, "CO.camel") }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
-    @Test
-    fun `set ad consent passes null for absent or explicitly null fields`() = runBlocking {
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.setAdConsent(any(), any(), any()) } returns Unit
-
-            val partial = PluginRequestRouter.route("set_ad_consent", """{"ad_personalization":false}""")
-            val mixed = PluginRequestRouter.route("set_ad_consent", """{"adUserData":null,"tc_string":"CO.test"}""")
-            val empty = PluginRequestRouter.route("set_ad_consent", "{}")
-
-            assertEquals(PluginResult.successVoid, partial)
-            assertEquals(PluginResult.successVoid, mixed)
-            assertEquals(PluginResult.successVoid, empty)
-            coVerify(exactly = 1) { AppActor.setAdConsent(null, false, null) }
-            coVerify(exactly = 1) { AppActor.setAdConsent(null, null, "CO.test") }
-            coVerify(exactly = 1) { AppActor.setAdConsent(null, null, null) }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
-    @Test
-    fun `set ad consent rejects invalid types before calling the SDK`() = runBlocking {
-        mockkObject(AppActor)
-        try {
-            for (payload in listOf(
-                """{"ad_user_data":"true"}""",
-                """{"adUserData":1}""",
-                """{"adPersonalization":"false"}""",
-                """{"ad_personalization":0}""",
-                """{"adUserData":true,"tc_string":false}""",
-                """{"tcString":42}""",
-                """{"ad_user_data":[]}""",
-                """{"tc_string":{}}""",
-                """{"ad_user_data":false,"adUserData":true}""",
-            )) {
-                val result = PluginRequestRouter.route("set_ad_consent", payload)
-                assertEquals(payload, PluginError.DECODING_FAILED, (result as PluginResult.Error).error.code)
-            }
-            coVerify(exactly = 0) { AppActor.setAdConsent(any(), any(), any()) }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
-    @Test
-    fun `collect iab tcf consent routes to the native helper once`() = runBlocking {
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.collectIabTcfConsent() } returns Unit
-            val result = PluginRequestRouter.route("collect_iab_tcf_consent", "{}")
-            assertEquals(PluginResult.successVoid, result)
-            coVerify(exactly = 1) { AppActor.collectIabTcfConsent() }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
     private fun bridgeContract() = PluginCoder.json.parseToJsonElement(
         java.io.File("../contract/bridge.json").readText(),
     ).jsonObject
@@ -587,9 +511,6 @@ class PluginRequestRouterTests {
             coEvery { AppActor.setEmail(null) } returns Unit
             coEvery { AppActor.setDisplayName(null) } returns Unit
             coEvery { AppActor.setPhoneNumber(null) } returns Unit
-            coEvery { AppActor.setPushToken(null) } returns Unit
-            coEvery { AppActor.collectIabTcfConsent() } returns Unit
-            coEvery { AppActor.collectAttributionFromUrl(any()) } returns Unit
             for (group in listOf("calls", "errors")) {
                 for (entry in contract.getValue(group).jsonArray) {
                     val call = entry.jsonObject
@@ -605,57 +526,6 @@ class PluginRequestRouterTests {
             coVerify(exactly = 1) { AppActor.setEmail(null) }
             coVerify(exactly = 1) { AppActor.setDisplayName(null) }
             coVerify(exactly = 1) { AppActor.setPhoneNumber(null) }
-            coVerify(exactly = 1) { AppActor.setPushToken(null) }
-            coVerify(exactly = 1) { AppActor.collectIabTcfConsent() }
-            coVerify(exactly = 1) { AppActor.collectAttributionFromUrl("app://open?fbclid=f&gbraid=b&gclid=g&ttclid=t&utm_campaign=yaz%20🔥") }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
-    @Test
-    fun `every integration identifier reaches the SDK without renaming`() = runBlocking {
-        val contract = bridgeContract()
-        val identifiers = com.appactor.android.models.AppActorIntegrationIdentifier.entries
-        assertEquals(53, identifiers.size)
-        assertEquals(contract.getValue("identifiers").jsonArray.map { it.jsonPrimitive.content }, identifiers.map { it.wireValue })
-        val method = contract.getValue("identifierMethod").jsonPrimitive.content
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.setIntegrationIdentifier(any<String>(), "id") } returns Unit
-            for (identifier in identifiers) {
-                val key = identifier.wireValue
-                val result = PluginRequestRouter.route(method, """{"type":"$key","value":"id"}""")
-                assertTrue(result is PluginResult.Success)
-                coVerify(exactly = 1) { AppActor.setIntegrationIdentifier(key, "id") }
-            }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
-    @Test
-    fun `set integration identifier rejects missing value but accepts explicit null clear`() = runBlocking {
-        val missingValue = PluginRequestRouter.route(
-            "set_integration_identifier",
-            """{"type":"firebase_app_instance_id"}""",
-        )
-
-        assertTrue(missingValue is PluginResult.Error)
-
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.setIntegrationIdentifier(any<String>(), null) } returns Unit
-
-            val explicitNull = PluginRequestRouter.route(
-                "set_integration_identifier",
-                """{"type":"firebase_app_instance_id","value":null}""",
-            )
-
-            assertTrue(explicitNull is PluginResult.Success)
-            coVerify(exactly = 1) {
-                AppActor.setIntegrationIdentifier("firebase_app_instance_id", null)
-            }
         } finally {
             unmockkObject(AppActor)
         }
@@ -761,88 +631,16 @@ class PluginRequestRouterTests {
     }
 
     @Test
-    fun `update attribution request forwards native attribution model`() = runBlocking {
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.updateAttribution(any<AppActorAttribution>()) } returns Unit
-
-            val result = PluginRequestRouter.route(
-                "update_attribution",
-                """
-                {
-                  "provider": "adjust",
-                  "status": "non_organic",
-                  "campaign_name": "spring",
-                  "ad_group_id": "ag_123",
-                  "identifiers": { "adid": "id_123" },
-                  "metadata": { "network": "search" }
-                }
-                """.trimIndent(),
-            )
-
-            assertTrue(result is PluginResult.Success)
-            coVerify(exactly = 1) {
-                AppActor.updateAttribution(
-                    withArg<AppActorAttribution> { attribution ->
-                        assertEquals("adjust", attribution.provider)
-                        assertEquals("non_organic", attribution.status)
-                        assertEquals("spring", attribution.campaignName)
-                        assertEquals("spring", attribution.campaign)
-                        assertEquals("ag_123", attribution.adGroupId)
-                        assertEquals("id_123", attribution.identifiers["adid"])
-                        assertEquals(AppActorAttributeValue.string("search"), attribution.metadata["network"])
-                    },
-                )
-            }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
-    @Test
-    fun `update attribution request accepts nested attribution payload`() = runBlocking {
-        mockkObject(AppActor)
-        try {
-            coEvery { AppActor.updateAttribution(any<AppActorAttribution>()) } returns Unit
-
-            val result = PluginRequestRouter.route(
-                "update_attribution",
-                """
-                {
-                  "attribution": {
-                    "provider": "custom",
-                    "provider_name": "facebook",
-                    "campaign_id": "cmp_123",
-                    "campaign_name": "spring",
-                    "ad_group": "retargeting",
-                    "click_id": "click_123"
-                  }
-                }
-                """.trimIndent(),
-            )
-
-            assertTrue(result is PluginResult.Success)
-            coVerify(exactly = 1) {
-                AppActor.updateAttribution(
-                    withArg<AppActorAttribution> { attribution ->
-                        assertEquals("custom", attribution.provider)
-                        assertEquals("facebook", attribution.providerName)
-                        assertEquals("cmp_123", attribution.campaignId)
-                        assertEquals("spring", attribution.campaignName)
-                        assertEquals("spring", attribution.campaign)
-                        assertEquals("retargeting", attribution.adGroup)
-                        assertEquals("click_123", attribution.clickId)
-                    },
-                )
-            }
-        } finally {
-            unmockkObject(AppActor)
-        }
-    }
-
-    @Test
-    fun `removed attribution helper methods return unknown method error`() = runBlocking {
+    fun `removed integration, attribution, consent, push, and referrer bridge methods return unknown method error`() = runBlocking {
         listOf(
+            "enable_install_referrer",
+            "set_push_token",
+            "set_ad_consent",
+            "collect_iab_tcf_consent",
+            "collect_attribution_from_url",
+            "collect_device_identifiers",
+            "set_integration_identifier",
+            "update_attribution",
             "set_media_source",
             "set_campaign",
             "set_ad_group",
@@ -850,8 +648,8 @@ class PluginRequestRouterTests {
             "set_keyword",
             "set_creative",
         ).forEach { method ->
-            val result = PluginRequestRouter.route(method, """{"value":"test"}""")
-            assertEquals(PluginError.UNKNOWN_METHOD, (result as PluginResult.Error).error.code)
+            val result = PluginRequestRouter.route(method, """{}""")
+            assertEquals(method, PluginError.UNKNOWN_METHOD, (result as PluginResult.Error).error.code)
         }
     }
 
@@ -862,7 +660,6 @@ class PluginRequestRouterTests {
             coEvery { AppActor.setEmail(any()) } returns Unit
             coEvery { AppActor.setDisplayName(any()) } returns Unit
             coEvery { AppActor.setPhoneNumber(any()) } returns Unit
-            coEvery { AppActor.setPushToken(any()) } returns Unit
 
             val email = PluginRequestRouter.route(
                 "set_email",
@@ -876,15 +673,10 @@ class PluginRequestRouterTests {
                 "set_phone_number",
                 """{"phone_number":"+15551234567"}""",
             )
-            val pushToken = PluginRequestRouter.route(
-                "set_push_token",
-                """{"push_token":"fcm_token_123"}""",
-            )
 
             assertTrue(email is PluginResult.Success)
             assertTrue(displayName is PluginResult.Success)
             assertTrue(phoneNumber is PluginResult.Success)
-            assertTrue(pushToken is PluginResult.Success)
             coVerify(exactly = 1) {
                 AppActor.setEmail("hello@appactor.com")
             }
@@ -893,9 +685,6 @@ class PluginRequestRouterTests {
             }
             coVerify(exactly = 1) {
                 AppActor.setPhoneNumber("+15551234567")
-            }
-            coVerify(exactly = 1) {
-                AppActor.setPushToken("fcm_token_123")
             }
         } finally {
             unmockkObject(AppActor)
@@ -909,21 +698,17 @@ class PluginRequestRouterTests {
             coEvery { AppActor.setEmail(null) } returns Unit
             coEvery { AppActor.setDisplayName(null) } returns Unit
             coEvery { AppActor.setPhoneNumber(null) } returns Unit
-            coEvery { AppActor.setPushToken(null) } returns Unit
 
             val email = PluginRequestRouter.route("set_email", """{"value":null}""")
             val displayName = PluginRequestRouter.route("set_display_name", """{"value":null}""")
             val phoneNumber = PluginRequestRouter.route("set_phone_number", """{"value":null}""")
-            val pushToken = PluginRequestRouter.route("set_push_token", """{"value":null}""")
 
             assertTrue(email is PluginResult.Success)
             assertTrue(displayName is PluginResult.Success)
             assertTrue(phoneNumber is PluginResult.Success)
-            assertTrue(pushToken is PluginResult.Success)
             coVerify(exactly = 1) { AppActor.setEmail(null) }
             coVerify(exactly = 1) { AppActor.setDisplayName(null) }
             coVerify(exactly = 1) { AppActor.setPhoneNumber(null) }
-            coVerify(exactly = 1) { AppActor.setPushToken(null) }
         } finally {
             unmockkObject(AppActor)
         }
@@ -936,21 +721,17 @@ class PluginRequestRouterTests {
             coEvery { AppActor.setEmail(null) } returns Unit
             coEvery { AppActor.setDisplayName(null) } returns Unit
             coEvery { AppActor.setPhoneNumber(null) } returns Unit
-            coEvery { AppActor.setPushToken(null) } returns Unit
 
             val email = PluginRequestRouter.route("set_email", "{}")
             val displayName = PluginRequestRouter.route("set_display_name", "{}")
             val phoneNumber = PluginRequestRouter.route("set_phone_number", "{}")
-            val pushToken = PluginRequestRouter.route("set_push_token", "{}")
 
             assertEquals(PluginError.DECODING_FAILED, (email as PluginResult.Error).error.code)
             assertEquals(PluginError.DECODING_FAILED, (displayName as PluginResult.Error).error.code)
             assertEquals(PluginError.DECODING_FAILED, (phoneNumber as PluginResult.Error).error.code)
-            assertEquals(PluginError.DECODING_FAILED, (pushToken as PluginResult.Error).error.code)
             coVerify(exactly = 0) { AppActor.setEmail(null) }
             coVerify(exactly = 0) { AppActor.setDisplayName(null) }
             coVerify(exactly = 0) { AppActor.setPhoneNumber(null) }
-            coVerify(exactly = 0) { AppActor.setPushToken(null) }
         } finally {
             unmockkObject(AppActor)
         }

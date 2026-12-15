@@ -103,7 +103,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
     implementation(libs.google.play.billing)
-    implementation(libs.google.install.referrer)
     implementation(libs.tink.android)
     testImplementation(libs.junit)
     testImplementation(libs.androidx.test.core)

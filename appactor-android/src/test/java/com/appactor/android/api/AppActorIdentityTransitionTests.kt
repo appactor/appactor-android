@@ -9,7 +9,6 @@ import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.billing.AppActorStorePurchaseState
 import com.appactor.android.models.AppActorAttributeValue
-import com.appactor.android.models.AppActorAttribution
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.internal.runtime.runtimeTestPurchase
 import com.appactor.android.pipeline.AppActorClientPurchaseContext
@@ -985,11 +984,10 @@ class AppActorIdentityTransitionTests {
         runtimeTestPurchase(productId = PENDING_PRODUCT_ID, purchaseToken = PENDING_TOKEN, obfuscatedAccountId = null)
 
     @Test
-    fun `anonymous login clears target user stale offline attribution instead of overwriting newer attribution`() = runBlocking {
+    fun `anonymous login merges queued custom attributes into logged-in user and flushes`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val failWrites = AtomicBoolean(true)
-        val attributionPosts = CopyOnWriteArrayList<Pair<String, String>>()
-        val attributePaths = CopyOnWriteArrayList<String>()
+        val allowUserBWrites = AtomicBoolean(false)
+        val attributePatches = CopyOnWriteArrayList<Pair<String, String>>()
         AppActor.storeAdapterFactory = { FakeStoreAdapter() }
 
         TestBackendServer { request ->
@@ -999,21 +997,16 @@ class AppActorIdentityTransitionTests {
                     customerEnvelope(requestId = "req_identify_s5_4", appUserId = identifyAppUserId(request, "user_b")),
                 )
                 path == "/v1/payment/offerings" -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
-                path == "/v1/payment/login" -> jsonResponse(loginEnvelope(requestId = "req_login_s5_4", appUserId = "user_b"))
-                path.startsWith("/v1/payment/users/") && path.endsWith("/attributes") -> {
-                    if (failWrites.get()) {
-                        jsonResponse("""{"error":{"code":"AUTH_ERROR","message":"Unavailable"}}""", 401)
-                    } else {
-                        attributePaths += path
-                        jsonResponse("""{"requestId":"req_attr"}""")
-                    }
+                path == "/v1/payment/login" -> {
+                    allowUserBWrites.set(true)
+                    jsonResponse(loginEnvelope(requestId = "req_login_s5_4", appUserId = "user_b"))
                 }
-                path.startsWith("/v1/payment/users/") && path.endsWith("/attribution") -> {
-                    if (failWrites.get()) {
-                        jsonResponse("""{"error":{"code":"AUTH_ERROR","message":"Unavailable"}}""", 401)
+                path.startsWith("/v1/payment/users/") && path.endsWith("/attributes") -> {
+                    if (allowUserBWrites.get() && path == "/v1/payment/users/user_b/attributes") {
+                        attributePatches += path to request.body.readUtf8()
+                        jsonResponse("""{"requestId":"req_attr"}""")
                     } else {
-                        attributionPosts += path to request.body.readUtf8()
-                        MockResponse().setResponseCode(204)
+                        jsonResponse("""{"error":{"code":"AUTH_ERROR","message":"Unavailable"}}""", 401)
                     }
                 }
                 else -> jsonResponse("{}", 404)
@@ -1030,35 +1023,30 @@ class AppActorIdentityTransitionTests {
             )
             AppActor.awaitBootstrapForTests()
 
-            // user_b queues stale attribution while failing writes and logs out.
-            runCatching {
-                AppActor.shared.updateAttribution(AppActorAttribution(provider = "custom", campaign = "winter"))
-            }
-            assertEquals("winter", AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").load("user_b")?.attribution?.campaign)
+            runCatching { AppActor.shared.setAttribute("tier", AppActorAttributeValue.string("silver")) }
             AppActor.shared.logOut()
             val anonId = AppActor.shared.appUserId.orEmpty()
             assertTrue(anonId.startsWith("appactor-anon-"))
+            runCatching { AppActor.shared.setAttribute("tier", AppActorAttributeValue.string("gold")) }
 
-            // Device comes back online; anonymous user delivers newer attribution, then logs back into user_b.
-            failWrites.set(false)
-            AppActor.shared.updateAttribution(AppActorAttribution(provider = "custom", campaign = "summer"))
-
+            // Anonymous attribute writes stay rejected across the pre-login flush and any in-flight
+            // post-logout profile sync, so anonId's queued write is folded into user_b on login
+            // success and flushed once user_b writes are allowed.
             val info = withTimeout(5_000L) { AppActor.shared.logIn("user_b") }
             assertEquals("user_b", info.appUserId)
 
-            // Wait for post-login automatic profile context sync to flush user_b's bucket, then trigger another write.
+            val queueStore = AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123")
             withTimeout(5_000L) {
-                while (attributePaths.none { it == "/v1/payment/users/user_b/attributes" }) {
+                while (
+                    attributePatches.none { it.first == "/v1/payment/users/user_b/attributes" && it.second.contains("\"tier\":\"gold\"") } ||
+                    queueStore.load(anonId) != null ||
+                    queueStore.load("user_b") != null
+                ) {
                     delay(25)
                 }
             }
-            AppActor.shared.setAttribute("tier", AppActorAttributeValue.string("gold"))
-
-            assertEquals(1, attributionPosts.size)
-            assertEquals("/v1/payment/users/$anonId/attribution", attributionPosts.single().first)
-            assertTrue(attributionPosts.single().second.contains("\"campaign\":\"summer\""))
-            assertNull(AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").load("user_b"))
-            assertTrue(AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").loadDeliveredAttributionUserIds().isEmpty())
+            assertNull(queueStore.load(anonId))
+            assertNull(queueStore.load("user_b"))
         }
     }
 

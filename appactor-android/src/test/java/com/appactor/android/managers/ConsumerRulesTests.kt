@@ -20,15 +20,11 @@ class ConsumerRulesTests {
     }
 
     @Test
-    fun playServiceRulesAnchorOnPublicAppActorEntryPoint() {
+    fun noPlayDeviceIdentifierKeepRulesRemain() {
         val rules = File("consumer-rules.pro").readLines().map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
-        val play = rules.indices.filter { rules[it].startsWith("-keep") && "com.google.android.gms." in rules[it] }
-        assertTrue(play.isNotEmpty())
+        assertFalse(rules.any { "com.google.android.gms." in it })
         assertFalse(rules.any { "PlayDeviceIdentifiers" in it })
-        for (index in play) {
-            assertEquals("-if class com.appactor.android.api.AppActor", rules.getOrNull(index - 1))
-        }
     }
 
     @Test

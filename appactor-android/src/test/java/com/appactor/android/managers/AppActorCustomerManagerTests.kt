@@ -494,14 +494,12 @@ class AppActorCustomerManagerTests {
         every { store.foldedAppUser } answers { storedFoldedAppUser }
         every { store.installId } returns "install_123"
         every { store.lastRequestId } answers { storedLastRequestId }
-        every { store.installReferrer } returns null
         every { store.ensureAppUserId() } answers {
             storedAppUserId ?: "user_android_123".also { storedAppUserId = it }
         }
         every { store.setAppUserId(any()) } answers { storedAppUserId = firstArg() }
         every { store.setFoldedAppUser(any()) } answers { storedFoldedAppUser = firstArg() }
         every { store.setLastRequestId(any()) } answers { storedLastRequestId = firstArg() }
-        every { store.setInstallReferrer(any()) } answers { }
         every { store.clearIdentity() } answers {
             storedAppUserId = null
             storedLastRequestId = null

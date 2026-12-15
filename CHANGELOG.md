@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.0
+
+- **Breaking:** Remove all third-party integrations, advertising identifiers, ad consent / IAB TCF collection, general attribution, Google Play Install Referrer (`com.android.installreferrer`), and provider push-token forwarding (`$fcmToken`).
+- **Breaking:** Remove `AppActorIntegrationIdentifier`, `AppActorAttribution`, and the corresponding 12 public `AppActor` methods (`setIntegrationIdentifier`, `setIntegrationIdentifiers`, `unsetIntegrationIdentifier`, `collectDeviceIdentifiers`, `setFcmToken`, `updateAttribution`, `collectAttributionFromUrl`, `setAdConsent`, `collectIabTcfConsent`, `enableInstallReferrer`, `disableInstallReferrer`, `fetchInstallReferrer`), plus their 8 `appactor-plugin` bridge methods.
+- Retain core Google Play Billing/payments, identity, core `installId`, normal custom attributes, automatic non-ad profile context, offerings, remote config, experiments, and offline entitlements.
+- Add idempotent first-launch and headless-recovery scrubbing of persisted legacy attribution, integration-identifier, ad-consent, Play Install Referrer, and SDK-owned `.json.corrupt` queue/identity files across active and sibling project storage before any network flush, while preserving normal custom attributes, receipts, and core identity.
+
 ## 3.0.11
 
 - Add `collect_attribution_from_url` bridge method to `appactor-plugin` so hybrid SDKs delegate URL attribution parsing and writes atomically to native `AppActor.collectAttributionFromUrl`.

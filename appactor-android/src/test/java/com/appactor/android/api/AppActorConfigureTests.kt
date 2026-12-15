@@ -137,12 +137,14 @@ class AppActorConfigureTests {
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context, "pk_test").save(
             "user_android_123",
-            com.appactor.android.storage.AppActorQueuedAttributeMutation(integrationIdentifiers = mapOf("gclid" to "pending")),
+            com.appactor.android.storage.AppActorQueuedAttributeMutation(
+                attributes = mapOf("tier" to kotlinx.serialization.json.JsonPrimitive("gold")),
+            ),
         )
         TestBackendServer { request ->
             when {
-                request.path.orEmpty().endsWith("/integration-identifiers") -> {
-                    calls += "identifier"
+                request.path.orEmpty().endsWith("/attributes") -> {
+                    calls += "attribute"
                     okhttp3.mockwebserver.MockResponse().setResponseCode(204)
                 }
                 else -> {
@@ -157,13 +159,673 @@ class AppActorConfigureTests {
             AppActorAtomicJsonReceiptQueueStore(context).upsert(queueItem())
             assertNull(AppActor.captureOsRetryJobProcessor())
             assertFalse(AppActor.drainAfterProcessDeath(context))
-            assertEquals(listOf("identifier", "receipt"), calls.toList())
+            assertEquals(listOf("attribute", "receipt"), calls.toList())
             assertTrue(AppActorAtomicJsonReceiptQueueStore(context).snapshot().isEmpty())
             assertFalse(AppActor.isConfigured())
             assertNotNull(com.appactor.android.pipeline.AppActorRetryConfiguration.load(context))
             AppActor.configure(config)
             AppActor.reset()
             assertNull(com.appactor.android.pipeline.AppActorRetryConfiguration.load(context))
+        }
+    }
+
+    @Test
+    fun `cold headless drain purges legacy integration and referrer data before network flush while preserving normal attributes and receipts`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        val apiKey = "pk_test_headless_legacy"
+        val scope = com.appactor.android.cache.AppActorCacheResource.apiKeyScopeHash(apiKey)
+        val storageDir = com.appactor.android.storage.AppActorProjectStorage.open(context, apiKey)
+        val identityPrefs = context.appActorPreferences("appactor_identity", storageDir)
+        identityPrefs.edit()
+            .putString("appactor_billing_app_user_id", "user_android_123")
+            .putString("appactor_billing_install_id", "install_keep_headless")
+            .putString("appactor_billing_install_referrer", "sha256:legacy_referrer")
+            .apply()
+        val queuePrefs = context.appActorPreferences("appactor_attribute_queue_$scope", storageDir)
+        queuePrefs.edit()
+            .putString(
+                "pending:user_android_123",
+                """
+                {
+                  "attributes": {
+                    "tier": "gold",
+                    "${'$'}fcmToken": "legacy_push",
+                    "${'$'}tcString": "CO.legacy",
+                    "${'$'}limitAdTracking": "true",
+                    "${'$'}appsflyerId": "af_legacy",
+                    "integration.custom": "drop_me",
+                    "gaid": "12345678-1234-1234-1234-123456789abc"
+                  },
+                  "unsetAttributes": ["old_custom", "${'$'}adUserData", "${'$'}fcmToken"],
+                  "integrationIdentifiers": {"gclid": "legacy_click", "appactor_install_id": "install_keep_headless"},
+                  "unsetIntegrationIdentifiers": ["gps_adid", "fire_adid"],
+                  "attribution": {"provider": "adjust", "campaign": "legacy_campaign", "identifiers": {"adjust_adid": "adj_1"}}
+                }
+                """.trimIndent(),
+            )
+            .putString("delivered_attribution_users", """["user_android_123"]""")
+            .putString("advertising_users", """["user_android_123"]""")
+            .putStringSet("pending_ad_revocations", setOf("user_android_123"))
+            .putString("attribution_snapshot:user_android_123", """{"provider":"custom"}""")
+            .apply()
+
+        val requestPaths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val patchedBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val deletedKeys = java.util.concurrent.CopyOnWriteArrayList<String>()
+        TestBackendServer { request ->
+            val path = request.path.orEmpty()
+            requestPaths += "${request.method} $path"
+            when {
+                request.method == "PATCH" && path.endsWith("/attributes") -> {
+                    patchedBodies += request.body.readUtf8()
+                    okhttp3.mockwebserver.MockResponse().setResponseCode(204)
+                }
+                request.method == "DELETE" && path.contains("/attributes/") -> {
+                    deletedKeys += path.substringAfterLast("/attributes/")
+                    okhttp3.mockwebserver.MockResponse().setResponseCode(204)
+                }
+                path.endsWith("/receipts/google") -> {
+                    jsonResponse(googleReceiptEnvelope("retry_clean", "user_android_123"))
+                }
+                else -> okhttp3.mockwebserver.MockResponse().setResponseCode(500)
+            }
+        }.use { backend ->
+            val config = AppActorConfiguration(context, apiKey, baseUrl = backend.baseUrl, options = testOptionsForLocalBackend())
+            com.appactor.android.pipeline.AppActorRetryConfiguration.save(config)
+            AppActorAtomicJsonReceiptQueueStore(context, storageDir).upsert(queueItem())
+            assertFalse(AppActor.drainAfterProcessDeath(context))
+
+            assertTrue("Unexpected integration/attribution request: $requestPaths", requestPaths.none {
+                "integration-identifiers" in it || "/attribution" in it
+            })
+            assertEquals(1, patchedBodies.size)
+            val patched = patchedBodies.single()
+            assertTrue(patched.contains("\"tier\":\"gold\""))
+            assertFalse(patched.contains("fcmToken"))
+            assertFalse(patched.contains("tcString"))
+            assertFalse(patched.contains("limitAdTracking"))
+            assertFalse(patched.contains("appsflyerId"))
+            assertFalse(patched.contains("integration.custom"))
+            assertFalse(patched.contains("gaid"))
+            assertEquals(listOf("old_custom"), deletedKeys.toList())
+            assertTrue(AppActorAtomicJsonReceiptQueueStore(context, storageDir).snapshot().isEmpty())
+            assertFalse(identityPrefs.contains("appactor_billing_install_referrer"))
+            assertEquals("install_keep_headless", identityPrefs.getString("appactor_billing_install_id", null))
+            assertFalse(queuePrefs.contains("delivered_attribution_users"))
+            assertFalse(queuePrefs.contains("advertising_users"))
+            assertFalse(queuePrefs.contains("pending_ad_revocations"))
+            assertFalse(queuePrefs.contains("attribution_snapshot:user_android_123"))
+        }
+    }
+
+    @Test
+    fun `configure purges legacy queue and referrer state before any network flush while flushing normal custom attributes`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        val apiKey = "pk_test_configure_legacy"
+        val scope = AppActorCacheResource.apiKeyScopeHash(apiKey)
+        val storageDir = com.appactor.android.storage.AppActorProjectStorage.open(context, apiKey)
+        val identityPrefs = context.appActorPreferences("appactor_identity", storageDir)
+        identityPrefs.edit()
+            .putString("appactor_billing_app_user_id", "user_upgrade")
+            .putString("appactor_billing_install_id", "install_keep_configure")
+            .putString("appactor_billing_install_referrer", "utm_source=legacy_ref")
+            .apply()
+        val queuePrefs = context.appActorPreferences("appactor_attribute_queue_$scope", storageDir)
+        queuePrefs.edit()
+            .putString(
+                "pending:user_upgrade",
+                """
+                {
+                  "attributes": {
+                    "favorite_plan": "annual",
+                    "${'$'}fcmToken": "drop_fcm",
+                    "${'$'}adPersonalization": true,
+                    "${'$'}appsflyerId": "drop_af"
+                  },
+                  "unsetAttributes": ["${'$'}tcString", "legacy_custom_unset"],
+                  "integrationIdentifiers": {"adjust_adid": "drop_adj"},
+                  "unsetIntegrationIdentifiers": ["gps_adid"],
+                  "attribution": {"provider": "custom", "campaign": "drop_camp"}
+                }
+                """.trimIndent(),
+            )
+            .putString("delivered_attribution_users", """["user_upgrade"]""")
+            .putString("advertising_users", """["user_upgrade"]""")
+            .putStringSet("pending_ad_revocations", setOf("user_upgrade"))
+            .putString("attribution_snapshot:user_upgrade", """{"provider":"custom"}""")
+            .apply()
+
+        val requestPaths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val patchedBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val deletedKeys = java.util.concurrent.CopyOnWriteArrayList<String>()
+        TestBackendServer { request ->
+            val path = request.path.orEmpty()
+            requestPaths += "${request.method} $path"
+            when {
+                request.method == "PATCH" && path.endsWith("/v1/payment/users/user_upgrade/attributes") -> {
+                    patchedBodies += request.body.readUtf8()
+                    MockResponse().setResponseCode(204)
+                }
+                request.method == "DELETE" && path.contains("/v1/payment/users/user_upgrade/attributes/") -> {
+                    deletedKeys += path.substringAfterLast("/attributes/")
+                    MockResponse().setResponseCode(204)
+                }
+                path.startsWith("/v1/customers/user_upgrade") -> jsonResponse(customerEnvelope("req_cust", "user_upgrade"))
+                path.startsWith("/v1/payment/offerings") -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                else -> MockResponse().setResponseCode(204)
+            }
+        }.use { backend ->
+            AppActor.configure(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = apiKey,
+                    appUserId = "user_upgrade",
+                    baseUrl = backend.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                ),
+            )
+            AppActor.awaitBootstrapForTests()
+            assertTrue("Unexpected legacy route call: $requestPaths", requestPaths.none {
+                "integration-identifiers" in it || "/attribution" in it
+            })
+            assertTrue("Expected normal attribute flush: $patchedBodies", patchedBodies.any {
+                it.contains("\"favorite_plan\":\"annual\"")
+            })
+            assertTrue(patchedBodies.none {
+                it.contains("fcmToken") || it.contains("adPersonalization") || it.contains("appsflyerId")
+            })
+            assertEquals(listOf("legacy_custom_unset"), deletedKeys.toList())
+            assertFalse(identityPrefs.contains("appactor_billing_install_referrer"))
+            assertEquals("install_keep_configure", identityPrefs.getString("appactor_billing_install_id", null))
+            assertFalse(queuePrefs.contains("delivered_attribution_users"))
+            assertFalse(queuePrefs.contains("advertising_users"))
+            assertFalse(queuePrefs.contains("pending_ad_revocations"))
+            assertFalse(queuePrefs.contains("attribution_snapshot:user_upgrade"))
+        }
+    }
+
+    @Test
+    fun `early-return headless drain followed by normal configure purges legacy queue, referrer, and corrupt files before any network call`() = runBlocking {
+        assertEquals("4.0.0", AppActor.sdkVersion)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+
+        // Test all three early-return headless paths:
+        // 1) no saved retry config, 2) saved retry config with empty receipt queue, 3) pending receipt with missing identity.
+        for (scenario in listOf("no_retry_config", "empty_receipt_queue", "missing_identity")) {
+            resetApiTestState()
+            AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+            val apiKey = "pk_test_early_$scenario"
+            val scope = AppActorCacheResource.apiKeyScopeHash(apiKey)
+            val storageDir = com.appactor.android.storage.AppActorProjectStorage.open(context, apiKey)
+            val prefsDir = File(storageDir, "preferences").apply { mkdirs() }
+
+            val identityPrefs = context.appActorPreferences("appactor_identity", storageDir)
+            identityPrefs.edit().apply {
+                if (scenario != "missing_identity") {
+                    putString("appactor_billing_app_user_id", "user_$scenario")
+                } else {
+                    remove("appactor_billing_app_user_id")
+                }
+                putString("appactor_billing_install_id", "install_$scenario")
+                putString("appactor_billing_install_referrer", "sha256:legacy_$scenario")
+            }.apply()
+            val identityCorrupt = File(prefsDir, "appactor_identity.json.corrupt")
+                .apply { writeText("""{"appactor_billing_install_referrer":"bad"""") }
+
+            val queuePrefs = context.appActorPreferences("appactor_attribute_queue_$scope", storageDir)
+            queuePrefs.edit()
+                .putString(
+                    "pending:user_$scenario",
+                    """{"attributes":{"plan":"pro","${'$'}fcmToken":"drop_fcm"},"integrationIdentifiers":{"gclid":"drop_click"},"attribution":{"provider":"adjust"}}""",
+                )
+                .putString("advertising_users", """["user_$scenario"]""")
+                .putStringSet("pending_ad_revocations", setOf("user_$scenario"))
+                .putString("attribution_snapshot:user_$scenario", """{"provider":"custom"}""")
+                .apply()
+            val queueCorrupt = File(prefsDir, "appactor_attribute_queue_$scope.json.corrupt")
+                .apply { writeText("""{"integrationIdentifiers":{"gaid":"corrupt"""") }
+
+            val requestPaths = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val patchedBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+            TestBackendServer { request ->
+                val path = request.path.orEmpty()
+                requestPaths += "${request.method} $path"
+                when {
+                    request.method == "PATCH" && path.endsWith("/attributes") -> {
+                        patchedBodies += request.body.readUtf8()
+                        MockResponse().setResponseCode(204)
+                    }
+                    path.startsWith("/v1/customers/") -> jsonResponse(customerEnvelope("req_$scenario", "user_$scenario"))
+                    path.startsWith("/v1/payment/offerings") -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                    path.endsWith("/receipts/google") -> jsonResponse(googleReceiptEnvelope("req_rcpt_$scenario", "user_$scenario"))
+                    else -> MockResponse().setResponseCode(204)
+                }
+            }.use { backend ->
+                val config = AppActorConfiguration(
+                    context = context,
+                    apiKey = apiKey,
+                    appUserId = "user_$scenario",
+                    baseUrl = backend.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                )
+                if (scenario != "no_retry_config") {
+                    AppActorRetryConfiguration.save(config)
+                } else {
+                    AppActorRetryConfiguration.clear(context)
+                }
+                if (scenario == "missing_identity") {
+                    AppActorAtomicJsonReceiptQueueStore(context, storageDir).upsert(queueItem())
+                }
+
+                val drainResult = AppActor.drainAfterProcessDeath(context)
+                assertEquals(scenario, scenario == "missing_identity", drainResult)
+                assertTrue("$scenario headless early-return made unexpected network calls: $requestPaths", requestPaths.isEmpty())
+
+                if (scenario != "no_retry_config") {
+                    // When retry config existed, headless wake already purged legacy & corrupt state before returning.
+                    assertFalse("$scenario identity corrupt", identityCorrupt.exists())
+                    assertFalse("$scenario queue corrupt", queueCorrupt.exists())
+                    assertFalse("$scenario referrer", identityPrefs.contains("appactor_billing_install_referrer"))
+                    assertFalse("$scenario advertising_users", queuePrefs.contains("advertising_users"))
+                    assertFalse("$scenario pending_ad_revocations", queuePrefs.contains("pending_ad_revocations"))
+                }
+
+                // Subsequent normal configure() purges any remaining legacy/corrupt state before any network call.
+                AppActor.configure(config)
+                AppActor.awaitBootstrapForTests()
+
+                assertTrue("$scenario unexpected legacy route: $requestPaths", requestPaths.none {
+                    "integration-identifiers" in it || "/attribution" in it
+                })
+                assertTrue("$scenario expected normal attribute flush: $patchedBodies", patchedBodies.any {
+                    it.contains("\"plan\":\"pro\"")
+                })
+                assertTrue("$scenario leaked removed key: $patchedBodies", patchedBodies.none {
+                    it.contains("fcmToken") || it.contains("gclid")
+                })
+                assertFalse("$scenario identity corrupt after configure", identityCorrupt.exists())
+                assertFalse("$scenario queue corrupt after configure", queueCorrupt.exists())
+                assertFalse("$scenario referrer after configure", identityPrefs.contains("appactor_billing_install_referrer"))
+                assertEquals("install_$scenario", identityPrefs.getString("appactor_billing_install_id", null))
+                assertFalse("$scenario advertising_users after configure", queuePrefs.contains("advertising_users"))
+                assertFalse("$scenario pending_ad_revocations after configure", queuePrefs.contains("pending_ad_revocations"))
+                assertFalse("$scenario attribution_snapshot after configure", queuePrefs.contains("attribution_snapshot:user_$scenario"))
+            }
+        }
+    }
+
+    private data class SeededReadOnlyUpgradeFixture(
+        val apiKey: String,
+        val userId: String,
+        val installId: String,
+        val storageDir: File,
+        val prefsDir: File,
+        val identityFile: File,
+        val identityCorrupt: File,
+        val identityNew: File,
+        val queueFile: File,
+        val queueCorrupt: File,
+        val queueNew: File,
+    )
+
+    private fun seedReadOnlyUpgradeFixture(
+        context: Context,
+        apiKey: String,
+        userId: String = "user_android_123",
+        installId: String,
+    ): SeededReadOnlyUpgradeFixture {
+        val scope = AppActorCacheResource.apiKeyScopeHash(apiKey)
+        val storageDir = com.appactor.android.storage.AppActorProjectStorage.open(context, apiKey)
+        val prefsDir = File(storageDir, "preferences").apply { mkdirs() }
+
+        val identityFile = File(prefsDir, "appactor_identity.json")
+        context.appActorPreferences("appactor_identity", storageDir).edit()
+            .putString("appactor_billing_app_user_id", userId)
+            .putString("appactor_billing_install_id", installId)
+            .putString("appactor_billing_install_referrer", "sha256:legacy_readonly_ref")
+            .apply()
+        val identityCorrupt = File(prefsDir, "appactor_identity.json.corrupt")
+            .apply { writeText("""{"appactor_billing_install_referrer":"bad_corrupt"""") }
+        val identityNew = File(prefsDir, "appactor_identity.json.new")
+            .apply { writeText("""{"appactor_billing_install_referrer":"bad_new"""") }
+
+        val queueName = "appactor_attribute_queue_$scope"
+        val queueFile = File(prefsDir, "$queueName.json")
+        context.appActorPreferences(queueName, storageDir).edit()
+            .putString(
+                "pending:$userId",
+                """{"attributes":{"${'$'}idfa":"bad-idfa","color":"blue"},"integrationIdentifiers":{"gclid":"bad-gclid"},"attribution":{"provider":"adjust","campaign":"spring"}}""",
+            )
+            .putString(
+                "pending:retired_only_user",
+                """{"attributes":{"${'$'}appsflyerId":"af-only"},"integrationIdentifiers":{"fbp":"fb.1"}}""",
+            )
+            .putString("advertising_users", """["$userId"]""")
+            .putStringSet("pending_ad_revocations", setOf(userId))
+            .putString("attribution_snapshot:$userId", """{"provider":"adjust"}""")
+            .apply()
+        val queueCorrupt = File(prefsDir, "$queueName.json.corrupt")
+            .apply { writeText("""{"integrationIdentifiers":{"gaid":"bad_corrupt"""") }
+        val queueNew = File(prefsDir, "$queueName.json.new")
+            .apply { writeText("""{"integrationIdentifiers":{"gaid":"bad_new"""") }
+
+        val customerCacheStore = com.appactor.android.cache.AppActorCustomerCacheStore(
+            com.appactor.android.cache.AppActorETagManager(
+                diskStore = AppActorCacheDiskStore(context, File(storageDir, "http-cache")),
+                responseVerificationEnabled = false,
+            ),
+        )
+        customerCacheStore.save(
+            appUserId = userId,
+            payload = """
+                {
+                  "requestId": "req_cached_premium",
+                  "appUserId": "$userId",
+                  "customer": {
+                    "entitlements": {
+                      "premium": {
+                        "isActive": true,
+                        "productId": "com.appactor.pro.monthly",
+                        "expiresAt": "2099-01-01T00:00:00Z"
+                      }
+                    },
+                    "subscriptions": {},
+                    "nonSubscriptions": {}
+                  }
+                }
+            """.trimIndent(),
+            eTag = "\"etag_cached_premium\"",
+            verified = true,
+        )
+
+        val receiptQueue = AppActorAtomicJsonReceiptQueueStore(context, storageDir)
+        receiptQueue.upsert(queueItem())
+
+        return SeededReadOnlyUpgradeFixture(
+            apiKey = apiKey,
+            userId = userId,
+            installId = installId,
+            storageDir = storageDir,
+            prefsDir = prefsDir,
+            identityFile = identityFile,
+            identityCorrupt = identityCorrupt,
+            identityNew = identityNew,
+            queueFile = queueFile,
+            queueCorrupt = queueCorrupt,
+            queueNew = queueNew,
+        )
+    }
+
+    private fun premiumGoogleReceiptResponse(requestId: String): String = """
+        {
+          "status": "ok",
+          "requestId": "$requestId",
+          "customer": {
+            "entitlements": {
+              "premium": {
+                "isActive": true,
+                "productId": "com.appactor.pro.monthly",
+                "expiresAt": "2099-01-01T00:00:00Z"
+              }
+            },
+            "subscriptions": {},
+            "nonSubscriptions": {}
+          },
+          "acknowledgePurchase": true,
+          "consumePurchase": false
+        }
+    """.trimIndent()
+
+    private fun assertNoRetiredRequestsOrKeys(
+        phase: String,
+        requestPaths: List<String>,
+        patchedBodies: List<String>,
+    ) {
+        assertTrue("Unexpected legacy route during $phase: $requestPaths", requestPaths.none {
+            "integration-identifiers" in it || "/attribution" in it
+        })
+        assertTrue("Leaked retired key during $phase: $patchedBodies", patchedBodies.none {
+            it.contains("idfa") || it.contains("gclid") || it.contains("adjust") ||
+                it.contains("appsflyer") || it.contains("integrationIdentifiers") || it.contains("attribution")
+        })
+    }
+
+    @Test
+    fun `read-only preferences directory preserves offline premium, headless drain, and sanitized queued attribute on disk when PATCH fails transiently`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        val fixture = seedReadOnlyUpgradeFixture(
+            context = context,
+            apiKey = "pk_test_readonly_persisted",
+            installId = "install_readonly_persisted",
+        )
+
+        val requestPaths = CopyOnWriteArrayList<String>()
+        val patchedBodies = CopyOnWriteArrayList<String>()
+        val postedReceipts = CopyOnWriteArrayList<String>()
+
+        TestBackendServer { request ->
+            val path = request.path.orEmpty()
+            requestPaths += "${request.method} $path"
+            when {
+                // Return temporary 503 for attribute PATCH so normal color=blue stays deterministically queued.
+                request.method == "PATCH" && path.endsWith("/attributes") -> {
+                    patchedBodies += request.body.readUtf8()
+                    MockResponse().setResponseCode(503)
+                }
+                path.endsWith("/receipts/google") -> {
+                    postedReceipts += request.body.readUtf8()
+                    jsonResponse(premiumGoogleReceiptResponse("req_rcpt_ro_persisted"))
+                }
+                path.startsWith("/v1/payment/offerings") -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                else -> MockResponse().setResponseCode(503)
+            }
+        }.use { backend ->
+            val config = AppActorConfiguration(
+                context = context,
+                apiKey = fixture.apiKey,
+                appUserId = fixture.userId,
+                baseUrl = backend.baseUrl,
+                options = testOptionsForLocalBackend(),
+            )
+            AppActorRetryConfiguration.save(config)
+
+            assertTrue("Test requires setting preferences dir read-only", fixture.prefsDir.setWritable(false))
+            try {
+                // 1) Headless receipt drain succeeds and reaches receipt_queue.json despite read-only preferences/.
+                val headlessPending = AppActor.drainAfterProcessDeath(context)
+                assertFalse("Expected headless receipt drain to finish queued receipt cleanly", headlessPending)
+                assertEquals(1, postedReceipts.size)
+                assertTrue(
+                    "Receipt queue should be drained after post",
+                    AppActorAtomicJsonReceiptQueueStore(context, fixture.storageDir).snapshot().isEmpty(),
+                )
+                assertTrue("Expected sanitized attribute attempt before receipt: $patchedBodies", patchedBodies.any {
+                    it.contains("\"color\":\"blue\"")
+                })
+                assertNoRetiredRequestsOrKeys("headless drain (503)", requestPaths, patchedBodies)
+
+                // 2) AppActor.configure() succeeds, offline premium entitlement is immediately readable,
+                //    and startup attempts only normal attributes (zero retired keys).
+                patchedBodies.clear()
+                AppActor.configure(config)
+                assertEquals(true, AppActor.shared.customerInfo.entitlements["premium"]?.isActive)
+                AppActor.awaitBootstrapForTests()
+                assertEquals(true, AppActor.shared.customerInfo.entitlements["premium"]?.isActive)
+                assertTrue("Expected sanitized custom attribute attempt during configure: $patchedBodies", patchedBodies.any {
+                    it.contains("\"color\":\"blue\"")
+                })
+                assertNoRetiredRequestsOrKeys("configure (503)", requestPaths, patchedBodies)
+
+                // 3) Real user attribute / account switch write errors are STILL NOT swallowed on read-only preferences/.
+                val attrWriteFailure = runCatching {
+                    AppActor.shared.setAttribute("tier", com.appactor.android.models.AppActorAttributeValue.string("gold"))
+                }.exceptionOrNull()
+                assertTrue("Real attribute write failure must propagate: $attrWriteFailure", attrWriteFailure is com.appactor.android.models.AppActorError.Unknown)
+                assertTrue("Expected IOException cause on attribute write failure: ${attrWriteFailure?.cause}", attrWriteFailure?.cause is java.io.IOException)
+
+                val identityWriteFailure = runCatching {
+                    AppActorSharedPrefsIdentityStore(context, fixture.storageDir).setAppUserId("another_user")
+                }.exceptionOrNull()
+                assertTrue("Real identity write failure must propagate: $identityWriteFailure", identityWriteFailure is com.appactor.android.models.AppActorError.Unknown)
+                assertTrue("Expected IOException cause on identity write failure: ${identityWriteFailure?.cause}", identityWriteFailure?.cause is java.io.IOException)
+            } finally {
+                assertTrue(fixture.prefsDir.setWritable(true))
+            }
+
+            // 4) Once write permission returns, deferred disk purge strips retired keys while color=blue stays queued on disk.
+            val healedIdentity = AppActorSharedPrefsIdentityStore(context, fixture.storageDir)
+            val healedQueue = com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context, fixture.apiKey, fixture.storageDir)
+            assertFalse(healedIdentity.legacyDiskPurgePending)
+            assertFalse(healedQueue.legacyDiskPurgePending)
+            assertEquals(fixture.installId, healedIdentity.installId)
+            assertEquals(fixture.userId, healedIdentity.currentAppUserId)
+            assertFalse(fixture.identityCorrupt.exists())
+            assertFalse(fixture.identityNew.exists())
+            assertFalse(fixture.queueCorrupt.exists())
+            assertFalse(fixture.queueNew.exists())
+
+            val identityDiskText = fixture.identityFile.readText()
+            assertFalse("Referrer should be erased from disk: $identityDiskText", identityDiskText.contains("install_referrer"))
+            assertTrue("Persisted queue file must exist while PATCH fails with 503", fixture.queueFile.exists())
+            val queueDiskText = fixture.queueFile.readText()
+            assertTrue("Normal attribute color=blue should remain queued on disk: $queueDiskText", queueDiskText.contains("color") && queueDiskText.contains("blue"))
+            assertFalse("Retired bytes should be erased from disk: $queueDiskText", queueDiskText.contains("idfa") ||
+                queueDiskText.contains("gclid") || queueDiskText.contains("adjust") ||
+                queueDiskText.contains("appsflyer") || queueDiskText.contains("advertising_users") ||
+                queueDiskText.contains("pending_ad_revocations") || queueDiskText.contains("attribution_snapshot"))
+            assertEquals(listOf(fixture.userId), healedQueue.pendingAppUserIds())
+            assertEquals(
+                mapOf("color" to kotlinx.serialization.json.JsonPrimitive("blue")),
+                healedQueue.load(fixture.userId)?.attributes,
+            )
+            assertNoRetiredRequestsOrKeys("post-recovery (503)", requestPaths, patchedBodies)
+        }
+    }
+
+    @Test
+    fun `read-only preferences directory delivers sanitized queued attribute on 200 OK and empties queue once writable`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+        val fixture = seedReadOnlyUpgradeFixture(
+            context = context,
+            apiKey = "pk_test_readonly_delivered",
+            installId = "install_readonly_delivered",
+        )
+
+        val requestPaths = CopyOnWriteArrayList<String>()
+        val patchedBodies = CopyOnWriteArrayList<String>()
+        val postedReceipts = CopyOnWriteArrayList<String>()
+        val patchCount = java.util.concurrent.atomic.AtomicInteger(0)
+        // Gate the post-bootstrap attribute flush (attempt #3) until preferences/ is writable again
+        // so delivery and queue-file cleanup happen deterministically without racing setWritable(true).
+        val postRecoveryGate = java.util.concurrent.CountDownLatch(1)
+
+        TestBackendServer { request ->
+            val path = request.path.orEmpty()
+            requestPaths += "${request.method} $path"
+            when {
+                request.method == "PATCH" && path.endsWith("/attributes") -> {
+                    val attempt = patchCount.incrementAndGet()
+                    patchedBodies += request.body.readUtf8()
+                    if (attempt >= 3) {
+                        postRecoveryGate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    jsonResponse("""{"requestId":"req_attr_ok_$attempt"}""")
+                }
+                path.endsWith("/receipts/google") -> {
+                    postedReceipts += request.body.readUtf8()
+                    jsonResponse(premiumGoogleReceiptResponse("req_rcpt_ro_delivered"))
+                }
+                path.startsWith("/v1/payment/offerings") -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                else -> MockResponse().setResponseCode(503)
+            }
+        }.use { backend ->
+            val config = AppActorConfiguration(
+                context = context,
+                apiKey = fixture.apiKey,
+                appUserId = fixture.userId,
+                baseUrl = backend.baseUrl,
+                options = testOptionsForLocalBackend(),
+            )
+            AppActorRetryConfiguration.save(config)
+
+            assertTrue("Test requires setting preferences dir read-only", fixture.prefsDir.setWritable(false))
+            try {
+                // 1) Headless drain succeeds, posts receipt, and sends color=blue (attempt #1) with zero retired keys.
+                val headlessPending = AppActor.drainAfterProcessDeath(context)
+                assertFalse("Expected headless receipt drain to finish queued receipt cleanly", headlessPending)
+                assertEquals(1, postedReceipts.size)
+                assertTrue(
+                    "Receipt queue should be drained after post",
+                    AppActorAtomicJsonReceiptQueueStore(context, fixture.storageDir).snapshot().isEmpty(),
+                )
+                assertEquals(1, patchCount.get())
+                assertTrue("Expected sanitized attribute delivery before receipt: $patchedBodies", patchedBodies.any {
+                    it.contains("\"color\":\"blue\"")
+                })
+                assertNoRetiredRequestsOrKeys("headless drain (200)", requestPaths, patchedBodies)
+
+                // 2) AppActor.configure() succeeds, offline premium entitlement is immediately readable,
+                //    and startup delivers color=blue (attempt #2) with zero retired keys.
+                AppActor.configure(config)
+                assertEquals(true, AppActor.shared.customerInfo.entitlements["premium"]?.isActive)
+                AppActor.awaitBootstrapForTests()
+                assertEquals(true, AppActor.shared.customerInfo.entitlements["premium"]?.isActive)
+                assertTrue("Expected at least 2 PATCH deliveries after configure bootstrap", patchCount.get() >= 2)
+                assertNoRetiredRequestsOrKeys("configure (200)", requestPaths, patchedBodies)
+
+                // 3) Real user attribute / account switch write errors are STILL NOT swallowed on read-only preferences/.
+                val attrWriteFailure = runCatching {
+                    AppActor.shared.setAttribute("tier", com.appactor.android.models.AppActorAttributeValue.string("gold"))
+                }.exceptionOrNull()
+                assertTrue("Real attribute write failure must propagate: $attrWriteFailure", attrWriteFailure is com.appactor.android.models.AppActorError.Unknown)
+                assertTrue("Expected IOException cause on attribute write failure: ${attrWriteFailure?.cause}", attrWriteFailure?.cause is java.io.IOException)
+
+                val identityWriteFailure = runCatching {
+                    AppActorSharedPrefsIdentityStore(context, fixture.storageDir).setAppUserId("another_user")
+                }.exceptionOrNull()
+                assertTrue("Real identity write failure must propagate: $identityWriteFailure", identityWriteFailure is com.appactor.android.models.AppActorError.Unknown)
+                assertTrue("Expected IOException cause on identity write failure: ${identityWriteFailure?.cause}", identityWriteFailure?.cause is java.io.IOException)
+            } finally {
+                assertTrue(fixture.prefsDir.setWritable(true))
+                postRecoveryGate.countDown()
+            }
+
+            // 4) Await deterministic completion of post-recovery 200 OK delivery and full queue drain.
+            withTimeout(5_000L) {
+                while (
+                    patchCount.get() < 3 ||
+                    fixture.queueFile.exists() ||
+                    fixture.queueCorrupt.exists() ||
+                    fixture.queueNew.exists()
+                ) {
+                    kotlinx.coroutines.delay(25)
+                }
+            }
+
+            val healedIdentity = AppActorSharedPrefsIdentityStore(context, fixture.storageDir)
+            val healedQueue = com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context, fixture.apiKey, fixture.storageDir)
+            assertFalse(healedIdentity.legacyDiskPurgePending)
+            assertFalse(healedQueue.legacyDiskPurgePending)
+            assertEquals(fixture.installId, healedIdentity.installId)
+            assertEquals(fixture.userId, healedIdentity.currentAppUserId)
+            assertFalse(fixture.identityCorrupt.exists())
+            assertFalse(fixture.identityNew.exists())
+            assertFalse("Referrer should be erased from disk", fixture.identityFile.readText().contains("install_referrer"))
+
+            assertFalse("Delivered queue file should be cleaned up", fixture.queueFile.exists())
+            assertFalse(fixture.queueCorrupt.exists())
+            assertFalse(fixture.queueNew.exists())
+            assertTrue("Pending user queue should be empty after 200 OK delivery", healedQueue.pendingAppUserIds().isEmpty())
+            assertNull(healedQueue.load(fixture.userId))
+            assertTrue("Expected color=blue delivered on wire across attempts: $patchedBodies", patchedBodies.count {
+                it.contains("\"color\":\"blue\"")
+            } >= 3)
+            assertNoRetiredRequestsOrKeys("post-recovery delivery (200)", requestPaths, patchedBodies)
         }
     }
 

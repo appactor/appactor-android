@@ -21,7 +21,6 @@ internal interface AppActorIdentityStore {
     val currentAppUserId: String?
     val installId: String
     val lastRequestId: String?
-    val installReferrer: String?
 
     /**
      * The anonymous user the last logIn from an anonymous user folded into the user it logged in
@@ -40,7 +39,6 @@ internal interface AppActorIdentityStore {
     /** Sets [appUserId] only while [expected] is still current, atomically with the other identity writes. */
     fun replaceAppUserId(expected: String, appUserId: String)
     fun setLastRequestId(requestId: String?)
-    fun setInstallReferrer(referrer: String?)
     fun clearIdentity()
 }
 
@@ -48,7 +46,98 @@ internal class AppActorSharedPrefsIdentityStore(
     context: Context,
     directory: File = AppActorProjectStorage.root(context),
 ) : AppActorIdentityStore {
-    private val preferences = context.appActorPreferences(PREFS_NAME, directory)
+    private val appContext: Context = context.applicationContext
+    private val storageDirectory: File = directory
+    private val preferences = context.appActorPreferences(
+        name = PREFS_NAME,
+        directory = directory,
+        shouldMigrateKey = { it != KEY_LEGACY_INSTALL_REFERRER },
+        quarantineCorrupt = false,
+    )
+
+    @Volatile
+    internal var legacyDiskPurgePending: Boolean = false
+        private set
+
+    init {
+        purgeLegacyInstallReferrer(logFailure = true)
+    }
+
+    internal fun retryPendingLegacyPurge(): Boolean {
+        if (!legacyDiskPurgePending && !preferences.contains(KEY_LEGACY_INSTALL_REFERRER)) {
+            return true
+        }
+        return purgeLegacyInstallReferrer(logFailure = false)
+    }
+
+    private fun purgeLegacyInstallReferrer(logFailure: Boolean): Boolean {
+        var purgeComplete = true
+        if (preferences.contains(KEY_LEGACY_INSTALL_REFERRER)) {
+            try {
+                preferences.edit().remove(KEY_LEGACY_INSTALL_REFERRER).apply()
+            } catch (throwable: Throwable) {
+                if (!isLegacyPurgeDiskFailure(throwable)) throw throwable
+                purgeComplete = false
+                if (logFailure) {
+                    AppActorLogger.warn("Deferred legacy install referrer purge due to storage I/O failure.")
+                } else {
+                    AppActorLogger.debug("Legacy install referrer purge still deferred due to storage I/O failure.")
+                }
+            }
+        }
+        // Best-effort purge of legacy referrer state and corrupt/temp identity files across
+        // active + sibling project scopes and legacy SharedPreferences without touching core installId.
+        runCatching {
+            val legacy = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (legacy.contains(KEY_LEGACY_INSTALL_REFERRER)) {
+                legacy.edit().remove(KEY_LEGACY_INSTALL_REFERRER).apply()
+            }
+        }.onFailure { throwable ->
+            if (!isLegacyPurgeDiskFailure(throwable)) throw throwable
+            purgeComplete = false
+        }
+        runCatching {
+            val currentPath = AppActorDevicePreferences.location(storageDirectory, PREFS_NAME).canonicalFile
+            val root = AppActorProjectStorage.root(appContext)
+            val candidateDirs = linkedSetOf<File>().apply {
+                add(storageDirectory)
+                add(root)
+                File(root, "projects").listFiles()
+                    ?.filter { it.isDirectory && PROJECT_SCOPE_REGEX.matches(it.name) }
+                    ?.let(::addAll)
+            }
+            for (dir in candidateDirs) {
+                val file = AppActorDevicePreferences.location(dir, PREFS_NAME)
+                val corruptFile = File(file.parentFile, "$PREFS_NAME.json.corrupt")
+                if (corruptFile.isFile) {
+                    val deleted = runCatching { corruptFile.delete() }.getOrDefault(false)
+                    if (!deleted && corruptFile.exists()) purgeComplete = false
+                }
+                val newTempFile = File(file.parentFile, "$PREFS_NAME.json.new")
+                if (newTempFile.isFile) {
+                    val cleaned = runCatching { AppActorDevicePreferences.purgeOrphanedWriteTemp(file) }
+                        .getOrDefault(false)
+                    if (!cleaned && newTempFile.exists()) purgeComplete = false
+                }
+                if (!file.isFile || file.canonicalFile == currentPath) continue
+                runCatching {
+                    val sibling = AppActorDevicePreferences.openExisting(file, quarantineCorrupt = false)
+                        ?: return@runCatching
+                    if (sibling.contains(KEY_LEGACY_INSTALL_REFERRER)) {
+                        sibling.edit().remove(KEY_LEGACY_INSTALL_REFERRER).apply()
+                    }
+                }.onFailure { throwable ->
+                    if (!isLegacyPurgeDiskFailure(throwable)) throw throwable
+                    purgeComplete = false
+                }
+            }
+        }.onFailure { throwable ->
+            if (!isLegacyPurgeDiskFailure(throwable)) throw throwable
+            purgeComplete = false
+        }
+        legacyDiskPurgePending = !purgeComplete
+        return purgeComplete
+    }
 
     override val currentAppUserId: String?
         get() = preferences.getString(KEY_APP_USER_ID, null)
@@ -66,9 +155,6 @@ internal class AppActorSharedPrefsIdentityStore(
 
     override val lastRequestId: String?
         get() = preferences.getString(KEY_LAST_REQUEST_ID, null)
-
-    override val installReferrer: String?
-        get() = preferences.getString(KEY_INSTALL_REFERRER, null)
 
     override fun ensureAppUserId(): String {
         val existing = currentAppUserId
@@ -108,6 +194,7 @@ internal class AppActorSharedPrefsIdentityStore(
             .remove(KEY_FOLDED_APP_USER)
             .remove(KEY_LAST_REQUEST_ID)
             .apply()
+        if (legacyDiskPurgePending) purgeLegacyInstallReferrer(logFailure = false)
         generated
     }
 
@@ -116,6 +203,7 @@ internal class AppActorSharedPrefsIdentityStore(
             val editor = preferences.edit().putString(KEY_APP_USER_ID, appUserId?.takeUnless(String::isBlank))
             if (fold != null) editor.putString(KEY_FOLDED_APP_USER, encodeFold(fold))
             editor.apply()
+            if (legacyDiskPurgePending) purgeLegacyInstallReferrer(logFailure = false)
         }
     }
 
@@ -136,27 +224,29 @@ internal class AppActorSharedPrefsIdentityStore(
 
     override fun setFoldedAppUser(fold: AppActorFoldedAppUser?) {
         preferences.edit().putString(KEY_FOLDED_APP_USER, fold?.let(::encodeFold)).apply()
+        if (legacyDiskPurgePending) purgeLegacyInstallReferrer(logFailure = false)
     }
 
     override fun setLastRequestId(requestId: String?) {
         // Diagnostic metadata must not turn a successful customer operation into a failure.
         try {
             preferences.edit().putString(KEY_LAST_REQUEST_ID, requestId?.takeUnless(String::isBlank)).apply()
+            if (legacyDiskPurgePending) purgeLegacyInstallReferrer(logFailure = false)
         } catch (_: AppActorError.Unknown) {
             // The device store already logged the failed write.
         }
     }
 
-    override fun setInstallReferrer(referrer: String?) {
-        preferences.edit().apply {
-            if (referrer.isNullOrBlank()) remove(KEY_INSTALL_REFERRER) else putString(KEY_INSTALL_REFERRER, referrer)
-        }.apply()
-    }
-
     override fun clearLegacyIdentityState() {
-        preferences.edit()
-            .remove(KEY_LEGACY_SERVER_USER_ID)
-            .apply()
+        if (preferences.contains(KEY_LEGACY_SERVER_USER_ID)) {
+            preferences.edit()
+                .remove(KEY_LEGACY_SERVER_USER_ID)
+                .remove(KEY_LEGACY_INSTALL_REFERRER)
+                .apply()
+            if (legacyDiskPurgePending) purgeLegacyInstallReferrer(logFailure = false)
+        } else if (preferences.contains(KEY_LEGACY_INSTALL_REFERRER) || legacyDiskPurgePending) {
+            purgeLegacyInstallReferrer(logFailure = false)
+        }
     }
 
     override fun clearIdentity() {
@@ -166,7 +256,9 @@ internal class AppActorSharedPrefsIdentityStore(
                 .remove(KEY_LEGACY_SERVER_USER_ID)
                 .remove(KEY_LAST_REQUEST_ID)
                 .remove(KEY_FOLDED_APP_USER)
+                .remove(KEY_LEGACY_INSTALL_REFERRER)
                 .apply()
+            if (legacyDiskPurgePending) purgeLegacyInstallReferrer(logFailure = false)
         }
     }
 
@@ -178,8 +270,9 @@ internal class AppActorSharedPrefsIdentityStore(
         const val KEY_LEGACY_SERVER_USER_ID = "appactor_billing_server_user_id"
         const val KEY_INSTALL_ID = "appactor_billing_install_id"
         const val KEY_LAST_REQUEST_ID = "appactor_billing_last_request_id"
-        const val KEY_INSTALL_REFERRER = "appactor_billing_install_referrer"
+        const val KEY_LEGACY_INSTALL_REFERRER = "appactor_billing_install_referrer"
         const val KEY_FOLDED_APP_USER = "appactor_billing_folded_app_user"
+        val PROJECT_SCOPE_REGEX = Regex("^[0-9a-f]{16}$")
     }
 }
 

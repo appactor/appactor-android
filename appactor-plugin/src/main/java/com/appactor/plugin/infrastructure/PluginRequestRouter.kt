@@ -31,7 +31,6 @@ internal object PluginRequestRouter {
             GetCachedRemoteConfigsRequest,
             GetCachedCustomerInfoRequest,
             GetRemoteConfigRequest,
-            EnableInstallReferrerRequest,
             SetFallbackOfferingsRequest,
             CanMakePurchasesRequest,
             GetStorefrontRequest,
@@ -42,13 +41,6 @@ internal object PluginRequestRouter {
             SetEmailRequest,
             SetDisplayNameRequest,
             SetPhoneNumberRequest,
-            SetPushTokenRequest,
-            SetAdConsentRequest,
-            CollectIabTcfConsentRequest,
-            CollectAttributionFromUrlRequest,
-            CollectDeviceIdentifiersRequest,
-            SetIntegrationIdentifierRequest,
-            UpdateAttributionRequest,
         )
         defaults.forEach { registry[it.method] = it }
     }
