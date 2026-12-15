@@ -431,6 +431,7 @@ internal class AppActorRestoreSyncCoordinator(
             val syncMetadata = CurrentPurchasesSyncMetadata.foregroundSync()
             var syncAppUserId = initialAppUserId
             var allChunksSucceeded = true
+            var deferredByBatch = false
             val chunks = if (purchasesToSync.isEmpty()) {
                 listOf(emptyList())
             } else {
@@ -466,6 +467,7 @@ internal class AppActorRestoreSyncCoordinator(
                     if (body.results.any { it.status == "retryable_error" }) {
                         // Backend skips absent-token reconciliation on retryable Loop-1 errors, so
                         // preserve playSnapshotStore until a clean snapshot confirms vanished subs.
+                        deferredByBatch = true
                         allChunksSucceeded = false
                     }
                     val resolvedAppUserId = adoptResolvedAppUserId(
@@ -497,6 +499,11 @@ internal class AppActorRestoreSyncCoordinator(
             if (allChunksSucceeded && snapshotStore != null) {
                 val syncedPurchases = individuallyProcessed + batchEligible
                 snapshotStore.saveSnapshot(syncAppUserId, syncedPurchases)
+                lastLifecycleSyncUserId = syncAppUserId
+                lastLifecycleSyncAtMillis = dateProviderMillis()
+            } else if (deferredByBatch) {
+                // Retain the old snapshot but debounce foreground events while the
+                // receipt retry wake handles the failed items, including after a merge.
                 lastLifecycleSyncUserId = syncAppUserId
                 lastLifecycleSyncAtMillis = dateProviderMillis()
             } else if (!allChunksSucceeded) {
@@ -621,6 +628,7 @@ internal class AppActorRestoreSyncCoordinator(
                 latestBatchCustomer = enqueueFailedBatchPurchases(
                     activeCandidates,
                     successfulPurchaseKeys,
+                    body.results,
                     productEntitlements,
                     resolvedAppUserId,
                     SOURCE_INTENT_RESTORE,
@@ -796,7 +804,7 @@ internal class AppActorRestoreSyncCoordinator(
             productEntitlements = entitlements,
         )
         // Individual successes can supersede the snapshot that came with a partial batch.
-        return enqueueFailedBatchPurchases(chunk, successful, entitlements, userId, source, context) ?: customer
+        return enqueueFailedBatchPurchases(chunk, successful, body.results, entitlements, userId, source, context) ?: customer
     }
 
     private suspend fun finalizeRestoredActivePurchases(
@@ -833,14 +841,31 @@ internal class AppActorRestoreSyncCoordinator(
     private suspend fun enqueueFailedBatchPurchases(
         candidates: List<AppActorStorePurchase>,
         successfulKeys: Set<String>,
+        results: List<AppActorGoogleBatchResultDTO>,
         productEntitlements: Map<String, List<String>>,
         appUserId: String,
         sourceIntent: String,
         clientPurchaseContext: AppActorClientPurchaseContext,
     ): AppActorCustomerInfo? {
         var latest: AppActorCustomerInfo? = null
+        val retryableKeys = results.asSequence()
+            .filter { it.status == "retryable_error" }
+            .map(::batchPurchaseKey)
+            .toSet()
         candidates.filter { !successfulKeys.contains(batchPurchaseKey(it)) }
             .forEach {
+                if (batchPurchaseKey(it) in retryableKeys) {
+                    val item = makeQueueItem(it, appUserId, sourceIntent).copy(
+                        clientPurchaseAttemptStartedAt = clientPurchaseContext.clientPurchaseAttemptStartedAt,
+                        clientObservedAt = clientPurchaseContext.clientObservedAt,
+                        clientDeliverySource = clientPurchaseContext.clientDeliverySource.wireValue,
+                        clientPurchaseAttemptId = clientPurchaseContext.clientPurchaseAttemptId,
+                        sdkOriginated = clientPurchaseContext.sdkOriginated,
+                        sdkVersion = clientPurchaseContext.sdkVersion,
+                    )
+                    receiptQueueDrainer.deferBatchRetry(queueItemForIncomingPurchase(item))
+                    return@forEach
+                }
                 enqueueAndProcess(
                     it,
                     productEntitlements,

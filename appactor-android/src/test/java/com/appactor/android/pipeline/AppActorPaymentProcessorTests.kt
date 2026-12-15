@@ -147,6 +147,66 @@ class AppActorPaymentProcessorTests {
     }
 
     @Test
+    fun `HTTP 200 with twenty retryable results schedules retries without a receipt burst`() = runBlocking {
+        checkBatchRetries(List(20) { "retryable_error" })
+    }
+
+    @Test
+    fun `mixed batch finalizes successes and only delays retryable results`() = runBlocking {
+        checkBatchRetries(listOf("synced", "retryable_error", "permanent_error", "conflict"))
+    }
+
+    private suspend fun checkBatchRetries(statuses: List<String>) {
+        val purchases = statuses.indices.map { i ->
+            planlessMonthlyPurchase().copy(purchaseToken = UUID.randomUUID().toString(), orderId = "GPA.batch.$i")
+        }
+        val response = fixtureRestoreResponse("fixtures/backend/google_restore_sample.json").copy(
+            restoredCount = statuses.count { it == "synced" },
+            results = purchases.mapIndexed { i, purchase ->
+                AppActorGoogleBatchResultDTO(
+                    purchaseToken = purchase.purchaseToken,
+                    productId = purchase.productId,
+                    basePlanId = purchase.basePlanId,
+                    offerId = purchase.offerId,
+                    status = statuses[i],
+                )
+            },
+        )
+        val deferred = purchases.filterIndexed { i, _ -> statuses[i] == "retryable_error" }
+        val immediate = purchases.filterIndexed { i, _ -> statuses[i] in setOf("permanent_error", "conflict") }
+        for (restore in listOf(false, true)) {
+            var now = 1_710_000_000_000L
+            val events = mutableListOf<AppActorReceiptPipelineEvent>()
+            val dependencies = createDependencies(
+                receiptResponse = AppActorBackendHttpResponse(fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json"), 200),
+                activePurchases = purchases,
+                restoreResponse = AppActorBackendHttpResponse(response, 200),
+                pipelineEvents = events,
+                dateProviderMillis = { now },
+            )
+            try {
+                if (restore) dependencies.processor.restorePurchases() else dependencies.processor.syncCurrentPurchases()
+                dependencies.processor.drainAll()
+                assertEquals(1, dependencies.syncRequests.size + dependencies.restoreRequests.size)
+                assertEquals(immediate.map { it.purchaseToken }, dependencies.postedReceipts.map { it.purchaseToken })
+                val queued = dependencies.queueStore.snapshot()
+                assertEquals(deferred.map { it.purchaseToken }.toSet(), queued.map { it.purchaseToken }.toSet())
+                assertTrue(queued.all { it.retryCount == 1 && it.nextRetryAtMillis in (now + 1500)..(now + 2500) })
+                assertEquals(deferred.size, events.count { it is AppActorReceiptPipelineEvent.RetryScheduled })
+                assertTrue(deferred.none { it.purchaseToken in dependencies.acknowledgedTokens })
+                assertTrue(purchases.filterIndexed { i, _ -> statuses[i] == "synced" }
+                    .all { it.purchaseToken in dependencies.acknowledgedTokens })
+                now += 3000L
+                dependencies.processor.drainAll()
+                assertTrue(dependencies.queueStore.snapshot().isEmpty())
+                assertEquals(immediate.size + deferred.size, dependencies.postedReceipts.size)
+            } finally {
+                dependencies.processor.shutdown()
+            }
+        }
+    }
+
+    @Test
     fun `purchase success posts receipt acknowledges purchase and clears queue`() = runBlocking {
         val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
         val dependencies = createDependencies(

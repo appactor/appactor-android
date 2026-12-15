@@ -402,12 +402,31 @@ internal class AppActorReceiptQueueDrainer(
         return ProcessingOutcome.AlreadyPosted(authoritative)
     }
 
+    // Called under the same pipeline mutex as the drain. Merge a re-sighting
+    // with the original purchase context without reviving a terminal receipt.
+    suspend fun deferBatchRetry(incoming: AppActorReceiptQueueItem) {
+        val existing = queueStore.get(incoming.key)
+        if (existing != null) {
+            if (existing.phase == AppActorReceiptQueuePhase.DeadLettered ||
+                existing.phase == AppActorReceiptQueuePhase.NeedsFinish
+            ) return
+            queueStore.upsert(incoming)
+        }
+        val item = queueStore.get(incoming.key) ?: incoming
+        scheduleRetryOrDeadLetter(
+            item, null, "retryable_error", null,
+            // The processor schedules one wake after the complete batch leaves the mutex.
+            batchRetry = true,
+        )
+    }
+
     private suspend fun scheduleRetryOrDeadLetter(
         item: AppActorReceiptQueueItem,
         retryAfterSeconds: Double?,
         errorCode: String?,
         errorMessage: String?,
         rateLimited: Boolean = false,
+        batchRetry: Boolean = false,
     ): ProcessingOutcome {
         val now = dateProviderMillis()
         val nextRetryCount = item.retryCount + 1
@@ -416,7 +435,7 @@ internal class AppActorReceiptQueueDrainer(
             nowMillis = now,
             retryCount = nextRetryCount,
             retryAfterSeconds = retryAfterSeconds,
-        )
+        ).coerceAtLeast(if (batchRetry) item.nextRetryAtMillis else now)
         if (rateLimited || errorCode == "RATE_LIMIT" || errorCode == "RATE_LIMIT_EXCEEDED") {
             queueStore.setRateLimitCooldownMillis(nextRetryAt)
         }
@@ -444,7 +463,7 @@ internal class AppActorReceiptQueueDrainer(
                 orderId = updated.orderId,
             )
         )
-        scheduleNextRetryWake()
+        if (!batchRetry) scheduleNextRetryWake()
         return ProcessingOutcome.Queued
     }
 

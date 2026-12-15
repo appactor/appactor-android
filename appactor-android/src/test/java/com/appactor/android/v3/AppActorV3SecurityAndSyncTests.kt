@@ -923,6 +923,7 @@ class AppActorV3SecurityAndSyncTests {
 
     @Test
     fun `syncLifecyclePurchasesAssumingLocked preserves vanished snapshot when postGoogleSync returns retryable_error`() = runBlocking {
+        var now = 1_710_000_000_000L
         val snapshotStore = AppActorPlaySnapshotStore(context)
         val queueStore = AppActorAtomicJsonReceiptQueueStore(context)
         val backendClient = mockk<AppActorBackendClient>(relaxed = true)
@@ -948,7 +949,7 @@ class AppActorV3SecurityAndSyncTests {
             identityStore = identityStore,
             offlineCustomerInfoBuilder = offlineBuilder,
             onPipelineEvent = {},
-            dateProviderMillis = { System.currentTimeMillis() },
+            dateProviderMillis = { now },
             ensureProductEntitlements = { emptyMap() },
             normalizeQueueItemForPosting = { item, _ -> item },
             isPurchasePosted = { false },
@@ -964,7 +965,7 @@ class AppActorV3SecurityAndSyncTests {
             customerManager = customerManager,
             identityStore = identityStore,
             receiptQueueDrainer = receiptDrainer,
-            dateProviderMillis = { System.currentTimeMillis() },
+            dateProviderMillis = { now },
             ensureProductEntitlements = { emptyMap() },
             enqueueAndProcess = { _, _, _, _, _ -> com.appactor.android.pipeline.ProcessingOutcome.Queued },
             normalizePurchaseForPosting = { it },
@@ -1043,6 +1044,13 @@ class AppActorV3SecurityAndSyncTests {
         )
         // Vanished subA must STILL remain in snapshotStore for the next authoritative retry.
         assertTrue(snapshotStore.loadSnapshot("user_retry_sync")?.entries?.containsKey("tok_sub_vanished_a") == true)
+
+        coordinator.syncLifecyclePurchasesAssumingLocked(
+            appUserIdOverride = "user_retry_sync",
+            trigger = AppActorRestoreSyncCoordinator.LifecycleSyncTrigger.Foreground,
+        )
+        coVerify(exactly = 1) { backendClient.postGoogleSync(any()) }
+        now += 60_001L
 
         // Next sync succeeds -> authoritativeSnapshot = true still fires cleanly and removes subA.
         coEvery { backendClient.postGoogleSync(any()) } returns AppActorBackendHttpResponse(
