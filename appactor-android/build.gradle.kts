@@ -59,6 +59,10 @@ android {
     }
     testOptions {
         unitTests.all {
+            // Hosted CI runners can hit Maven Central rate limits fetching Android images.
+            if (System.getenv("GITHUB_ACTIONS") == "true") {
+                it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+            }
             it.jvmArgs("-Xmx1g", "-XX:+UseParallelGC", "-XX:+TieredCompilation", "-XX:TieredStopAtLevel=1")
             it.testLogging {
                 events("passed", "skipped", "failed")
