@@ -15,6 +15,7 @@ import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
+import com.appactor.android.backend.dto.AppActorBackendErrorDTO
 import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentEnvelopeDTO
@@ -1066,6 +1067,79 @@ class AppActorAttributesManagerTests {
     }
 
     @Test
+    fun rotationOrProviderMismatchSkipsOnlyTheStaleId() = runBlocking {
+        val id = "12345678-1234-1234-1234-123456789abc"
+        for (fresh in listOf(
+            AdvertisingInfo("22345678-1234-1234-1234-123456789abc", false),
+            AdvertisingInfo(id, false, AppActorIntegrationIdentifier.FireAdid),
+            AdvertisingInfo(null, false),
+        )) {
+            val backend = FakeAttributesBackendClient()
+            val store = InMemoryAttributeQueueStore()
+            store.advertisingUsers = listOf("previous")
+            val manager = manager(backend, store, advertisingIdProvider = { fresh })
+            manager.setIntegrationIdentifier("u", "gaid", id)
+            assertTrue(backend.integrationRequests.isEmpty())
+            assertTrue(backend.integrationDeleteRequests.isEmpty())
+            assertTrue(backend.patchRequests.isEmpty())
+            assertEquals(listOf("previous"), store.advertisingUsers)
+        }
+    }
+
+    @Test
+    fun manualGaidMatchesIgnoringCase() = runBlocking {
+        val id = "12345678-1234-1234-1234-123456789abc"
+        val backend = FakeAttributesBackendClient()
+        val manager = manager(backend, InMemoryAttributeQueueStore(), advertisingIdProvider = { AdvertisingInfo(id, false) })
+        manager.setIntegrationIdentifier("u", "gaid", id.uppercase())
+        assertEquals(id.uppercase(), backend.integrationRequests.single().second.value)
+        assertTrue(backend.integrationDeleteRequests.isEmpty())
+        assertTrue(backend.patchRequests.isEmpty())
+    }
+
+    @Test
+    fun unsignedRejectionsAndVerifiedConcurrentMergePreserveEachMutationForRetry() = runBlocking {
+        val failures = listOf(400, 409, 413, 422).map { AppActorBackendException.Http(it) } +
+            AppActorBackendException.Http(
+                409, signatureVerified = true,
+                error = AppActorBackendErrorDTO(message = "CONCURRENT identity merge in progress, please retry"),
+            )
+        val mutations = listOf(
+            AppActorQueuedAttributeMutation(attributes = consents),
+            AppActorQueuedAttributeMutation(attributes = mapOf("tier" to JsonPrimitive("gold"))),
+            AppActorQueuedAttributeMutation(attribution = AppActorAttributionRequestDTO(provider = "partner")),
+            AppActorQueuedAttributeMutation(integrationIdentifiers = mapOf("gclid" to "click")),
+        )
+        for (failure in failures) {
+            for (pending in mutations) {
+                val backend = FakeAttributesBackendClient()
+                val store = InMemoryAttributeQueueStore()
+                val manager = manager(backend, store)
+                store.save("u", pending)
+                backend.mutationError = failure
+                assertTrue(!manager.flushPending("u"))
+                assertEquals(pending, store.load("u"))
+                backend.mutationError = null
+                assertTrue(manager.flushPending("u"))
+                assertNull(store.load("u"))
+            }
+        }
+    }
+
+    @Test
+    fun onlyVerifiedNotFoundAcknowledgesAnAttributeDelete() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+        backend.mutationError = AppActorBackendException.Http(404)
+        manager.unsetAttribute("u", "tier")
+        assertEquals(listOf("tier"), store.load("u")?.unsetAttributes)
+        backend.mutationError = AppActorBackendException.Http(404, signatureVerified = true)
+        assertTrue(manager.flushPending("u"))
+        assertNull(store.load("u"))
+    }
+
+    @Test
     fun unsignedNotFoundDoesNotDiscardAdDeletion() = runBlocking {
         val backend = FakeAttributesBackendClient()
         val store = InMemoryAttributeQueueStore()
@@ -1243,8 +1317,13 @@ class AppActorAttributesManagerTests {
                 })
                 manager.setIntegrationIdentifier("u", "gaid", id)
                 assertTrue(id in posts.single())
-                assertEquals(listOf("gps_adid", "fire_adid"), deletes.toList())
-                assertTrue("true" in flags.single())
+                if (status == 429) {
+                    assertEquals(listOf("gps_adid", "fire_adid"), deletes.toList())
+                    assertTrue("true" in flags.single())
+                } else {
+                    assertTrue(deletes.isEmpty())
+                    assertTrue(flags.isEmpty())
+                }
             }
         }
     }
@@ -1277,7 +1356,7 @@ class AppActorAttributesManagerTests {
         backend.beforeDelete = {
             if (started.complete(Unit)) {
                 release.await()
-                throw AppActorBackendException.Http(400)
+                throw AppActorBackendException.Http(400, signatureVerified = true)
             }
         }
         val manager = manager(backend, store, advertisingIdProvider = { AdvertisingInfo(null, true) })
@@ -1374,6 +1453,7 @@ class AppActorAttributesManagerTests {
         var failingUsers: Map<String, Int> = emptyMap(),
         var onAttributionPosted: suspend () -> Unit = {},
     ) : AppActorBackendClient {
+        var mutationError: AppActorBackendException.Http? = null
         var identifierDeleteError: AppActorBackendException.Http? = null
         var beforeDelete: suspend () -> Unit = {}
         var patchAttempts = 0
@@ -1397,9 +1477,9 @@ class AppActorAttributesManagerTests {
             request: AppActorAttributesPatchRequestDTO,
         ): AppActorBackendHttpResponse<Unit> {
             patchAttempts += 1
-            failingUsers[appUserId]?.let { throw AppActorBackendException.Http(statusCode = it) }
+            failingUsers[appUserId]?.let { throw AppActorBackendException.Http(statusCode = it, signatureVerified = true) }
             if (request.attributes.keys.any { it in rejectedAttributeKeys }) {
-                throw AppActorBackendException.Http(statusCode = 409)
+                throw AppActorBackendException.Http(statusCode = 409, signatureVerified = true)
             }
             return mutation { patchRequests += appUserId to request }
         }
@@ -1408,7 +1488,7 @@ class AppActorAttributesManagerTests {
             appUserId: String,
             key: String,
         ): AppActorBackendHttpResponse<Unit> = mutation {
-            deleteAttributeStatus?.let { throw AppActorBackendException.Http(statusCode = it) }
+            deleteAttributeStatus?.let { throw AppActorBackendException.Http(statusCode = it, signatureVerified = true) }
             deleteRequests += appUserId to key
         }
 
@@ -1434,7 +1514,7 @@ class AppActorAttributesManagerTests {
             appUserId: String,
             request: AppActorAttributionRequestDTO,
         ): AppActorBackendHttpResponse<Unit> {
-            attributionFailures.removeFirstOrNull()?.let { throw AppActorBackendException.Http(statusCode = it) }
+            attributionFailures.removeFirstOrNull()?.let { throw AppActorBackendException.Http(statusCode = it, signatureVerified = true) }
             return mutation { attributionRequests += appUserId to request }.also { onAttributionPosted() }
         }
 
@@ -1442,8 +1522,9 @@ class AppActorAttributesManagerTests {
             if (failMutations) {
                 throw AppActorBackendException.Network("offline")
             }
+            mutationError?.let { throw it }
             permanentMutationStatus?.let { status ->
-                throw AppActorBackendException.Http(statusCode = status)
+                throw AppActorBackendException.Http(statusCode = status, signatureVerified = true)
             }
             block()
             return AppActorBackendHttpResponse(body = Unit, statusCode = 204)

@@ -104,7 +104,11 @@ internal sealed class AppActorBackendException(
             error?.code?.let { append(" (").append(it).append(")") }
             error?.message?.let { append(": ").append(it) }
         }
-    )
+    ) {
+        val isConcurrentMerge: Boolean
+            get() = statusCode == 409 &&
+                error?.message?.contains("Concurrent identity merge in progress", ignoreCase = true) == true
+    }
 
     data class CustomerNotFound(
         val appUserId: String,

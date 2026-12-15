@@ -516,11 +516,7 @@ internal class AppActorHttpBackendClient(
                                 !rawResponse.signatureVerified)
                         // The backend asks the SDK to re-drive a login that met a merge in progress,
                         // or an unsigned 4xx / 408 proxy/WAF response may clear on retry.
-                        val isConcurrentMerge = errorEnvelope.isConflict(
-                            rawResponse.statusCode,
-                            "Concurrent identity merge in progress",
-                        )
-                        if ((isConcurrentMerge || isUnsignedTransient4xx) && attempt < totalAttempts - 1) {
+                        if ((httpError.isConcurrentMerge || isUnsignedTransient4xx) && attempt < totalAttempts - 1) {
                             lastError = httpError
                             continue
                         }

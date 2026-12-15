@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.10
+
+- Skip stale advertising IDs after rotation or a provider change and compare IDs case-insensitively. Only an explicit Limit Ad Tracking signal triggers revocation across accounts.
+- Keep consent, attributes, identifiers and attribution queued after unsigned payload rejections or concurrent identity merge conflicts. Require a verified 404 to acknowledge attribute deletion.
+
 ## 3.0.9
 
 - Move SDK preference, identity, receipt, ledger, Play snapshot, pending-purchase, and attribute stores into device-local, API-key-scoped atomic storage (`AppActorProjectStorage` / `AppActorDevicePreferences`) outside Android Auto Backup, with verified legacy migration and cross-project unfinished Play purchase isolation.

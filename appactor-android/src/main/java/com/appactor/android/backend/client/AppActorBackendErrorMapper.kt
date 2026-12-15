@@ -28,7 +28,9 @@ internal fun Throwable.toAppActorError(
             requestId = requestId,
         )
         is AppActorBackendException.Http -> {
-            if (statusCode >= 500 || statusCode == 429) {
+            if (isConcurrentMerge) {
+                AppActorError.Network(message ?: defaultMessage, this)
+            } else if (statusCode >= 500 || statusCode == 429) {
                 AppActorError.Server(
                     description = message ?: defaultMessage,
                     statusCode = statusCode,

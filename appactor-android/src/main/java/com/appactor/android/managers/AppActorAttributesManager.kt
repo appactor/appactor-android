@@ -222,8 +222,8 @@ internal class AppActorAttributesManager(
         val revision = advertisingRevision.incrementAndGet()
         val advertising = readPlayId(advertisingIdProvider)
         if (!isCurrent()) return
-        if (advertising != null) {
-            val limited = advertising.limitAdTracking || advertising.id == null
+        if (advertising != null && (advertising.limitAdTracking || advertising.id != null)) {
+            val limited = advertising.limitAdTracking
             val users = queueAdvertisingPreference(appUserId, limited, revision, isCurrent)
             if (limited) flushRevocations(users)
         }
@@ -294,19 +294,17 @@ internal class AppActorAttributesManager(
         isCurrent: () -> Boolean,
     ) {
         fun current() = isCurrent() && revision == advertisingRevision.get()
-        suspend fun revoked(): Boolean? {
-            val fresh = readPlayId(advertisingIdProvider) ?: return null
-            return fresh.limitAdTracking || fresh.type.wireValue != type || fresh.id != value
-        }
-
         var revokedUsers = emptyList<String>()
         flushMutex(appUserId).withLock {
             if (!isCurrent() || !flushLocked(appUserId) || !current()) return
             // This also gates manually supplied values. Unknown permission never authorizes a send.
-            if (revoked() ?: return) {
+            val fresh = readPlayId(advertisingIdProvider) ?: return
+            if (fresh.limitAdTracking) {
                 revokedUsers = queueAdvertisingPreference(appUserId, true, revision, isCurrent)
                 return@withLock
             }
+            // Rotation or a different provider invalidates this value, not the user's permission.
+            if (fresh.type.wireValue != type || !fresh.id.equals(value, ignoreCase = true)) return
             // A lost response may have reached the server. Record the owner before dispatch
             // so a concurrent account change or opt-out will also clean that account.
             withOpenQueue {
@@ -321,7 +319,7 @@ internal class AppActorAttributesManager(
                 val failure = error.toAppActorError(defaultMessage = "Advertising ID delivery failed.")
                 if (!failure.isTransient) throw failure
                 // No retry of this body. Catch a revocation during the failed attempt, too.
-                if (current() && revoked() == true) {
+                if (current() && readPlayId(advertisingIdProvider)?.limitAdTracking == true) {
                     revokedUsers = queueAdvertisingPreference(appUserId, true, revision, isCurrent)
                 }
             }
@@ -607,7 +605,7 @@ internal class AppActorAttributesManager(
                         try {
                             backendClient.deleteUserAttribute(appUserId = appUserId, key = key)
                         } catch (throwable: AppActorBackendException.Http) {
-                            if (throwable.statusCode != 404) throw throwable
+                            if (throwable.statusCode != 404 || !throwable.signatureVerified) throw throwable
                         }
                     }
                     flushed = flushed.copy(unsetAttributes = flushed.unsetAttributes + key)
@@ -635,7 +633,10 @@ internal class AppActorAttributesManager(
             if (throwable is VirtualMachineError) throw throwable
             throwIfCancellation(throwable)
             val error = throwable.toAppActorError(defaultMessage = "Attribute flush failed.")
-            if (!error.isTransient) throw error
+            val http = throwable.httpFailure
+            val unverifiedRejection = http != null && !http.signatureVerified &&
+                (http.statusCode in REJECTED_PAYLOAD_STATUS_CODES || http.statusCode == 404)
+            if (!error.isTransient && !unverifiedRejection) throw error
             AppActorLogger.debug("Attribute flush failed; pending mutations remain queued.")
             false
         } finally {
@@ -764,7 +765,7 @@ internal class AppActorAttributesManager(
                     if (!completed) failed += id
                 } catch (throwable: Throwable) {
                     throwIfCancellation(throwable)
-                    if (throwable.httpStatusCode in AUTH_FAILURE_STATUS_CODES) throw throwable
+                    if (throwable.httpFailure?.statusCode in AUTH_FAILURE_STATUS_CODES) throw throwable
                     failed += id
                     if (firstFailure == null) firstFailure = throwable
                 }
@@ -942,11 +943,14 @@ internal class AppActorAttributesManager(
     }
 
     private val Throwable.isRejectedPayload: Boolean
-        get() = httpStatusCode in REJECTED_PAYLOAD_STATUS_CODES
+        get() {
+            val http = httpFailure ?: return false
+            return http.signatureVerified && !http.isConcurrentMerge && http.statusCode in REJECTED_PAYLOAD_STATUS_CODES
+        }
 
     /** The HTTP status behind this failure, also when flushPending wrapped it in an AppActorError. */
-    private val Throwable.httpStatusCode: Int?
-        get() = ((this as? AppActorError)?.cause ?: this).let { (it as? AppActorBackendException.Http)?.statusCode }
+    private val Throwable.httpFailure: AppActorBackendException.Http?
+        get() = ((this as? AppActorError)?.cause ?: this) as? AppActorBackendException.Http
 
     private companion object {
         /** Statuses with which the server rejects a payload for good; resending can't succeed. */
