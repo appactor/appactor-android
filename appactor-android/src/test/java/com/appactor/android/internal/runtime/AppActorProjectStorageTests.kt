@@ -15,6 +15,7 @@ import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
 import com.appactor.android.storage.AppActorFoldedAppUser
 import com.appactor.android.storage.AppActorPlaySnapshotStore
 import com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore
+import com.appactor.android.storage.appActorPreferences
 import java.security.MessageDigest
 import kotlinx.coroutines.cancel
 import org.junit.After
@@ -196,10 +197,14 @@ class AppActorProjectStorageTests {
         assertEquals(id, first.identityStore.currentAppUserId)
         assertEquals(AppActorFoldedAppUser(id, "alice-A"), first.identityStore.foldedAppUser)
         assertEquals("install-legacy", first.identityStore.installId)
-        assertEquals("ref-legacy", first.identityStore.installReferrer)
         assertEquals(id, first.receiptQueueStore.snapshot().single().appUserId)
         assertTrue(first.postedLedgerStore.isPosted("posted"))
-        assertEquals(listOf(id), AppActorSharedPrefsAttributeQueueStore(context, "pk_A").advertisingUsers)
+        val migratedQueue = AppActorSharedPrefsAttributeQueueStore(context, "pk_A")
+        assertTrue(migratedQueue.pendingAppUserIds().isEmpty())
+        val migratedIdentityPrefs = context.appActorPreferences("appactor_identity")
+        assertFalse(migratedIdentityPrefs.contains("appactor_billing_install_referrer"))
+        val migratedAttrPrefs = context.appActorPreferences(attrName)
+        assertFalse(migratedAttrPrefs.contains("advertising_users"))
         assertTrue(legacy.all.isEmpty())
         assertFalse(File(oldDir, "receipt_queue.json").exists())
         assertFalse(File(oldDir, "posted_ledger.json").exists())
@@ -220,7 +225,6 @@ class AppActorProjectStorageTests {
         val a = open("pk_A")
         val install = a.identityStore.installId
         a.identityStore.setAppUserId("alice-A")
-        a.identityStore.setInstallReferrer("seen-A")
         a.identityStore.setFoldedAppUser(AppActorFoldedAppUser("appactor-anon-a", "alice-A"))
         a.receiptQueueStore.upsert(queueItem().copy(appUserId = "alice-A"))
         a.postedLedgerStore.markPosted("paid-A")
@@ -231,7 +235,6 @@ class AppActorProjectStorageTests {
         val b = open("pk_B")
         assertTrue(b.identityStore.currentAppUserId!!.startsWith("appactor-anon-"))
         assertNotEquals(install, b.identityStore.installId)
-        assertNull(b.identityStore.installReferrer)
         assertNull(b.identityStore.foldedAppUser)
         assertTrue(b.receiptQueueStore.snapshot().isEmpty())
         assertFalse(b.postedLedgerStore.isPosted("paid-A"))
@@ -240,7 +243,6 @@ class AppActorProjectStorageTests {
         b.eTagManager.wipe()
         val again = open("pk_A")
         assertEquals("alice-A", again.identityStore.currentAppUserId)
-        assertEquals("seen-A", again.identityStore.installReferrer)
         assertEquals("alice-A", again.receiptQueueStore.snapshot().single().appUserId)
         assertTrue(again.postedLedgerStore.isPosted("paid-A"))
         resources.forEach { assertEquals("cached-A", again.eTagManager.cached(it)?.payload) }

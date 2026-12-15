@@ -95,134 +95,10 @@ public sealed class AppActorAttributeValue {
     }
 }
 
-public enum class AppActorIntegrationIdentifier(public val wireValue: String) {
-    AppsFlyerId("appsflyer_id"),
-    AdjustId("adjust_adid"),
-    BranchId("branch_id"),
-    FirebaseAppInstanceId("firebase_app_instance_id"),
-    AmplitudeUserId("amplitude_user_id"),
-    AmplitudeDeviceId("amplitude_device_id"),
-    MixpanelDistinctId("mixpanel_distinct_id"),
-    FacebookAnonymousId("fb_anon_id"),
-    OneSignalId("onesignal_id"),
-    PostHogDistinctId("posthog_distinct_id"),
-    SegmentAnonymousId("segment_anonymous_id"),
-    SegmentUserId("segment_user_id"),
-    BrazeExternalId("braze_external_id"),
-    CustomerIoId("customer_io_id"),
-    CleverTapId("clevertap_id"),
-    MParticleId("mparticle_id"),
-    IterableUserId("iterable_user_id"),
-    StatsigUserId("statsig_user_id"),
-    OneSignalExternalId("onesignal_external_id"),
-    IntercomUserId("intercom_user_id"),
-    AirshipChannelId("airship_channel_id"),
-    AirshipNamedUserId("airship_named_user_id"),
-    SingularId("singular_id"),
-    TenjinId("tenjin_id"),
-    AirbridgeDeviceId("airbridge_device_id"),
-    KochavaDeviceId("kochava_device_id"),
-    Fbp("fbp"),
-    Fbc("fbc"),
-    FbLoginId("fb_login_id"),
-    Ttclid("ttclid"),
-    Ttp("ttp"),
-    TikTokExternalId("tiktok_external_id"),
-    Gclid("gclid"),
-    Gbraid("gbraid"),
-    Wbraid("wbraid"),
-    ScClickId("sc_click_id"),
-    ScCookie1("sc_cookie1"),
-    GaClientId("ga_client_id"),
-    Idfa("idfa"),
-    Idfv("idfv"),
-    GpsAdid("gps_adid"),
-    AppSetId("app_set_id"),
-    AppMetricaProfileId("appmetrica_profile_id"),
-    AppMetricaDeviceId("appmetrica_device_id"),
-    CleverTapObjectId("clevertap_object_id"),
-    CleverTapIdentity("clevertap_identity"),
-    MParticleMpid("mpid"),
-    AppsFlyerCustomerUserId("appsflyer_customer_user_id"),
-    BrazeId("braze_id"),
-    BrazeAlias("braze_alias"),
-    CustomerIoCioId("cio_id"),
-    FireAdid("fire_adid"),
-    AndroidId("android_id"),
-}
-
-public data class AppActorAttribution(
-    public val provider: String,
-    public val network: String? = null,
-    public val campaign: String? = null,
-    public val adGroup: String? = null,
-    public val ad: String? = null,
-    public val creative: String? = null,
-    public val keyword: String? = null,
-    public val source: String? = null,
-    public val medium: String? = null,
-    public val clickId: String? = null,
-    public val identifiers: Map<String, String> = emptyMap(),
-    public val metadata: Map<String, AppActorAttributeValue> = emptyMap(),
-    public val observedAt: Date? = null,
-    public val status: String? = null,
-    public val providerName: String? = null,
-    public val campaignId: String? = null,
-    public val campaignName: String? = null,
-    public val adGroupId: String? = null,
-    public val adGroupName: String? = null,
-    public val adId: String? = null,
-    public val adName: String? = null,
-    public val creativeId: String? = null,
-    public val creativeName: String? = null,
-    public val keywordId: String? = null,
-    public val attributedAt: Date? = null,
-) {
-    init {
-        AppActorAttributesValidation.validateAttributionProvider(provider)
-        listOf(
-            "network" to network,
-            "campaign" to campaign,
-            "ad_group" to adGroup,
-            "ad" to ad,
-            "creative" to creative,
-            "keyword" to keyword,
-            "source" to source,
-            "medium" to medium,
-            "click_id" to clickId,
-            "status" to status,
-            "provider_name" to providerName,
-            "campaign_id" to campaignId,
-            "campaign_name" to campaignName,
-            "ad_group_id" to adGroupId,
-            "ad_group_name" to adGroupName,
-            "ad_id" to adId,
-            "ad_name" to adName,
-            "creative_id" to creativeId,
-            "creative_name" to creativeName,
-            "keyword_id" to keywordId,
-        ).forEach { (field, value) ->
-            AppActorAttributesValidation.validateAttributionString(field = field, value = value)
-        }
-        identifiers.forEach { (key, value) ->
-            AppActorAttributesValidation.validateIntegrationIdentifierType(key)
-            AppActorAttributesValidation.validateIntegrationIdentifierValue(value)
-        }
-        metadata.forEach { (key, value) ->
-            AppActorAttributesValidation.normalizeCustomKey(key)
-            AppActorAttributesValidation.validateValue(value)
-        }
-    }
-}
-
 internal object AppActorAttributeReservedKeys {
     const val email = "\$email"
     const val displayName = "\$displayName"
     const val phoneNumber = "\$phoneNumber"
-    const val apnsToken = "\$apnsToken"
-    const val fcmToken = "\$fcmToken"
-    const val idfv = "\$idfv"
-    const val idfa = "\$idfa"
     const val bundleId = "\$bundleId"
     const val locale = "\$locale"
     const val timezone = "\$timezone"
@@ -236,34 +112,15 @@ internal object AppActorAttributeReservedKeys {
     const val manufacturer = "\$manufacturer"
     const val osBuild = "\$osBuild"
     const val osApiLevel = "\$osApiLevel"
-    const val limitAdTracking = "\$limitAdTracking"
-    const val tcString = "\$tcString"
-    const val adUserData = "\$adUserData"
-    const val adPersonalization = "\$adPersonalization"
     const val appBuild = "\$appBuild"
     const val storefrontCountry = "\$storefrontCountry"
     const val ipCountry = "\$ipCountry"
     const val localeCountry = "\$localeCountry"
-    const val attConsentStatus = "\$attConsentStatus"
-    const val appsflyerId = "\$appsflyerId"
-    const val adjustId = "\$adjustId"
-    const val branchId = "\$branchId"
-    const val firebaseAppInstanceId = "\$firebaseAppInstanceId"
-    const val onesignalId = "\$onesignalId"
-    const val airshipChannelId = "\$airshipChannelId"
-    const val amplitudeId = "\$amplitudeId"
-    const val mixpanelDistinctId = "\$mixpanelDistinctId"
-    const val posthogDistinctId = "\$posthogDistinctId"
-    const val customerioId = "\$customerioId"
 
     val all: Set<String> = setOf(
         email,
         displayName,
         phoneNumber,
-        apnsToken,
-        fcmToken,
-        idfv,
-        idfa,
         bundleId,
         locale,
         timezone,
@@ -278,24 +135,9 @@ internal object AppActorAttributeReservedKeys {
         manufacturer,
         osBuild,
         osApiLevel,
-        limitAdTracking,
-        tcString,
-        adUserData,
-        adPersonalization,
         storefrontCountry,
         ipCountry,
         localeCountry,
-        attConsentStatus,
-        appsflyerId,
-        adjustId,
-        branchId,
-        firebaseAppInstanceId,
-        onesignalId,
-        airshipChannelId,
-        amplitudeId,
-        mixpanelDistinctId,
-        posthogDistinctId,
-        customerioId,
     )
 }
 
@@ -324,6 +166,43 @@ internal object AppActorAttributesValidation {
         "userCountry",
         "userCountrySource",
     )
+    private val advertisingIdAliases = setOf(
+        "gpsadid",
+        "gaid",
+        "aaid",
+        "aifa",
+        "googleaid",
+        "advertisingid",
+        "androidadid",
+        "fireadid",
+        "amid",
+        "amazonadid",
+        "idfa",
+        "iosifa",
+        "ifa",
+    )
+
+    fun isAdvertisingIdAlias(key: String): Boolean {
+        val compact = key.trim().lowercase(Locale.US).filterNot { it in "_.:-" || it.isWhitespace() }
+        return compact in advertisingIdAliases
+    }
+
+    /**
+     * Whether a previously persisted queue key is still permitted to be kept and flushed.
+     * Drops removed reserved `$` keys (integrations, ad IDs, ad consent, push forwarding,
+     * general attribution), `integration.*`, legacy `attConsentStatus`, and ad-ID aliases.
+     */
+    fun isAllowedQueuedAttributeKey(key: String): Boolean {
+        val normalized = key.trim()
+        if (normalized.isEmpty()) return false
+        if (normalized.startsWith("$")) {
+            return AppActorAttributeReservedKeys.all.contains(normalized)
+        }
+        if (normalized.startsWith("integration.", ignoreCase = true)) return false
+        if (normalized == "attConsentStatus") return false
+        if (isAdvertisingIdAlias(normalized)) return false
+        return true
+    }
 
     fun normalizeCustomKey(key: String): String {
         val normalized = key.trim()
@@ -339,10 +218,13 @@ internal object AppActorAttributesValidation {
             "Custom attribute keys must not start with 'appactor.'."
         }
         require(!normalized.startsWith("integration.", ignoreCase = true)) {
-            "Custom attribute keys must not start with 'integration.'. Use setIntegrationIdentifier() instead."
+            "Custom attribute keys must not start with 'integration.'."
         }
         require(!legacyProfileCurrentAliases.contains(normalized)) {
             "Custom attribute key '$normalized' is reserved for AppActor's automatic profile context. Use the reserved '$' helper key instead."
+        }
+        require(!isAdvertisingIdAlias(normalized)) {
+            "Custom attribute key '$normalized' is reserved."
         }
         return normalized
     }
@@ -355,69 +237,6 @@ internal object AppActorAttributesValidation {
             "Unknown reserved attribute key '$normalized'."
         }
         return normalized
-    }
-
-    fun normalizeIntegrationIdentifierType(type: String): String {
-        val normalized = type.trim()
-        validateIntegrationIdentifierType(normalized)
-        return advertisingIdentifier(normalized)?.wireValue ?: normalized
-    }
-
-    // The backend accepts camel case and several separators in addition to snake case.
-    // Keep Adjust's "adjust_adid" and campaign "ad_id" distinct from device ad IDs.
-    fun advertisingIdentifier(type: String): AppActorIntegrationIdentifier? =
-        when (type.trim().lowercase().filterNot { it in "_.:-" || it.isWhitespace() }) {
-            "gpsadid", "gaid", "aaid", "aifa", "googleaid", "advertisingid", "androidadid" ->
-                AppActorIntegrationIdentifier.GpsAdid
-            "fireadid", "amid", "amazonadid" -> AppActorIntegrationIdentifier.FireAdid
-            "idfa", "iosifa", "ifa" -> AppActorIntegrationIdentifier.Idfa
-            else -> null
-        }
-
-    // The attribution parser excludes the ambiguous Adjust alias and push tokens.
-    fun isSafeAttributionKey(type: String): Boolean {
-        if (advertisingIdentifier(type) != null) return false
-        val key = type.trim().lowercase().filterNot { it in "_.:-" }
-        return key != "fcmtoken" && (key != "adid" || type == "adId" || type == "ad_id")
-    }
-
-    fun validateIntegrationIdentifierType(type: String) {
-        require(type.isNotBlank()) { "Integration identifier type must not be blank." }
-        require(type.length <= maxKeyLength) { "Integration identifier type must be at most $maxKeyLength characters." }
-        require(keyRegex.matches(type)) {
-            "Integration identifier type may only contain letters, numbers, underscore, dot, colon, or dash."
-        }
-        require(!type.startsWith("$")) { "Integration identifier type must not start with '$'." }
-        require(!type.startsWith("appactor.", ignoreCase = true)) {
-            "Integration identifier type must not start with 'appactor.'."
-        }
-    }
-
-    fun validateIntegrationIdentifierValue(value: String) {
-        require(value.trim() == value && value.isNotEmpty()) {
-            "Integration identifier value must not be empty or padded with whitespace."
-        }
-        require(value.toByteArray(Charsets.UTF_8).size <= maxStringLength) {
-            "Integration identifier value must be at most $maxStringLength bytes."
-        }
-    }
-
-    fun validateAttributionProvider(value: String) {
-        validateAttributionString(field = "provider", value = value, maxBytes = maxKeyLength)
-    }
-
-    fun validateAttributionString(
-        field: String,
-        value: String?,
-        maxBytes: Int = maxStringLength,
-    ) {
-        if (value == null) return
-        require(value.trim() == value && value.isNotEmpty()) {
-            "Attribution field '$field' must not be empty or padded with whitespace."
-        }
-        require(value.toByteArray(Charsets.UTF_8).size <= maxBytes) {
-            "Attribution field '$field' must be at most $maxBytes bytes."
-        }
     }
 
     fun validateValue(value: AppActorAttributeValue) {

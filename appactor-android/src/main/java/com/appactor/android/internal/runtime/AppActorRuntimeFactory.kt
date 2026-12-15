@@ -15,7 +15,6 @@ import com.appactor.android.cache.AppActorOfferingsCacheStore
 import com.appactor.android.cache.AppActorRemoteConfigsCacheStore
 import com.appactor.android.managers.AppActorCustomerManager
 import com.appactor.android.managers.AppActorAttributesManager
-import com.appactor.android.managers.PlayDeviceIdentifiers
 import com.appactor.android.managers.AppActorExperimentManager
 import com.appactor.android.managers.AppActorOfferingsManager
 import com.appactor.android.managers.AppActorRemoteConfigManager
@@ -41,11 +40,12 @@ internal class AppActorRuntimeFactory(
     private val countryProvider: () -> String?,
 ) {
 
-    // No SDK singleton, lifecycle observers, identification, attribution or startup sync.
+    // No SDK singleton, lifecycle observers, identification or startup sync.
     suspend fun drainHeadless(configuration: AppActorConfiguration, queue: AppActorAtomicJsonReceiptQueueStore): Boolean {
         val context = configuration.applicationContext
         val directory = configuration.storageDirectory
         val identity = AppActorSharedPrefsIdentityStore(context, directory)
+        val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(context, configuration.apiKey, directory)
         if (identity.currentAppUserId == null) return true
         val backend = AppActorHttpBackendClient(configuration)
         val cache = AppActorETagManager(
@@ -69,7 +69,7 @@ internal class AppActorRuntimeFactory(
             // Only deliver already queued mutations. No new profile or identifier collection in a job.
             val attributes = AppActorAttributesManager(
                 backendClient = backend,
-                queueStore = AppActorSharedPrefsAttributeQueueStore(context, configuration.apiKey, directory),
+                queueStore = attributeQueueStore,
                 identityStore = identity,
                 packageName = context.packageName,
                 appVersionProvider = { null },
@@ -170,9 +170,7 @@ internal class AppActorRuntimeFactory(
         ).also { experimentManagerRef = it }
         val receiptQueueStore = AppActorAtomicJsonReceiptQueueStore(configuration.applicationContext, directory)
         val postedLedgerStore = AppActorAtomicJsonPostedLedgerStore(configuration.applicationContext, directory)
-        val identifiers = PlayDeviceIdentifiers(configuration.applicationContext)
         val attributesManager = AppActorAttributesManager(
-            advertisingIdProvider = identifiers::advertisingId,
             appBuildProvider = {
                 val context = configuration.applicationContext
                 try {
@@ -185,7 +183,6 @@ internal class AppActorRuntimeFactory(
                     null
                 }
             },
-            appSetIdProvider = identifiers::appSetId,
             backendClient = backendClient,
             queueStore = attributeQueueStore,
             identityStore = identityStore,

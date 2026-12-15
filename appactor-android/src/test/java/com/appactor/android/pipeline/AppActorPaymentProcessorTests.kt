@@ -3408,7 +3408,6 @@ class AppActorPaymentProcessorTests {
         every { mock.currentAppUserId } answers { storedAppUserId }
         every { mock.installId } returns "install_123"
         every { mock.lastRequestId } answers { storedLastRequestId }
-        every { mock.installReferrer } returns null
         every { mock.ensureAppUserId() } answers {
             storedAppUserId ?: "user_android_123".also { storedAppUserId = it }
         }
@@ -3417,7 +3416,6 @@ class AppActorPaymentProcessorTests {
             if (storedAppUserId == firstArg<String>()) storedAppUserId = secondArg()
         }
         every { mock.setLastRequestId(any()) } answers { storedLastRequestId = firstArg() }
-        every { mock.setInstallReferrer(any()) } answers { }
         every { mock.clearIdentity() } answers {
             storedAppUserId = null
             storedLastRequestId = null

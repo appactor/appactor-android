@@ -6,8 +6,6 @@ import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.billing.AppActorStoreProduct
-import com.appactor.android.managers.PlayDeviceIdentifiers
-import com.appactor.android.managers.AdvertisingInfo
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorProductType
@@ -16,13 +14,9 @@ import com.appactor.android.models.AppActorStore
 import com.appactor.android.models.AppActorStoreCapability
 import com.appactor.android.models.AppActorStorefront
 import com.appactor.android.models.appActorPublicReceiptId
-import io.mockk.every
-import io.mockk.mockkConstructor
-import io.mockk.unmockkConstructor
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import okhttp3.mockwebserver.MockResponse
 import org.json.JSONObject
@@ -30,14 +24,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -48,53 +41,6 @@ class AppActorStartupTests {
     @Before
     fun setUp() {
         resetApiTestState()
-    }
-
-    @Test
-    fun `customer publication during device lookup preserves identifiers in the same session`() = runBlocking {
-        val lookupStarted = CompletableDeferred<Unit>()
-        val releaseLookup = CountDownLatch(1)
-        val sent = ConcurrentHashMap<String, String>()
-        val gaid = "12345678-1234-1234-1234-123456789abc"
-        AppActor.storeAdapterFactory = { FakeStoreAdapter() }
-        mockkConstructor(PlayDeviceIdentifiers::class)
-        try {
-            every { anyConstructed<PlayDeviceIdentifiers>().appSetId() } answers {
-                lookupStarted.complete(Unit)
-                check(releaseLookup.await(5, TimeUnit.SECONDS))
-                "app-set"
-            }
-            every { anyConstructed<PlayDeviceIdentifiers>().advertisingId() } returns AdvertisingInfo(gaid, false)
-            TestBackendServer { request ->
-                when (request.path?.substringBefore("?")) {
-                    "/v1/customers/user_ids" -> jsonResponse(customerEnvelope("req_customer", "user_ids"))
-                    "/v1/payment/users/user_ids/attributes" -> jsonResponse("""{"requestId":"req_attr"}""")
-                    "/v1/payment/users/user_ids/integration-identifiers" -> {
-                        val body = JSONObject(request.body.readUtf8())
-                        sent[body.getString("type")] = body.getString("value")
-                        MockResponse().setResponseCode(204)
-                    }
-                    else -> jsonResponse("{}", 404)
-                }
-            }.use { backend ->
-                backend.configure("user_ids")
-                AppActor.awaitBootstrapForTests()
-                val collecting = async { AppActor.collectDeviceIdentifiers() }
-                try {
-                    withTimeout(5_000) { lookupStarted.await() }
-                    AppActor.getCustomerInfo(forceRefresh = true)
-                } finally {
-                    releaseLookup.countDown()
-                }
-                collecting.await()
-                assertFalse(sent["appactor_install_id"].isNullOrBlank())
-                assertEquals("app-set", sent["app_set_id"])
-                assertEquals(gaid, sent["gps_adid"])
-            }
-        } finally {
-            unmockkConstructor(PlayDeviceIdentifiers::class)
-            resetApiTestState()
-        }
     }
 
     @Test
@@ -648,7 +594,9 @@ class AppActorStartupTests {
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore(context, "pk_test_123").save(
             "local_user_123",
-            com.appactor.android.storage.AppActorQueuedAttributeMutation(integrationIdentifiers = mapOf("gclid" to "pending")),
+            com.appactor.android.storage.AppActorQueuedAttributeMutation(
+                attributes = mapOf("tier" to JsonPrimitive("gold")),
+            ),
         )
         val fakeStoreAdapter = FakeStoreAdapter(
             activePurchases = listOf(
@@ -673,11 +621,8 @@ class AppActorStartupTests {
         TestBackendServer { request ->
             when (request.path?.substringBefore("?")) {
                 "/v1/payment/users/local_user_123/attributes" -> {
-                    calls += "profile"
-                    MockResponse().setResponseCode(204)
-                }
-                "/v1/payment/users/local_user_123/integration-identifiers" -> {
-                    calls += "id"
+                    val body = request.body.readUtf8()
+                    calls += if (body.contains("\"tier\":\"gold\"")) "attributes" else "profile"
                     MockResponse().setResponseCode(204)
                 }
                 "/v1/payment/receipts/google" -> {
@@ -732,7 +677,7 @@ class AppActorStartupTests {
 
             assertTrue(receiptPosted.await(5, TimeUnit.SECONDS))
             assertEquals("local_user_123", postedAppUserId.get())
-            assertEquals(listOf("profile", "id", "receipt"), calls.toList())
+            assertEquals(listOf("attributes", "receipt"), calls.toList())
         }
     }
 
@@ -759,7 +704,7 @@ class AppActorStartupTests {
     }
 
     @Test
-    fun consentAndOptInPreferencesSendOnlyValidSignals() = runBlocking {
+    fun automaticProfileContextIgnoresIabTcfPreferencesAndSendsCoreDeviceContext() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefs = context.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
         val key = "IABTCF_TCString"
@@ -769,38 +714,24 @@ class AppActorStartupTests {
         try {
             TestBackendServer { request ->
                 when (request.path?.substringBefore("?")) {
-                    "/v1/customers/consent" -> jsonResponse(customerEnvelope("customer", "consent"))
-                    "/v1/payment/users/consent/attributes" -> {
+                    "/v1/customers/profile_only" -> jsonResponse(customerEnvelope("customer", "profile_only"))
+                    "/v1/payment/users/profile_only/attributes" -> {
                         received.add(JSONObject(request.body.readUtf8()).getJSONObject("attributes"))
                         MockResponse().setResponseCode(204)
                     }
                     else -> jsonResponse("{}", 404)
                 }
             }.use { backend ->
-                backend.configure("consent")
+                backend.configure("profile_only")
                 AppActor.awaitBootstrapForTests()
-                val profile = received.first()
+                val profile = received.single()
                 assertFalse(profile.has("\$tcString"))
+                assertFalse(profile.has("\$adUserData"))
+                assertFalse(profile.has("\$adPersonalization"))
+                assertFalse(profile.has("\$limitAdTracking"))
                 assertEquals(android.os.Build.VERSION.SDK_INT.toString(), profile.get("\$osApiLevel"))
                 val info = context.packageManager.getPackageInfo(context.packageName, 0)
                 assertEquals(androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info).toString(), profile.get("\$appBuild"))
-                received.clear()
-                AppActor.setAdConsent(adUserData = false, adPersonalization = true, tcString = "CO.manual")
-                assertEquals(false, received.single().get("\$adUserData"))
-                assertEquals(true, received.single().get("\$adPersonalization"))
-                assertEquals("CO.manual", received.single().get("\$tcString"))
-                AppActor.collectIabTcfConsent()
-                assertEquals("CO.test", received.last().get("\$tcString"))
-                for (invalid in listOf("", " ", "bad tc", "a".repeat(1025))) {
-                    prefs.edit().putString(key, invalid).commit()
-                    AppActor.collectIabTcfConsent()
-                }
-                prefs.edit().putInt(key, 1).commit()
-                AppActor.collectIabTcfConsent()
-                for (invalid in listOf("a".repeat(1025), "a\u200bb", "a\u0085b", "a\uFEFFb", "a\u001cb")) {
-                    assertTrue(runCatching { AppActor.setAdConsent(tcString = invalid) }.isFailure)
-                }
-                assertEquals(2, received.size)
             }
         } finally {
             prefs.edit().remove(key).commit()

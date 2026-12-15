@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Date
@@ -60,7 +61,6 @@ class AppActorAttributesTests {
             AppActorAttributeValue.numberArray(listOf(1.5)).toAttributePatchElement(),
         )
         assertEquals(JsonPrimitive("a"), AppActorAttributeValue.string("a").toAttributePatchElement())
-        // Attribution metadata keeps the plain form.
         assertEquals(
             JsonArray(listOf(JsonPrimitive(true))),
             AppActorAttributeValue.boolArray(listOf(true)).toJsonElement(),
@@ -68,7 +68,7 @@ class AppActorAttributesTests {
     }
 
     @Test
-    fun `custom keys reject reserved prefixes while helpers can use dollar keys`() {
+    fun `custom keys reject reserved prefixes, legacy aliases, and ad-id aliases while helpers use kept dollar keys`() {
         assertEquals("favorite_color", AppActorAttributesValidation.normalizeCustomKey(" favorite_color "))
         assertEquals("\$email", AppActorAttributesValidation.normalizeReservedKey("\$email"))
 
@@ -86,21 +86,35 @@ class AppActorAttributesTests {
             AppActorAttributesValidation.normalizeCustomKey("integration.adjust_id")
         }.exceptionOrNull()
         assertTrue(integrationFailure is IllegalArgumentException)
+        assertFalse(integrationFailure?.message.orEmpty().contains("setIntegrationIdentifier"))
 
-        val appVersionFailure = runCatching {
-            AppActorAttributesValidation.normalizeCustomKey("appVersion")
-        }.exceptionOrNull()
-        assertTrue(appVersionFailure is IllegalArgumentException)
+        for (reservedAlias in listOf("appVersion", "platform", "userCountry", "attConsentStatus")) {
+            val failure = runCatching {
+                AppActorAttributesValidation.normalizeCustomKey(reservedAlias)
+            }.exceptionOrNull()
+            assertTrue("Expected '$reservedAlias' to be rejected", failure is IllegalArgumentException)
+        }
 
-        val platformFailure = runCatching {
-            AppActorAttributesValidation.normalizeCustomKey("platform")
-        }.exceptionOrNull()
-        assertTrue(platformFailure is IllegalArgumentException)
+        for (adAlias in listOf(
+            "gps_adid", "gaid", "aaid", "aifa", "google_aid", "advertising_id", "ANDROID-ADID",
+            "fire_adid", "amid", "amazon_adid", "idfa", "ios_ifa", "ifa",
+        )) {
+            val failure = runCatching {
+                AppActorAttributesValidation.normalizeCustomKey(adAlias)
+            }.exceptionOrNull()
+            assertTrue("Expected ad alias '$adAlias' to be rejected", failure is IllegalArgumentException)
+        }
 
-        val userCountryFailure = runCatching {
-            AppActorAttributesValidation.normalizeCustomKey("userCountry")
-        }.exceptionOrNull()
-        assertTrue(userCountryFailure is IllegalArgumentException)
+        for (removedReserved in listOf(
+            "\$fcmToken", "\$apnsToken", "\$idfa", "\$idfv", "\$attConsentStatus",
+            "\$limitAdTracking", "\$tcString", "\$adUserData", "\$adPersonalization",
+            "\$appsflyerId", "\$adjustId", "\$branchId", "\$onesignalId",
+        )) {
+            val failure = runCatching {
+                AppActorAttributesValidation.normalizeReservedKey(removedReserved)
+            }.exceptionOrNull()
+            assertTrue("Expected removed reserved key '$removedReserved' to be rejected", failure is IllegalArgumentException)
+        }
 
         val longKeyFailure = runCatching {
             AppActorAttributesValidation.normalizeCustomKey("a".repeat(65))
@@ -111,6 +125,29 @@ class AppActorAttributesTests {
             AppActorAttributesValidation.normalizeCustomKey("bad key")
         }.exceptionOrNull()
         assertTrue(invalidCharacterFailure is IllegalArgumentException)
+    }
+
+    @Test
+    fun `queued attribute key allowlist drops removed reserved, integration, and ad-id keys while keeping valid keys`() {
+        for (kept in listOf(
+            "tier", "favorite_color", "\$email", "\$displayName", "\$phoneNumber",
+            "\$bundleId", "\$locale", "\$timezone", "\$platform", "\$deviceModel", "\$appVersion",
+        )) {
+            assertTrue("Expected '$kept' to be allowed", AppActorAttributesValidation.isAllowedQueuedAttributeKey(kept))
+        }
+        for (dropped in listOf(
+            "\$fcmToken", "\$apnsToken", "\$idfa", "\$idfv", "\$attConsentStatus",
+            "\$limitAdTracking", "\$limit_ad_tracking", "\$tcString", "\$adUserData",
+            "\$adPersonalization", "\$clientIp", "\$clientUserAgent",
+            "\$appsflyerId", "\$adjustId", "\$branchId", "\$firebaseAppInstanceId",
+            "\$onesignalId", "\$airshipChannelId", "\$amplitudeId", "\$mixpanelDistinctId",
+            "\$posthogDistinctId", "\$customerioId",
+            "\$mediaSource", "\$campaign", "\$adGroup", "\$ad", "\$keyword", "\$creative",
+            "integration.adjust_id", "INTEGRATION.custom", "attConsentStatus",
+            "gps_adid", "gaid", "fire_adid", "amid", "idfa", "ANDROID-ADID",
+        )) {
+            assertFalse("Expected '$dropped' to be dropped", AppActorAttributesValidation.isAllowedQueuedAttributeKey(dropped))
+        }
     }
 
     @Test
@@ -133,48 +170,6 @@ class AppActorAttributesTests {
             AppActorAttributesValidation.validateValue(AppActorAttributeValue.stringArray(List(21) { "v$it" }))
         }.exceptionOrNull()
         assertTrue(longArrayFailure is IllegalArgumentException)
-
-    }
-
-    @Test
-    fun `integration identifiers validate type and value shape`() {
-        assertEquals("appsflyer_id", AppActorAttributesValidation.normalizeIntegrationIdentifierType("appsflyer_id"))
-        assertTrue(
-            runCatching { AppActorAttributesValidation.normalizeIntegrationIdentifierType("bad key") }.exceptionOrNull()
-                is IllegalArgumentException,
-        )
-        assertTrue(
-            runCatching { AppActorAttributesValidation.validateIntegrationIdentifierValue(" padded") }.exceptionOrNull()
-                is IllegalArgumentException,
-        )
-        assertTrue(
-            runCatching { AppActorAttributesValidation.validateIntegrationIdentifierValue("x".repeat(1_025)) }
-                .exceptionOrNull() is IllegalArgumentException,
-        )
-    }
-
-    @Test
-    fun `attribution canonical fields validate before sending`() {
-        assertTrue(
-            runCatching { AppActorAttribution(provider = "custom", providerName = " facebook") }.exceptionOrNull()
-                is IllegalArgumentException,
-        )
-        assertTrue(
-            runCatching { AppActorAttribution(provider = "x".repeat(65), campaignName = "spring") }.exceptionOrNull()
-                is IllegalArgumentException,
-        )
-        assertTrue(
-            runCatching { AppActorAttribution(provider = "custom", campaignName = "x".repeat(1_025)) }
-                .exceptionOrNull() is IllegalArgumentException,
-        )
-        assertTrue(
-            runCatching {
-                AppActorAttribution(
-                    provider = "custom",
-                    metadata = mapOf("appactor.private" to AppActorAttributeValue.string("x")),
-                )
-            }.exceptionOrNull() is IllegalArgumentException,
-        )
     }
 
     @Test

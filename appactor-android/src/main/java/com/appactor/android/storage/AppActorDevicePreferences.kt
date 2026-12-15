@@ -7,6 +7,7 @@ import com.appactor.android.models.AppActorError
 import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
+import java.nio.file.Files
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -17,7 +18,12 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
 /** Device-local replacement for the string, set and timestamp stores previously in shared_prefs. */
-internal class AppActorDevicePreferences private constructor(private val file: AtomicFile) {
+internal class AppActorDevicePreferences private constructor(
+    private val file: AtomicFile,
+    quarantineCorrupt: Boolean = true,
+) {
+    private var undeletedMalformedFile: Boolean = false
+
     private var entries: Map<String, JsonElement> = try {
         Json.parseToJsonElement(file.readFully().decodeToString()).jsonObject.also { data ->
             // Validate the whole file now so a bad shape cannot fail later in all/getStringSet.
@@ -30,10 +36,19 @@ internal class AppActorDevicePreferences private constructor(private val file: A
             })
         }
     } catch (_: IllegalArgumentException) {
-        // Keep the bytes for recovery. Never treat an I/O failure as malformed JSON.
         val source = file.baseFile
-        val moved = source.renameTo(File(source.parentFile, source.name + ".corrupt"))
-        AppActorLogger.warn("Malformed device preferences. Quarantined: $moved")
+        if (quarantineCorrupt) {
+            // Keep the bytes for recovery. Never treat an I/O failure as malformed JSON.
+            val moved = source.renameTo(File(source.parentFile, source.name + ".corrupt"))
+            AppActorLogger.warn("Malformed device preferences. Quarantined: $moved")
+        } else {
+            // Identity and attribute-queue files must not leave retired referrer/integration bytes on disk.
+            val deleted = runCatching { source.delete() }.getOrDefault(false)
+            runCatching { File(source.parentFile, source.name + ".corrupt").delete() }
+            runCatching { File(source.parentFile, source.name + ".new").delete() }
+            undeletedMalformedFile = !deleted && source.exists()
+            AppActorLogger.warn("Malformed device preferences cleared: $deleted")
+        }
         emptyMap()
     } catch (missing: java.io.FileNotFoundException) {
         if (file.baseFile.exists()) throw missing
@@ -86,7 +101,7 @@ internal class AppActorDevicePreferences private constructor(private val file: A
                         file.writeAtomically(JsonObject(next).toString().encodeToByteArray(), verify)
                     }
                 } catch (error: IOException) {
-                    // A failed identity switch or consent write must not look successful.
+                    // A failed identity switch or attribute write must not look successful.
                     AppActorLogger.warn("Could not save AppActor device preferences.")
                     throw AppActorError.Unknown("Could not save AppActor device preferences.", error)
                 }
@@ -101,10 +116,68 @@ internal class AppActorDevicePreferences private constructor(private val file: A
         fun location(directory: File, name: String) = File(directory, "preferences/$name.json")
 
         @Synchronized
-        fun open(context: Context, directory: File, name: String, sanitize: (String, String) -> String?): AppActorDevicePreferences {
+        fun purgeOrphanedWriteTemp(baseJsonFile: File): Boolean =
+            purgeOrphanedWriteTempLocked(baseJsonFile)
+
+        private fun purgeOrphanedWriteTempLocked(baseJsonFile: File): Boolean {
+            val tempFile = File(baseJsonFile.parentFile, baseJsonFile.name + ".new")
+            if (!isRegularNonSymlinkFile(tempFile)) return true
+            val targetCanonical = canonicalOrAbsolute(baseJsonFile)
+            val live = instances.entries.firstNotNullOfOrNull { (key, ref) ->
+                val instance = ref.get() ?: return@firstNotNullOfOrNull null
+                instance.takeIf { canonicalOrAbsolute(key) == targetCanonical }
+            }
+            return if (live != null) {
+                synchronized(live) {
+                    if (!isRegularNonSymlinkFile(tempFile)) {
+                        true
+                    } else {
+                        runCatching { tempFile.delete() }.getOrDefault(false) || !tempFile.exists()
+                    }
+                }
+            } else {
+                runCatching { tempFile.delete() }.getOrDefault(false) || !tempFile.exists()
+            }
+        }
+
+        private fun canonicalOrAbsolute(file: File): File =
+            runCatching { file.canonicalFile }.getOrElse { file.absoluteFile }
+
+        private fun isRegularNonSymlinkFile(file: File): Boolean =
+            file.isFile && !runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+
+        @Synchronized
+        fun openExisting(path: File, quarantineCorrupt: Boolean = true): AppActorDevicePreferences? {
+            if (!quarantineCorrupt) {
+                purgeOrphanedWriteTempLocked(path)
+                val corruptFile = File(path.parentFile, path.name + ".corrupt")
+                if (isRegularNonSymlinkFile(corruptFile)) runCatching { corruptFile.delete() }
+            }
+            if (!path.isFile) return null
+            instances[path]?.get()?.let { if (!it.undeletedMalformedFile && (path.exists() || it.entries.isEmpty())) return it }
+            val prefs = AppActorDevicePreferences(AtomicFile(path), quarantineCorrupt = quarantineCorrupt)
+            instances.entries.removeAll { it.value.get() == null }
+            instances[path] = WeakReference(prefs)
+            return prefs
+        }
+
+        @Synchronized
+        fun open(
+            context: Context,
+            directory: File,
+            name: String,
+            shouldMigrateKey: (String) -> Boolean = { true },
+            quarantineCorrupt: Boolean = true,
+            sanitize: (String, String) -> String?,
+        ): AppActorDevicePreferences {
             val path = location(directory, name)
-            instances[path]?.get()?.let { if (path.exists() || it.entries.isEmpty()) return it }
-            val prefs = AppActorDevicePreferences(AtomicFile(path))
+            if (!quarantineCorrupt) {
+                purgeOrphanedWriteTempLocked(path)
+                val corruptFile = File(path.parentFile, path.name + ".corrupt")
+                if (isRegularNonSymlinkFile(corruptFile)) runCatching { corruptFile.delete() }
+            }
+            instances[path]?.get()?.let { if (!it.undeletedMalformedFile && (path.exists() || it.entries.isEmpty())) return it }
+            val prefs = AppActorDevicePreferences(AtomicFile(path), quarantineCorrupt = quarantineCorrupt)
             // Only the legacy root can claim unscoped preferences. Attribute queues
             // already include the API-key hash, so migrate each under its own key.
             if (directory == AppActorProjectStorage.root(context) || name.startsWith("appactor_attribute_queue_")) {
@@ -114,8 +187,9 @@ internal class AppActorDevicePreferences private constructor(private val file: A
                     if (!path.exists()) {
                         val editor = prefs.edit()
                         for ((key, value) in old) {
+                            if (!shouldMigrateKey(key)) continue
                             when (value) {
-                                is String -> editor.putString(key, sanitize(key, value))
+                                is String -> sanitize(key, value)?.let { editor.putString(key, it) }
                                 is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
                                 is Number -> editor.putLong(key, value.toLong())
                                 else -> editor.putString(key, value.toString())
@@ -133,8 +207,16 @@ internal class AppActorDevicePreferences private constructor(private val file: A
     }
 }
 
+internal fun isLegacyPurgeDiskFailure(throwable: Throwable): Boolean {
+    if (throwable is IOException || throwable is SecurityException) return true
+    val cause = throwable.cause
+    return throwable is AppActorError.Unknown && (cause is IOException || cause is SecurityException)
+}
+
 internal fun Context.appActorPreferences(
     name: String,
     directory: File = AppActorProjectStorage.root(this),
+    shouldMigrateKey: (String) -> Boolean = { true },
+    quarantineCorrupt: Boolean = true,
     sanitize: (String, String) -> String? = { _, value -> value },
-) = AppActorDevicePreferences.open(applicationContext, directory, name, sanitize)
+) = AppActorDevicePreferences.open(applicationContext, directory, name, shouldMigrateKey, quarantineCorrupt, sanitize)

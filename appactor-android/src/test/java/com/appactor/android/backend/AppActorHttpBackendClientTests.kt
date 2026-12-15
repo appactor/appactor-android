@@ -8,12 +8,10 @@ import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorExperimentStickyHeader
 import com.appactor.android.backend.client.AppActorHttpBackendClient
 import com.appactor.android.backend.client.toAppActorError
-import com.appactor.android.backend.dto.AppActorAttributionRequestDTO
 import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
 import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
-import com.appactor.android.backend.dto.AppActorIntegrationIdentifierRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorError
@@ -499,58 +497,6 @@ class AppActorHttpBackendClientTests {
 
         assertEquals("DELETE", capturedMethod)
         assertEquals("/v1/payment/users/user_android_123/attributes/\$email", capturedPath)
-    }
-
-    @Test
-    fun `integration and attribution clients post planned user routes`() = runBlocking {
-        val captured = mutableListOf<Triple<String, String, String>>()
-        val client = backendClient(
-            okHttpClient = OkHttpClient.Builder()
-                .addInterceptor { chain ->
-                    captured += Triple(
-                        chain.request().method,
-                        chain.request().url.encodedPath,
-                        chain.request().bodyToString(),
-                    )
-                    response(chain = chain, code = 204, body = "")
-                }
-                .build(),
-            options = AppActorConfiguration.Options(
-                verifyResponseSignatures = false,
-                requireResponseSignatures = false,
-            ),
-        )
-
-        client.postIntegrationIdentifier(
-            appUserId = "user_android_123",
-            request = AppActorIntegrationIdentifierRequestDTO(type = "firebase_app_instance_id", value = "fid_123"),
-        )
-        client.deleteIntegrationIdentifier(
-            appUserId = "user_android_123",
-            type = "firebase_app_instance_id",
-        )
-        client.postAttribution(
-            appUserId = "user_android_123",
-            request = AppActorAttributionRequestDTO(
-                provider = "adjust",
-                status = "non_organic",
-                campaignName = "spring",
-                adGroupId = "ag_123",
-            ),
-        )
-
-        assertEquals("POST", captured[0].first)
-        assertEquals("/v1/payment/users/user_android_123/integration-identifiers", captured[0].second)
-        assertTrue(captured[0].third.contains("\"type\":\"firebase_app_instance_id\""))
-        assertEquals("DELETE", captured[1].first)
-        assertEquals("/v1/payment/users/user_android_123/integration-identifiers/firebase_app_instance_id", captured[1].second)
-        assertEquals("", captured[1].third)
-        assertEquals("POST", captured[2].first)
-        assertEquals("/v1/payment/users/user_android_123/attribution", captured[2].second)
-        assertTrue(captured[2].third.contains("\"provider\":\"adjust\""))
-        assertTrue(captured[2].third.contains("\"status\":\"non_organic\""))
-        assertTrue(captured[2].third.contains("\"campaign_name\":\"spring\""))
-        assertTrue(captured[2].third.contains("\"ad_group_id\":\"ag_123\""))
     }
 
     @Test
