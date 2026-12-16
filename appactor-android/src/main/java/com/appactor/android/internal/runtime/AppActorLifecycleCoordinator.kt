@@ -58,9 +58,31 @@ internal class AppActorLifecycleCoordinator(
         val callbacks = AppActorLifecycleCallbacks(
             onForeground = ::handleForegroundTransition,
             onBackground = ::handleBackgroundTransition,
+            onResume = ::handleResume,
         )
         application.registerActivityLifecycleCallbacks(callbacks)
         return callbacks
+    }
+
+    // Billing must also reconcile when a purchase sheet closes without an onStop.
+    private fun handleResume() {
+        val currentRuntime = host.currentRuntimeSnapshot() ?: return
+        currentRuntime.scope.launch {
+            try {
+                host.syncPurchasesOnForeground(currentRuntime)
+            } catch (throwable: Throwable) {
+                throwIfCancellation(throwable)
+                AppActorLogger.debug("Foreground purchase sync failed: ${throwable.message}")
+                host.emitDebugEvent(
+                    runtimeSessionId = currentRuntime.sessionId,
+                    category = AppActorDebugCategory.Purchase,
+                    level = AppActorLogLevel.Warn,
+                    name = "foreground_purchase_sync_failed",
+                    message = "Foreground Play purchase sync failed.",
+                    attributes = debugAttributes("reason" to throwable.message),
+                )
+            }
+        }
     }
 
     private fun handleForegroundTransition() {
@@ -73,6 +95,9 @@ internal class AppActorLifecycleCoordinator(
             name = "foreground",
             message = "Application entered foreground.",
         )
+        currentRuntime.scope.launch {
+            currentRuntime.identityStore.currentAppUserId?.let { currentRuntime.experimentManager.drainExposures(it) }
+        }
         currentRuntime.scope.launch {
             try {
                 host.awaitStartupIfNeeded(currentRuntime)
@@ -106,20 +131,6 @@ internal class AppActorLifecycleCoordinator(
                     level = AppActorLogLevel.Warn,
                     name = "foreground_drain_failed",
                     message = "Foreground receipt drain failed.",
-                    attributes = debugAttributes("reason" to throwable.message),
-                )
-            }
-            try {
-                host.syncPurchasesOnForeground(currentRuntime)
-            } catch (throwable: Throwable) {
-                throwIfCancellation(throwable)
-                AppActorLogger.debug("Foreground purchase sync failed: ${throwable.message}")
-                host.emitDebugEvent(
-                    runtimeSessionId = currentRuntime.sessionId,
-                    category = AppActorDebugCategory.Purchase,
-                    level = AppActorLogLevel.Warn,
-                    name = "foreground_purchase_sync_failed",
-                    message = "Foreground Play purchase sync failed.",
                     attributes = debugAttributes("reason" to throwable.message),
                 )
             }

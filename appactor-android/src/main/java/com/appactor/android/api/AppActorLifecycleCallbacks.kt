@@ -9,6 +9,7 @@ import java.util.WeakHashMap
 internal class AppActorLifecycleCallbacks(
     private val onForeground: () -> Unit,
     private val onBackground: () -> Unit,
+    private val onResume: () -> Unit = {},
 ) : Application.ActivityLifecycleCallbacks {
 
     // The started activities (between onStart and onStop), not a count. These callbacks are
@@ -43,7 +44,10 @@ internal class AppActorLifecycleCallbacks(
         }
     }
 
-    override fun onActivityResumed(activity: Activity) = track(activity)
+    override fun onActivityResumed(activity: Activity) {
+        track(activity)
+        onResume()
+    }
 
     override fun onActivityPaused(activity: Activity) = track(activity)
 

@@ -128,9 +128,10 @@ internal class AppActorStartupCoordinator(
         // continue purchase reconciliation and customer refresh without waiting for them.
         runtimeState.scope.launch {
             runStartupOfferingsFetch(runtimeState)
+            runStartupExperimentsFetch(runtimeState)
         }
         runtimeState.scope.launch {
-            runStartupExperimentsFetch(runtimeState)
+            runtimeState.identityStore.currentAppUserId?.let { runtimeState.experimentManager.drainExposures(it) }
         }
         runStartupProfileContextSync(runtimeState)
         runStartupPurchaseSync(runtimeState)
@@ -148,7 +149,7 @@ internal class AppActorStartupCoordinator(
             if (snapshot.runtime.sessionId != runtimeState.sessionId) {
                 return@timedPhase
             }
-            snapshot.runtime.experimentManager.refresh(snapshot.appUserId)
+            snapshot.runtime.experimentManager.refreshIfNeededForOfferingOverride(snapshot.appUserId)
         }
     }
 
@@ -266,6 +267,7 @@ internal class AppActorStartupCoordinator(
             if (snapshot.runtime.sessionId != runtimeState.sessionId) {
                 return@timedPhase
             }
+            if (runtimeState.canSkipCustomerPoll(snapshot.appUserId)) return@timedPhase
             val (info, source) = host.fetchCustomerInfo(snapshot)
             if (host.persistCustomerInfoIfCurrent(snapshot, info)) {
                 host.publishCustomerInfoIfCurrent(
@@ -328,3 +330,7 @@ internal class AppActorStartupCoordinator(
         maxOf(0L, (System.nanoTime() - startNanos) / 1_000_000)
 
 }
+
+internal fun AppActorRuntimeState.canSkipCustomerPoll(appUserId: String): Boolean =
+    receiptQueueStore.pendingCount() == 0 && receiptQueueStore.deadLetteredCount() == 0 &&
+        customerManager.isCustomerCacheFresh(appUserId)

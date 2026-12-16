@@ -4,6 +4,7 @@ import java.io.File
 import android.content.Context
 import androidx.core.content.pm.PackageInfoCompat
 import com.appactor.android.backend.client.AppActorHttpBackendClient
+import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.cache.AppActorCacheDiskStore
 import com.appactor.android.cache.AppActorCacheResource
@@ -110,6 +111,7 @@ internal class AppActorRuntimeFactory(
         eTagManager.clearUnverifiedIfNeeded()
 
         identityStore.installId
+        val previousUser = identityStore.currentAppUserId
         identityStore.resolveAppUserId(configuration.appUserId)
         identityStore.clearLegacyIdentityState()
 
@@ -126,7 +128,12 @@ internal class AppActorRuntimeFactory(
         val attributeQueueStore = AppActorSharedPrefsAttributeQueueStore(configuration.applicationContext, configuration.apiKey, directory)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + appActorBackgroundExceptionHandler)
         var experimentManagerRef: AppActorExperimentManager? = null
+        if (previousUser != null && previousUser != identityStore.currentAppUserId) experimentCacheStore.clearAssignments()
+        val onExperiments: (AppActorExperimentSummaryDTO, Boolean) -> Unit = { summary, verified ->
+            identityStore.currentAppUserId?.let { experimentManagerRef?.observeCatalog(it, summary, verified) }
+        }
         val offeringsManager = AppActorOfferingsManager(
+            onExperiments = onExperiments,
             backendClient = backendClient,
             cacheStore = offeringsCacheStore,
             offlineProductCatalogStore = offlineProductCatalogStore,
@@ -153,6 +160,7 @@ internal class AppActorRuntimeFactory(
             backgroundScope = scope,
         )
         val remoteConfigManager = AppActorRemoteConfigManager(
+            onExperiments = onExperiments,
             backendClient = backendClient,
             cacheStore = remoteConfigsCacheStore,
             appVersionProvider = { appVersionProvider(configuration.applicationContext) },
@@ -160,6 +168,7 @@ internal class AppActorRuntimeFactory(
             backgroundScope = scope,
         )
         val experimentManager = AppActorExperimentManager(
+            activeEntitlements = { customerManager.cachedInfo(it)?.activeEntitlementKeys.orEmpty() },
             backendClient = backendClient,
             cacheStore = experimentCacheStore,
             appVersionProvider = { appVersionProvider(configuration.applicationContext) },
@@ -168,6 +177,7 @@ internal class AppActorRuntimeFactory(
             context = configuration.applicationContext,
             directory = directory,
         ).also { experimentManagerRef = it }
+        identityStore.onIdentityChanged = experimentManager::invalidateIdentity
         val receiptQueueStore = AppActorAtomicJsonReceiptQueueStore(configuration.applicationContext, directory)
         val postedLedgerStore = AppActorAtomicJsonPostedLedgerStore(configuration.applicationContext, directory)
         val attributesManager = AppActorAttributesManager(

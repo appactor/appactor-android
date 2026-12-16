@@ -1,6 +1,9 @@
 package com.appactor.android.backend.client
 
 import com.appactor.android.backend.auth.AppActorAuthHeaderProvider
+import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
+import java.net.URLEncoder
+import java.util.Locale
 import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
 import com.appactor.android.backend.dto.AppActorBackendErrorDTO
 import com.appactor.android.backend.dto.AppActorBackendErrorEnvelopeDTO
@@ -82,7 +85,55 @@ internal class AppActorHttpBackendClient(
         return executeRetryable(httpRequest)
     }
 
-    override suspend fun getOfferings(eTag: String?): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> {
+    // OkHttp adds default headers after application interceptors. Keep only the HTTP Host
+    // and the catalog allowlist on the wire, including when a caller supplied a cookie jar.
+    private val catalogClient by lazy {
+        okHttpClient.newBuilder().followRedirects(false).addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val builder = request.newBuilder()
+            request.headers.names().filterNot { name ->
+                name.lowercase(Locale.ROOT) in setOf("host", "accept", "accept-encoding", "x-api-key", "if-none-match")
+            }.forEach(builder::removeHeader)
+            chain.proceed(builder.build())
+        }.build()
+    }
+
+    private val pkHash = AppActorResponseSignatureVerifier.sha256Hex(configuration.apiKey.toByteArray())
+    private val unavailableCatalogs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private data class CatalogValidator(val bodySha256: String?)
+
+    private suspend inline fun <reified T> catalog(
+        resource: String,
+        eTag: String?,
+        bodySha256: String?,
+        query: String? = null,
+        legacy: () -> AppActorBackendHttpResponse<T>,
+    ): AppActorBackendHttpResponse<T> {
+        if (resource !in unavailableCatalogs) {
+            val url = requireNotNull(configuration.baseUrl.toHttpUrlOrNull()).newBuilder()
+                .addPathSegments("v1/public/catalog/$pkHash/$resource")
+                .encodedQuery(query).build()
+            // Pre-catalog entries lack the raw body hash needed to verify a catalog 304.
+            val request = buildGetRequest(url.toString(), if (bodySha256 != null) eTag else null).newBuilder()
+                .tag(CatalogValidator::class.java, CatalogValidator(bodySha256)).build()
+            try {
+                return executeRetryable(request)
+            } catch (error: AppActorBackendException.Http) {
+                if (error.statusCode != 404) throw error
+                unavailableCatalogs.add(resource)
+            }
+        }
+        return legacy()
+    }
+
+    override suspend fun getOfferings(
+        eTag: String?,
+        bodySha256: String?,
+    ): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> = catalog("offerings", eTag, bodySha256) {
+        legacyOfferings(eTag)
+    }
+
+    private suspend fun legacyOfferings(eTag: String?): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> {
         val httpRequest = buildGetRequest(
             url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "offerings"),
             eTag = eTag,
@@ -108,7 +159,34 @@ internal class AppActorHttpBackendClient(
         }
     }
 
+    private suspend fun getCatalogRemoteConfigs(
+        appVersion: String?,
+        country: String?,
+        eTag: String?,
+        bodySha256: String?,
+    ): AppActorBackendHttpResponse<AppActorRemoteConfigsEnvelopeDTO> {
+        val version = appVersion?.trim()?.takeIf { it.length <= 64 && Regex("^[vV]?[0-9]").containsMatchIn(it) }
+        val region = country?.takeIf { it.matches(Regex("[a-zA-Z]{2}")) }?.uppercase(Locale.ROOT)
+        val query = listOfNotNull(
+            version?.let { "app_version=" + URLEncoder.encode(it, "UTF-8") },
+            region?.let { "country=$it" },
+        ).joinToString("&").ifEmpty { null }
+        return catalog("remote-config", eTag, bodySha256, query) {
+            legacyRemoteConfigs(null, appVersion, country, eTag)
+        }
+    }
+
     override suspend fun getRemoteConfigs(
+        appUserId: String?,
+        appVersion: String?,
+        country: String?,
+        eTag: String?,
+        bodySha256: String?,
+    ): AppActorBackendHttpResponse<AppActorRemoteConfigsEnvelopeDTO> =
+        if (appUserId.isNullOrBlank()) getCatalogRemoteConfigs(appVersion, country, eTag, bodySha256)
+        else legacyRemoteConfigs(appUserId, appVersion, country, eTag)
+
+    private suspend fun legacyRemoteConfigs(
         appUserId: String?,
         appVersion: String?,
         country: String?,
@@ -199,7 +277,7 @@ internal class AppActorHttpBackendClient(
             body = request,
             experimentStickyToken = stickyToken,
         )
-        return executeRetryable(httpRequest)
+        return executeSingleAttempt(httpRequest)
     }
 
     override suspend fun patchUserAttributes(
@@ -365,6 +443,9 @@ internal class AppActorHttpBackendClient(
                             signatureHeaders = rawResponse.signatureHeaders,
                             signatureVerified = rawResponse.signatureVerified,
                             remoteConfigRequiresUserContext = rawResponse.remoteConfigRequiresUserContext,
+                            bodySha256 = rawResponse.bodySha256,
+                            experiments = rawResponse.experiments,
+                            customerPollTtl = rawResponse.customerPollTtl,
                             experimentStickyToken = rawResponse.experimentStickyToken,
                         )
                     }
@@ -382,6 +463,9 @@ internal class AppActorHttpBackendClient(
                             signatureHeaders = rawResponse.signatureHeaders,
                             signatureVerified = rawResponse.signatureVerified,
                             remoteConfigRequiresUserContext = rawResponse.remoteConfigRequiresUserContext,
+                            bodySha256 = rawResponse.bodySha256,
+                            experiments = rawResponse.experiments,
+                            customerPollTtl = rawResponse.customerPollTtl,
                             experimentStickyToken = resolvedStickyToken,
                         )
                     }
@@ -436,6 +520,7 @@ internal class AppActorHttpBackendClient(
                                 !rawResponse.signatureVerified)
                         // The backend asks the SDK to re-drive a login that met a merge in progress,
                         // or an unsigned 4xx / 408 proxy/WAF response may clear on retry.
+                        if (rawResponse.statusCode == 404 && request.tag(CatalogValidator::class.java) != null) throw httpError
                         if ((httpError.isConcurrentMerge || isUnsignedTransient4xx) && attempt < totalAttempts - 1) {
                             lastError = httpError
                             continue
@@ -609,7 +694,8 @@ internal class AppActorHttpBackendClient(
     }
 
     private suspend fun executeRaw(request: Request): RawBackendResponse = coroutineScope {
-        val call = okHttpClient.newCall(request)
+        val client = if (request.tag(CatalogValidator::class.java) != null) catalogClient else okHttpClient
+        val call = client.newCall(request)
         val finished = AtomicBoolean(false)
         // A blocking execute() doesn't see the coroutine's cancellation and would run on to
         // OkHttp's timeouts, holding up reset(), which waits for the runtime's work to end.
@@ -648,7 +734,7 @@ internal class AppActorHttpBackendClient(
                     request = request,
                     statusCode = statusCode,
                     signatureHeaders = signatureHeaders,
-                    rawBody = rawBody.orEmpty(),
+                    rawBytes = rawBytes ?: ByteArray(0),
                     eTag = eTag,
                     httpDateHeader = response.header("Date"),
                     requestId = requestId,
@@ -663,6 +749,13 @@ internal class AppActorHttpBackendClient(
                     signatureHeaders = signatureHeaders,
                     signatureVerified = signatureVerified,
                     retryAfterHeader = retryAfterHeader,
+                    bodySha256 = signatureHeaders?.bodySha256,
+                    experiments = AppActorExperimentSummaryDTO(
+                        hasActive = parseBooleanHeader(response.header("X-AppActor-Has-Active-Experiments")),
+                        revision = response.header("X-AppActor-Experiments-Revision"),
+                        negativeTtlSeconds = response.header("X-AppActor-Experiments-Negative-Ttl")?.toLongOrNull(),
+                    ),
+                    customerPollTtl = response.header("X-AppActor-Customer-Poll-Ttl")?.toLongOrNull(),
                     remoteConfigRequiresUserContext = remoteConfigRequiresUserContext,
                     experimentStickyToken = experimentStickyToken,
                 )
@@ -683,7 +776,7 @@ internal class AppActorHttpBackendClient(
         request: Request,
         statusCode: Int,
         signatureHeaders: AppActorResponseSignatureHeaders?,
-        rawBody: String,
+        rawBytes: ByteArray,
         eTag: String?,
         httpDateHeader: String?,
         requestId: String?,
@@ -695,6 +788,26 @@ internal class AppActorHttpBackendClient(
         val isClientError = statusCode in 400..499
         if (!isSuccessOrNotModified && !isClientError) {
             return false
+        }
+        val validator = request.tag(CatalogValidator::class.java)
+        if (isSuccessOrNotModified && (validator != null || signatureHeaders?.mode.equals("catalog-v1", true))) {
+            if (statusCode == 304 && signatureHeaders == null) return false
+            if (validator == null || signatureHeaders == null || !signatureHeaders.mode.equals("catalog-v1", true)) {
+                throw AppActorBackendException.Signature(
+                    AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing, requestId,
+                )
+            }
+            val result = AppActorResponseSignatureVerifier.verifyCatalog(
+                signatureHeaders, rawBytes, configuration.apiKey, request.url.pathAndQuery(), eTag,
+                statusCode, request.header("If-None-Match"), validator.bodySha256, httpDateHeader,
+            )
+            if (statusCode == 304 && result == AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing) {
+                return false
+            }
+            if (result != AppActorResponseSignatureVerifier.VerificationResult.Success) {
+                throw AppActorBackendException.Signature(result, requestId)
+            }
+            return true
         }
         val sentNonce: String? = request.header("X-AppActor-Nonce")
         val requestBinding = request
@@ -709,7 +822,7 @@ internal class AppActorHttpBackendClient(
 
         val result = AppActorResponseSignatureVerifier.verifyWithClockCalibration(
             headers = signatureHeaders,
-            body = rawBody,
+            body = rawBytes.toString(Charsets.UTF_8),
             sentNonce = sentNonce,
             apiKey = configuration.apiKey,
             requestPath = signatureRequestTarget(request),
@@ -822,6 +935,9 @@ internal fun buildAppActorUrl(
 
 private data class RawBackendResponse(
     val statusCode: Int,
+    val bodySha256: String?,
+    val experiments: AppActorExperimentSummaryDTO,
+    val customerPollTtl: Long?,
     val sentETag: String?,
     val rawBody: String?,
     val requestId: String?,

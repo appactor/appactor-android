@@ -32,12 +32,16 @@ internal class AppActorRemoteConfigsCacheStore(
         payload: String,
         eTag: String?,
         verified: Boolean,
+        bodySha256: String? = null,
+        requiresUserContext: Boolean? = null,
     ) {
         eTagManager.storeFresh(
             resource = resource(appUserId, appVersion, country),
             payload = payload,
             eTag = eTag,
             verified = verified,
+            bodySha256 = bodySha256,
+            requiresUserContext = requiresUserContext,
         )
     }
 
@@ -46,11 +50,11 @@ internal class AppActorRemoteConfigsCacheStore(
         appVersion: String? = null,
         country: String? = null,
         rotatedETag: String? = null,
+        requiresUserContext: Boolean? = null,
     ): AppActorCachedValue? {
-        return eTagManager.handleNotModified(resource(appUserId, appVersion, country), rotatedETag = rotatedETag)
-            ?: legacyResource(appUserId)?.let { resource ->
-                eTagManager.handleNotModified(resource, rotatedETag = rotatedETag)
-            }
+        fun update(key: AppActorCacheResource) =
+            eTagManager.handleNotModified(key, rotatedETag, requiresUserContext = requiresUserContext)
+        return update(resource(appUserId, appVersion, country)) ?: legacyResource(appUserId)?.let(::update)
     }
 
     fun clear(appUserId: String?) {

@@ -1,6 +1,8 @@
 package com.appactor.android.managers
 
 import com.appactor.android.backend.client.AppActorBackendClient
+import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
+import com.appactor.android.internal.AppActorClock
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorOfferingDTO
@@ -54,7 +56,8 @@ internal class AppActorOfferingsManager(
     private val offlineProductCatalogStore: AppActorOfflineProductCatalogStore,
     private val storeAdapter: AppActorStoreAdapter,
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
-    private val dateProviderMillis: () -> Long = { System.currentTimeMillis() },
+    private val dateProviderMillis: () -> Long = { AppActorClock.currentTimeMillis() },
+    private val onExperiments: (AppActorExperimentSummaryDTO, Boolean) -> Unit = { _, _ -> },
     private val offeringOverrideIdProvider: (() -> String?)? = null,
     private val onOfferingOverrideApplied: ((String) -> Unit)? = null,
 ) {
@@ -69,6 +72,7 @@ internal class AppActorOfferingsManager(
     @Volatile
     private var isBackground: Boolean = false
     private var inFlight: CompletableDeferred<AppActorOfferings>? = null
+    private var diskEnrichment: CompletableDeferred<AppActorOfferings>? = null
     private var cacheGeneration: Long = 0
     @Volatile
     private var lastLoadSource: AppActorDiagnosticsDataSource? = null
@@ -76,57 +80,60 @@ internal class AppActorOfferingsManager(
     private var fallbackDTO: AppActorOfferingsEnvelopeDTO? = null
 
     suspend fun getOfferings(forceRefresh: Boolean = false): AppActorOfferings {
-        if (forceRefresh) {
-            return applyOfferingOverride(executeFetchOrAwait(forceRefresh = true))
-        }
-        // Phase 1: Check state under lock, capture what to do, release lock immediately
-        val action = stateMutex.withLock {
-            // Fresh cache -> return immediately
-            if (isMemoryCacheFreshLocked()) {
-                lastLoadSource = AppActorDiagnosticsDataSource.Cache
-                return applyOfferingOverride(requireNotNull(cachedOfferings))
-            }
-
-            suitableInMemoryCacheLocked()?.let { stale ->
-                lastLoadSource = AppActorDiagnosticsDataSource.Cache
-                if (inFlight == null) {
-                    val request = CompletableDeferred<AppActorOfferings>()
-                    inFlight = request
-                    launchBackgroundRefresh(request, cacheGeneration)
+        val request = stateMutex.withLock {
+            if (!forceRefresh) {
+                suitableInMemoryCacheLocked()?.let { cached ->
+                    lastLoadSource = AppActorDiagnosticsDataSource.Cache
+                    if (!isMemoryCacheFreshLocked() && inFlight == null) startFetchLocked(false)
+                    return applyOfferingOverride(cached)
                 }
-                return applyOfferingOverride(stale)
-            }
-
-            inFlight?.let { existing ->
-                return@withLock OfferingsAction.Await(existing)
-            }
-
-            loadCachedPayloadForImmediateReturnLocked()
-                ?.let { cachedValue ->
-                    return@withLock OfferingsAction.ReturnCachedPayload(
-                        cachedValue = cachedValue,
-                        generation = cacheGeneration,
-                        refreshRequest = CompletableDeferred<AppActorOfferings>().also { inFlight = it },
-                    )
+                inFlight?.let { return@withLock it }
+                loadCachedPayloadForImmediateReturnLocked()?.let { disk ->
+                    val seed = runCatching { seedOf(disk) }.getOrNull()
+                    if (seed != null) return@withLock startDiskEnrichmentLocked(seed, disk)
+                    cacheStore.clear()
                 }
-
-            // Cold cache — join or start the fetch, awaited outside the lock
-            OfferingsAction.Await(inFlight ?: startFetchLocked(forceRefresh = false))
+            }
+            // A forced caller may join a network refresh, never a disk-only enrichment.
+            inFlight?.takeUnless { it === diskEnrichment } ?: startFetchLocked(forceRefresh)
         }
+        return applyOfferingOverride(request.await())
+    }
 
-        // Phase 2: Execute action WITHOUT holding the lock
-        return when (action) {
-            is OfferingsAction.Await -> applyOfferingOverride(action.deferred.await())
-            is OfferingsAction.ReturnCachedPayload -> try {
-                applyOfferingOverride(enrichAndCache(seedOf(action.cachedValue), action.generation))
+    private fun startDiskEnrichmentLocked(
+        seed: OfferingsSeed,
+        disk: AppActorCachedValue,
+    ): CompletableDeferred<AppActorOfferings> {
+        val generation = cacheGeneration
+        val request = CompletableDeferred<AppActorOfferings>()
+        inFlight = request
+        diskEnrichment = request
+        launchRequest(request) {
+            try {
+                enrichAndCache(seed, generation, request)
             } finally {
-                action.refreshRequest?.let { launchBackgroundRefresh(it, action.generation) }
+                stateMutex.withLock {
+                    if (inFlight === request && !disk.isFresh()) startFetchLocked(false)
+                }
             }
         }
+        return request
     }
 
     suspend fun prefetchForBootstrap(): AppActorDiagnosticsDataSource? {
         val action = stateMutex.withLock {
+            val disk = loadCachedPayloadForImmediateReturnLocked()
+            if (disk != null) {
+                val seed = runCatching { seedOf(disk) }.getOrNull()
+                if (seed != null) {
+                    offlineProductCatalogStore.save(seed.dto.toOfflineProductCatalog())
+                    lastLoadSource = AppActorDiagnosticsDataSource.Cache
+                    if (inFlight == null && (!disk.isFresh() || suitableInMemoryCacheLocked() == null)) {
+                        startDiskEnrichmentLocked(seed, disk)
+                    }
+                    return@withLock BootstrapPrefetchAction.Skip(AppActorDiagnosticsDataSource.Cache)
+                }
+            }
             if (isMemoryCacheFreshLocked() && cachedOfferings?.all?.isNotEmpty() == true) {
                 return@withLock BootstrapPrefetchAction.Skip(
                     lastLoadSource ?: AppActorDiagnosticsDataSource.Cache
@@ -176,9 +183,6 @@ internal class AppActorOfferingsManager(
         }
     }
 
-    private suspend fun executeFetchOrAwait(forceRefresh: Boolean): AppActorOfferings =
-        stateMutex.withLock { inFlight ?: startFetchLocked(forceRefresh) }.await()
-
     /** Starts a fetch every caller shares, as the inFlight request. Under stateMutex. */
     private fun startFetchLocked(forceRefresh: Boolean): CompletableDeferred<AppActorOfferings> {
         val generation = cacheGeneration
@@ -193,6 +197,11 @@ internal class AppActorOfferingsManager(
         if (cachedValue.cachedAtMillis <= 0L) return null
         return cachedValue
     }
+
+    private fun AppActorCachedValue.isFresh(): Boolean =
+        !freshnessReset && dateProviderMillis() - cachedAtMillis in -FOREGROUND_TTL_MILLIS until FOREGROUND_TTL_MILLIS
+
+    internal fun hasCompatibleDiskCache(): Boolean = loadCachedPayloadForImmediateReturnLocked() != null
 
     fun cached(): AppActorOfferings? = cachedOfferings?.let(::applyOfferingOverride)
 
@@ -268,61 +277,19 @@ internal class AppActorOfferingsManager(
     private suspend fun fetchOfferings(forceRefresh: Boolean, generation: Long): AppActorOfferings {
         val requestLocales = currentLocales()
         return try {
-            val sentETag = cacheStore.eTag(forceRefresh = forceRefresh, currentLocales = requestLocales)
-            val response = backendClient.getOfferings(eTag = sentETag)
-            when {
-                response.isNotModified -> {
-                    val cachedValue = cacheStore.handleNotModified(
-                        rotatedETag = response.eTag,
-                        currentLocales = requestLocales,
-                    ) ?: cacheStore.loadLocaleCompatible(requestLocales)
-                    memoryConfirmedBy(sentETag, cachedValue?.eTag, requestLocales, generation)
-                        ?: offeringsWithoutPayload(cachedValue, generation)
-                        ?: run {
-                            cacheStore.clear()
-                            val fresh = backendClient.getOfferings(eTag = null)
-                            val body = requireNotNull(fresh.body) {
-                                "Offerings response body was null."
-                            }
-                            val payload = AppActorBackendJson.instance.encodeToString(body)
-                            cacheStore.save(
-                                payload = payload,
-                                eTag = fresh.eTag,
-                                verified = fresh.signatureVerified,
-                                preferredLocales = requestLocales,
-                            )
-                            val seed = OfferingsSeed(
-                                dto = AppActorBackendJson.instance.decodeFromString<AppActorOfferingsEnvelopeDTO>(payload),
-                                cachedAtMillis = dateProviderMillis(),
-                                source = AppActorDiagnosticsDataSource.Network,
-                                verification = AppActorVerificationResult.from(fresh.signatureVerified),
-                                eTag = fresh.eTag,
-                            )
-                            enrichAndCache(seed, generation)
-                        }
-                }
-
-                else -> {
-                    val body = requireNotNull(response.body) {
-                        "Offerings response body was null."
-                    }
-                    val payload = AppActorBackendJson.instance.encodeToString(body)
-                    cacheStore.save(
-                        payload = payload,
-                        eTag = response.eTag,
-                        verified = response.signatureVerified,
-                        preferredLocales = requestLocales,
-                    )
-                    val seed = OfferingsSeed(
-                        dto = AppActorBackendJson.instance.decodeFromString<AppActorOfferingsEnvelopeDTO>(payload),
-                        cachedAtMillis = dateProviderMillis(),
-                        source = AppActorDiagnosticsDataSource.Network,
-                        verification = AppActorVerificationResult.from(response.signatureVerified),
-                        eTag = response.eTag,
-                    )
-                    enrichAndCache(seed, generation)
-                }
+            val validator = if (forceRefresh) null else cacheStore.loadLocaleCompatible(requestLocales)
+            val sentETag = validator?.eTag
+            var response = requestOfferings(validator)
+            if (response.isNotModified) {
+                val cachedValue = cacheStore.handleNotModified(
+                    rotatedETag = response.eTag, currentLocales = requestLocales,
+                ) ?: cacheStore.loadLocaleCompatible(requestLocales)
+                memoryConfirmedBy(sentETag, cachedValue?.eTag, requestLocales, generation)?.let { return it }
+                offeringsWithoutPayload(cachedValue, generation)?.let { return it }
+                cacheStore.clear()
+                response = requestOfferings(null)
             }
+            enrichAndCache(saveFreshSeed(response, requestLocales), generation)
         } catch (throwable: Throwable) {
             throwIfCancellation(throwable)
             if (!shouldFallbackToCache(throwable)) {
@@ -357,63 +324,34 @@ internal class AppActorOfferingsManager(
         return fallbackDTO?.let { enrichAndCache(fallbackSeed(it), generation) }
     }
 
+    private suspend fun requestOfferings(validator: AppActorCachedValue?) =
+        backendClient.getOfferings(validator?.eTag, validator?.bodySha256).also { response ->
+            val body = response.body?.data?.experiments
+            val headers = response.experiments
+            onExperiments(
+                AppActorExperimentSummaryDTO(
+                    headers?.hasActive ?: body?.hasActive,
+                    headers?.revision ?: body?.revision,
+                    headers?.negativeTtlSeconds ?: body?.negativeTtlSeconds,
+                ),
+                response.signatureVerified,
+            )
+        }
+
     private suspend fun fetchBootstrapSeed(): OfferingsSeed {
         val requestLocales = currentLocales()
         return try {
-            val response = backendClient.getOfferings(
-                eTag = cacheStore.eTag(forceRefresh = false, currentLocales = requestLocales),
-            )
-            when {
-                response.isNotModified -> {
-                    val cachedValue = cacheStore.handleNotModified(
-                        rotatedETag = response.eTag,
-                        currentLocales = requestLocales,
-                    ) ?: cacheStore.loadLocaleCompatible(requestLocales)
-                    cachedValue?.let(::seedOf)
-                        ?: fallbackDTO?.let(::fallbackSeed)
-                        ?: run {
-                            cacheStore.clear()
-                            val fresh = backendClient.getOfferings(eTag = null)
-                            val body = requireNotNull(fresh.body) {
-                                "Offerings response body was null."
-                            }
-                            val payload = AppActorBackendJson.instance.encodeToString(body)
-                            cacheStore.save(
-                                payload = payload,
-                                eTag = fresh.eTag,
-                                verified = fresh.signatureVerified,
-                                preferredLocales = requestLocales,
-                            )
-                            OfferingsSeed(
-                                dto = body,
-                                cachedAtMillis = dateProviderMillis(),
-                                source = AppActorDiagnosticsDataSource.Network,
-                                verification = AppActorVerificationResult.from(fresh.signatureVerified),
-                                eTag = fresh.eTag,
-                            )
-                        }
-                }
-
-                else -> {
-                    val body = requireNotNull(response.body) {
-                        "Offerings response body was null."
-                    }
-                    val payload = AppActorBackendJson.instance.encodeToString(body)
-                    cacheStore.save(
-                        payload = payload,
-                        eTag = response.eTag,
-                        verified = response.signatureVerified,
-                        preferredLocales = requestLocales,
-                    )
-                    OfferingsSeed(
-                        dto = body,
-                        cachedAtMillis = dateProviderMillis(),
-                        source = AppActorDiagnosticsDataSource.Network,
-                        verification = AppActorVerificationResult.from(response.signatureVerified),
-                        eTag = response.eTag,
-                    )
-                }
+            var response = requestOfferings(cacheStore.loadLocaleCompatible(requestLocales))
+            if (response.isNotModified) {
+                val cached = cacheStore.handleNotModified(
+                    rotatedETag = response.eTag, currentLocales = requestLocales,
+                ) ?: cacheStore.loadLocaleCompatible(requestLocales)
+                cached?.let { return seedOf(it) }
+                fallbackDTO?.let { return fallbackSeed(it) }
+                cacheStore.clear()
+                response = requestOfferings(null)
             }
+            saveFreshSeed(response, requestLocales)
         } catch (throwable: Throwable) {
             throwIfCancellation(throwable)
             if (!shouldFallbackToCache(throwable)) {
@@ -423,6 +361,27 @@ internal class AppActorOfferingsManager(
                 ?: fallbackDTO?.let(::fallbackSeed)
                 ?: throw throwable.toAppActorError("Failed to fetch offerings.")
         }
+    }
+
+    private fun saveFreshSeed(
+        response: com.appactor.android.backend.client.AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO>,
+        requestLocales: List<String>,
+    ): OfferingsSeed {
+        val body = requireNotNull(response.body) { "Offerings response body was null." }
+        cacheStore.save(
+            payload = AppActorBackendJson.instance.encodeToString(body),
+            eTag = response.eTag,
+            verified = response.signatureVerified,
+            bodySha256 = response.bodySha256,
+            preferredLocales = requestLocales,
+        )
+        return OfferingsSeed(
+            dto = body,
+            cachedAtMillis = dateProviderMillis(),
+            source = AppActorDiagnosticsDataSource.Network,
+            verification = AppActorVerificationResult.from(response.signatureVerified),
+            eTag = response.eTag,
+        )
     }
 
     private fun isMemoryCacheFreshLocked(): Boolean {
@@ -438,13 +397,6 @@ internal class AppActorOfferingsManager(
 
     private fun currentLocales(): List<String> =
         listOf(Locale.getDefault().toLanguageTag())
-
-    private fun launchBackgroundRefresh(
-        request: CompletableDeferred<AppActorOfferings>,
-        generation: Long,
-    ) {
-        launchRequest(request) { fetchOfferings(false, generation) }
-    }
 
     private fun launchBootstrapEnrichment(
         request: CompletableDeferred<AppActorOfferings>,
@@ -469,6 +421,7 @@ internal class AppActorOfferingsManager(
     private suspend fun clearInFlight(request: CompletableDeferred<AppActorOfferings>) {
         stateMutex.withLock {
             if (inFlight === request) inFlight = null
+            if (diskEnrichment === request) diskEnrichment = null
         }
     }
 
@@ -510,10 +463,14 @@ internal class AppActorOfferingsManager(
         offerings
     }
 
-    private suspend fun enrichAndCache(seed: OfferingsSeed, generation: Long): AppActorOfferings {
+    private suspend fun enrichAndCache(
+        seed: OfferingsSeed,
+        generation: Long,
+        diskRequest: CompletableDeferred<AppActorOfferings>? = null,
+    ): AppActorOfferings {
         val offerings = enrich(seed.dto).copy(verification = seed.verification)
         stateMutex.withLock {
-            if (cacheGeneration == generation) {
+            if (cacheGeneration == generation && (diskRequest == null || diskRequest === inFlight)) {
                 offlineProductCatalogStore.save(offerings.toOfflineProductCatalog())
                 cachedOfferings = offerings
                 cachedAtMillis = seed.cachedAtMillis
@@ -770,16 +727,6 @@ internal class AppActorOfferingsManager(
             is JsonArray -> map { it.toAnyValue() }
             is JsonObject -> mapValues { (_, value) -> value.toAnyValue() }
         }
-    }
-
-    private sealed interface OfferingsAction {
-        data class Await(val deferred: CompletableDeferred<AppActorOfferings>) : OfferingsAction
-        data class ReturnCachedPayload(
-            val cachedValue: AppActorCachedValue,
-            val generation: Long,
-            /** The inFlight request a background refresh must complete; null for CacheOnly. */
-            val refreshRequest: CompletableDeferred<AppActorOfferings>?,
-        ) : OfferingsAction
     }
 
     private sealed interface BootstrapPrefetchAction {

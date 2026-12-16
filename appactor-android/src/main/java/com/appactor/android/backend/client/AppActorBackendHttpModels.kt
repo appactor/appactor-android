@@ -36,6 +36,9 @@ internal data class AppActorResponseSignatureHeaders(
     val signature: String? = null,
     val signatureTimestamp: String? = null,
     val salt: String? = null,
+    val mode: String? = null,
+    val expires: String? = null,
+    val bodySha256: String? = null,
 ) {
     companion object {
         fun fromHeaders(headers: okhttp3.Headers): AppActorResponseSignatureHeaders? {
@@ -43,7 +46,8 @@ internal data class AppActorResponseSignatureHeaders(
             val signature = headers["X-AppActor-Signature"]
             val signatureTimestamp = headers["X-AppActor-Signature-Timestamp"]
             val salt = headers["X-AppActor-Signature-Salt"]
-            if (requestNonce == null && signature == null && signatureTimestamp == null && salt == null) {
+            val mode = headers["X-AppActor-Signature-Mode"]
+            if (mode == null && requestNonce == null && signature == null && signatureTimestamp == null && salt == null) {
                 return null
             }
             return AppActorResponseSignatureHeaders(
@@ -51,6 +55,9 @@ internal data class AppActorResponseSignatureHeaders(
                 signature = signature,
                 signatureTimestamp = signatureTimestamp,
                 salt = salt,
+                mode = mode,
+                expires = headers["X-AppActor-Signature-Expires"],
+                bodySha256 = headers["X-AppActor-Body-SHA256"],
             )
         }
     }
@@ -66,6 +73,9 @@ internal data class AppActorBackendHttpResponse<T>(
     val signatureVerified: Boolean = false,
     val remoteConfigRequiresUserContext: Boolean? = null,
     val experimentStickyToken: String? = null,
+    val bodySha256: String? = null,
+    val experiments: com.appactor.android.backend.dto.AppActorExperimentSummaryDTO? = null,
+    val customerPollTtl: Long? = null,
 )
 
 internal sealed class AppActorBackendException(

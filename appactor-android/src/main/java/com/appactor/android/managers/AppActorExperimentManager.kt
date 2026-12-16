@@ -11,6 +11,8 @@ import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentResponseDTO
 import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
 import com.appactor.android.backend.dto.AppActorExperimentTargetDTO
+import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
+import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.cache.AppActorExperimentCacheStore
 import com.appactor.android.internal.AppActorClock
 import com.appactor.android.internal.logging.AppActorLogger
@@ -39,6 +41,7 @@ internal class AppActorExperimentManager(
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
     context: Context? = null,
     directory: File? = null,
+    private val activeEntitlements: (String) -> Set<String> = { emptySet() },
 ) {
 
     private val stateLock = ReentrantLock()
@@ -48,9 +51,70 @@ internal class AppActorExperimentManager(
     private val inFlight = linkedMapOf<Pair<String, String>, CompletableDeferred<AppActorExperimentAssignment?>>()
     private val batchInFlight = linkedMapOf<String, CompletableDeferred<Map<String, AppActorExperimentAssignment>>>()
 
+    @Serializable
+    private data class EvaluationContext(val appVersion: String?, val country: String?, val entitlements: List<String>)
+
+    private fun fingerprint(user: String) =
+        EvaluationContext(appVersionProvider(), countryProvider(), activeEntitlements(user).sorted())
+
+    private var evaluatedContext: EvaluationContext? = null
+    private var revision: String? = null
+    private var catalogRevision: String? = null
+    private var hasActive: Boolean? = null
+    private var negativeTtlSeconds = 900L
+    private var evaluationEpoch = 0L
+
+    private fun invalidateBatchLocked(user: String) {
+        evaluationEpoch++
+        batchInFlight.remove(user)
+        cachedAssignments.clear()
+        lastBatchEvaluatedAtMillis = null
+        cacheStore.clear(user)
+    }
+
+    internal fun observeCatalog(user: String, summary: AppActorExperimentSummaryDTO, verified: Boolean) {
+        if (summary.hasActive == null && summary.revision == null) return
+        stateLock.withLock {
+            useAssignmentsOfLocked(user)
+            val previous = revision ?: catalogRevision
+            val changed = summary.revision != null && previous != null && summary.revision != previous
+            val activated = summary.hasActive == true && hasActive == false
+            val inactive = summary.hasActive == false
+            if (changed || activated || (inactive && cachedAssignments.values.any { it.assignment != null })) {
+                invalidateBatchLocked(user)
+            }
+            catalogRevision = summary.revision ?: catalogRevision
+            if (lastBatchEvaluatedAtMillis == null) revision = null
+            hasActive = summary.hasActive ?: hasActive
+            if (inactive) {
+                if (batchInFlight.containsKey(user)) invalidateBatchLocked(user)
+                revision = catalogRevision
+                negativeTtlSeconds = summary.negativeTtlSeconds ?: 900L
+                lastBatchEvaluatedAtMillis = dateProviderMillis()
+                persistCache(user, lastBatchEvaluatedAtMillis, verified)
+            } else if (summary.hasActive == true && lastBatchEvaluatedAtMillis?.let(::isFresh) != true) {
+                if (batchInFlight[user] == null) startBatchEvaluateLocked(user)
+            } else if (lastBatchEvaluatedAtMillis != null && revision == catalogRevision && verified) {
+                persistCache(user, lastBatchEvaluatedAtMillis, verified)
+            }
+        }
+    }
+
     private val exposureLock = Any()
     private val inFlightExposures = hashSetOf<String>()
     private val reportedExposures = hashSetOf<String>()
+    private val suppressedExposures = hashSetOf<String>()
+    private val queuedExposures = linkedMapOf<String, PendingExposure>()
+    private val draining = hashSetOf<String>()
+
+    @Serializable
+    private data class PendingExposure(
+        val user: String,
+        val dedupKey: String,
+        val request: AppActorExperimentExposureRequestDTO,
+        val createdMillis: Long,
+    )
+
     private val exposurePrefs = context?.let {
         it.appActorPreferences(EXPOSURE_PREFS_NAME, directory ?: AppActorProjectStorage.root(it))
     }
@@ -68,6 +132,12 @@ internal class AppActorExperimentManager(
     private var lastBatchEvaluatedAtMillis: Long? = null
 
     init {
+        exposurePrefs?.getStringSet("suppressed", null)?.let(suppressedExposures::addAll)
+        exposurePrefs?.getString("pending", null)?.let { encoded ->
+            runCatching {
+                AppActorBackendJson.instance.decodeFromString<List<PendingExposure>>(encoded)
+            }.getOrNull()?.forEach { queuedExposures[it.dedupKey] = it }
+        }
         exposurePrefs?.getStringSet(EXPOSURE_KEYS_PREF, null)?.let { saved ->
             synchronized(exposureLock) {
                 reportedExposures.addAll(saved)
@@ -77,6 +147,7 @@ internal class AppActorExperimentManager(
 
     suspend fun refresh(appUserId: String): Map<String, AppActorExperimentAssignment> {
         val deferred = stateLock.withLock {
+            useAssignmentsOfLocked(appUserId)
             batchInFlight[appUserId] ?: startBatchEvaluateLocked(appUserId)
         }
         return deferred.await()
@@ -142,13 +213,13 @@ internal class AppActorExperimentManager(
         forceRefresh: Boolean = false,
     ) {
         if (appUserId.isNullOrBlank()) return
-        val needsRefresh = forceRefresh || stateLock.withLock {
-            useAssignmentsOfLocked(appUserId)
-            lastBatchEvaluatedAtMillis?.let(::isFresh) != true
-        }
-        if (!needsRefresh) return
         try {
-            refresh(appUserId)
+            val request = stateLock.withLock {
+                useAssignmentsOfLocked(appUserId)
+                if (!forceRefresh && lastBatchEvaluatedAtMillis?.let(::isFresh) == true) return
+                batchInFlight[appUserId] ?: startBatchEvaluateLocked(appUserId)
+            }
+            request.await()
         } catch (throwable: Throwable) {
             throwIfCancellation(throwable)
             AppActorLogger.debug("Offering override experiment refresh skipped: ${throwable.message}")
@@ -209,6 +280,19 @@ internal class AppActorExperimentManager(
         }
     }
 
+    internal fun invalidateIdentity() {
+        stateLock.withLock {
+            cacheGeneration++
+            evaluationEpoch++
+            batchInFlight.clear()
+            inFlight.clear()
+            lastCacheUserId = null
+            cachedAssignments.clear()
+            lastBatchEvaluatedAtMillis = null
+            cacheStore.clearAssignments()
+        }
+    }
+
     fun clearCache(
         appUserId: String? = null,
         clearStickyToken: Boolean = true,
@@ -229,6 +313,11 @@ internal class AppActorExperimentManager(
             batchInFlight.clear()
             lastRequestId = null
             lastCacheUserId = null
+            evaluatedContext = null
+            revision = null
+            catalogRevision = null
+            hasActive = null
+            evaluationEpoch++
             lastBatchEvaluatedAtMillis = null
             currentSingle to currentBatch
         }
@@ -240,15 +329,19 @@ internal class AppActorExperimentManager(
                 cacheStore.clearStickyToken(userId)
             }
             synchronized(exposureLock) {
+                queuedExposures.values.removeAll { it.user == userId }
                 reportedExposures.removeAll { it.startsWith("$userId|") }
                 inFlightExposures.removeAll { it.startsWith("$userId|") }
                 persistReportedExposuresLocked()
             }
         } ?: run {
+            cacheStore.clearAssignments()
             if (clearStickyToken) {
                 cacheStore.clearAllStickyTokens()
             }
             synchronized(exposureLock) {
+                queuedExposures.clear()
+                suppressedExposures.clear()
                 reportedExposures.clear()
                 inFlightExposures.clear()
                 exposurePrefs?.edit()?.clear()?.apply()
@@ -260,6 +353,8 @@ internal class AppActorExperimentManager(
         appUserId: String,
     ): CompletableDeferred<Map<String, AppActorExperimentAssignment>> {
         val generation = cacheGeneration
+        val epoch = evaluationEpoch
+        val context = fingerprint(appUserId)
         return CompletableDeferred<Map<String, AppActorExperimentAssignment>>().also { request ->
             batchInFlight[appUserId] = request
             backgroundScope.launchSharedRequest(
@@ -269,7 +364,7 @@ internal class AppActorExperimentManager(
                         if (batchInFlight[appUserId] === request) batchInFlight.remove(appUserId)
                     }
                 },
-                block = { fetchBatchEvaluate(appUserId, generation) },
+                block = { fetchBatchEvaluate(appUserId, generation, epoch, context) },
             )
         }
     }
@@ -277,6 +372,8 @@ internal class AppActorExperimentManager(
     private suspend fun fetchBatchEvaluate(
         appUserId: String,
         requestGeneration: Long,
+        epoch: Long,
+        context: EvaluationContext,
     ): Map<String, AppActorExperimentAssignment> {
         return try {
             val outgoingStickyToken = stateLock.withLock {
@@ -285,8 +382,8 @@ internal class AppActorExperimentManager(
             }
             val response = backendClient.postExperimentsEvaluate(
                 appUserId = appUserId,
-                appVersion = appVersionProvider(),
-                country = countryProvider(),
+                appVersion = context.appVersion,
+                country = context.country,
                 stickyToken = outgoingStickyToken,
             )
             val body = requireNotNull(response.body) { "Experiments evaluate response body was null." }
@@ -294,7 +391,9 @@ internal class AppActorExperimentManager(
                 response.experimentStickyToken ?: body.data.stickyToken,
             )
             val now = dateProviderMillis()
-            val mappedEntries = body.data.assignments.mapValues { (_, dto) ->
+            val active = body.data.hasActiveExperiments ?: response.experiments?.hasActive
+            val assignments = if (active == false) emptyMap() else body.data.assignments
+            val mappedEntries = assignments.mapValues { (_, dto) ->
                 CachedAssignment(
                     assignment = dto.toCached(),
                     cachedAtMillis = now,
@@ -302,6 +401,12 @@ internal class AppActorExperimentManager(
             }
             persistBatchAssignments(
                 entries = mappedEntries,
+                epoch = epoch,
+                context = context,
+                summary = AppActorExperimentSummaryDTO(
+                    active, body.data.revision ?: response.experiments?.revision,
+                    body.data.negativeTtlSeconds ?: response.experiments?.negativeTtlSeconds,
+                ),
                 evaluatedAtMillis = now,
                 requestId = response.requestId ?: body.requestId,
                 requestGeneration = requestGeneration,
@@ -410,67 +515,97 @@ internal class AppActorExperimentManager(
         if (!isReportableExplicitExposure(assignment)) {
             return
         }
-        backgroundScope.launch {
-            runCatching { sendExposureOnce(appUserId, assignment) }
-                .onFailure { AppActorLogger.debug("Auto experiment exposure report failed: ${it.message}") }
+        val dedupKey = "$appUserId|${assignment.experimentId}|${assignment.variantId}|${assignment.assignedAt}"
+        val generation = cacheGeneration
+        val pending = PendingExposure(
+            appUserId, dedupKey, AppActorExperimentExposureRequestDTO(assignment.experimentId, assignment.variantId),
+            dateProviderMillis(),
+        )
+        backgroundScope.launch { sendExposureOnce(pending, generation, retry = false) }
+    }
+
+    private fun pruneExpiredLocked() {
+        val now = dateProviderMillis()
+        queuedExposures.values.removeAll { now - it.createdMillis >= 7L * 86_400_000 }
+    }
+
+    internal suspend fun drainExposures(user: String) {
+        val generation = cacheGeneration
+        val pending = synchronized(exposureLock) {
+            if (!draining.add(user)) return
+            pruneExpiredLocked()
+            persistReportedExposuresLocked()
+            queuedExposures.values.filter { it.user == user }
+        }
+        try {
+            for (item in pending) sendExposureOnce(item, generation, retry = true)
+        } finally {
+            synchronized(exposureLock) { draining.remove(user) }
         }
     }
 
-    private suspend fun sendExposureOnce(
-        appUserId: String,
-        assignment: AppActorExperimentAssignment,
-    ) {
-        val dedupKey = "$appUserId|${assignment.experimentId}|${assignment.variantId}|${assignment.assignedAt}"
-        val acquired = synchronized(exposureLock) {
-            if (dedupKey in reportedExposures || dedupKey in inFlightExposures) {
-                false
-            } else {
-                inFlightExposures.add(dedupKey)
-                true
-            }
+    private suspend fun sendExposureOnce(item: PendingExposure, generation: Long, retry: Boolean) {
+        val key = item.dedupKey
+        synchronized(exposureLock) {
+            pruneExpiredLocked()
+            if (cacheGeneration != generation || key in reportedExposures || key in suppressedExposures ||
+                (key in queuedExposures) != retry || !inFlightExposures.add(key)
+            ) return
         }
-        if (!acquired) return
         try {
-            val (requestGeneration, outgoingStickyToken) = stateLock.withLock {
-                cacheGeneration to stickyTokenLocked(appUserId)
+            val token = stateLock.withLock {
+                ensureGenerationLocked(generation)
+                stickyTokenLocked(item.user)
             }
-            val response = backendClient.postExperimentExposure(
-                appUserId = appUserId,
-                request = AppActorExperimentExposureRequestDTO(
-                    experimentId = assignment.experimentId,
-                    variantId = assignment.variantId,
-                ),
-                stickyToken = outgoingStickyToken,
-            )
-            val returnedStickyToken = AppActorExperimentStickyHeader.sanitize(response.experimentStickyToken)
-            if (returnedStickyToken != null) {
+            val response = backendClient.postExperimentExposure(item.user, item.request, token)
+            response.experimentStickyToken?.let {
                 stateLock.withLock {
-                    if (cacheGeneration == requestGeneration) {
-                        persistStickyTokenLocked(
-                            appUserId = appUserId,
-                            token = returnedStickyToken,
-                            verified = response.signatureVerified,
-                        )
-                    }
+                    ensureGenerationLocked(generation)
+                    adoptStickyToken(item.user, it, response.signatureVerified)
                 }
             }
             synchronized(exposureLock) {
-                inFlightExposures.remove(dedupKey)
-                reportedExposures.add(dedupKey)
+                if (cacheGeneration != generation) return
+                if (response.body?.accepted == false || response.body?.data?.accepted == false) {
+                    enqueueLocked(item)
+                } else {
+                    reportedExposures.add(key)
+                    queuedExposures.remove(key)
+                }
                 persistReportedExposuresLocked()
             }
-        } catch (throwable: Throwable) {
+        } catch (failure: Throwable) {
+            throwIfCancellation(failure)
             synchronized(exposureLock) {
-                inFlightExposures.remove(dedupKey)
+                if (cacheGeneration != generation) return
+                val http = failure as? AppActorBackendException.Http
+                when {
+                    http?.statusCode == 404 && http.signatureVerified -> {
+                        suppressedExposures.add(key)
+                        queuedExposures.remove(key)
+                    }
+                    http == null || http.statusCode in listOf(408, 429) || http.statusCode >= 500 ||
+                        !http.signatureVerified -> enqueueLocked(item)
+                    else -> queuedExposures.remove(key)
+                }
+                persistReportedExposuresLocked()
             }
-            if (throwable is CancellationException) throw throwable
-            throw throwable.toAppActorError("Failed to report experiment exposure.")
+        } finally {
+            synchronized(exposureLock) { inFlightExposures.remove(key) }
         }
+    }
+
+    private fun enqueueLocked(item: PendingExposure) {
+        queuedExposures.putIfAbsent(item.dedupKey, item)
+        val owned = queuedExposures.values.filter { it.user == item.user }
+        if (owned.size > 50) queuedExposures.remove(owned.first().dedupKey)
     }
 
     private fun persistReportedExposuresLocked() {
         runCatching {
             exposurePrefs?.edit()
+                ?.putString("pending", AppActorBackendJson.instance.encodeToString(queuedExposures.values.toList()))
+                ?.putStringSet("suppressed", HashSet(suppressedExposures))
                 ?.putStringSet(EXPOSURE_KEYS_PREF, HashSet(reportedExposures))
                 ?.apply()
         }.onFailure { error ->
@@ -479,15 +614,25 @@ internal class AppActorExperimentManager(
     }
 
     private fun useAssignmentsOfLocked(appUserId: String) {
-        if (lastCacheUserId == appUserId) return
-        cachedAssignments.clear()
-        val loaded = diskAssignments(appUserId)
-        if (loaded != null) {
-            cachedAssignments.putAll(loaded.entries)
-            lastBatchEvaluatedAtMillis = loaded.evaluatedAtMillis
-        } else {
-            lastBatchEvaluatedAtMillis = null
+        val context = fingerprint(appUserId)
+        if (lastCacheUserId == appUserId) {
+            if (evaluatedContext != context) {
+                invalidateBatchLocked(appUserId)
+                evaluatedContext = context
+            }
+            return
         }
+        cachedAssignments.clear()
+        val disk = diskAssignments(appUserId)
+        val loaded = disk?.takeIf { it.appUserId == appUserId && it.context == context }
+        if (disk != null && loaded == null) cacheStore.clear(appUserId)
+        if (loaded != null) cachedAssignments.putAll(loaded.entries)
+        lastBatchEvaluatedAtMillis = loaded?.evaluatedAtMillis
+        evaluatedContext = context
+        revision = loaded?.revision
+        catalogRevision = loaded?.catalogRevision
+        negativeTtlSeconds = loaded?.negativeTtlSeconds ?: 900L
+        hasActive = loaded?.hasActive
         lastCacheUserId = appUserId
     }
 
@@ -510,6 +655,12 @@ internal class AppActorExperimentManager(
             CachedAssignmentMap.serializer(),
             CachedAssignmentMap(
                 entries = cachedAssignments,
+                appUserId = appUserId,
+                context = evaluatedContext,
+                revision = revision,
+                catalogRevision = catalogRevision,
+                negativeTtlSeconds = negativeTtlSeconds,
+                hasActive = hasActive,
                 evaluatedAtMillis = evaluatedAtMillis,
             ),
         )
@@ -555,6 +706,9 @@ internal class AppActorExperimentManager(
 
     private fun persistBatchAssignments(
         entries: Map<String, CachedAssignment>,
+        epoch: Long,
+        context: EvaluationContext,
+        summary: AppActorExperimentSummaryDTO,
         evaluatedAtMillis: Long,
         requestId: String?,
         requestGeneration: Long,
@@ -565,7 +719,13 @@ internal class AppActorExperimentManager(
         return stateLock.withLock {
             ensureGenerationLocked(requestGeneration)
             useAssignmentsOfLocked(appUserId)
+            if (epoch != evaluationEpoch || evaluatedContext != context) {
+                throw CancellationException("Experiment context changed during evaluation.")
+            }
             lastRequestId = requestId
+            revision = summary.revision ?: catalogRevision
+            hasActive = summary.hasActive ?: hasActive
+            negativeTtlSeconds = summary.negativeTtlSeconds ?: 900L
             lastBatchEvaluatedAtMillis = evaluatedAtMillis
             cachedAssignments.clear()
             cachedAssignments.putAll(entries)
@@ -603,7 +763,14 @@ internal class AppActorExperimentManager(
 
     private fun isFresh(cachedAtMillis: Long): Boolean {
         val age = dateProviderMillis() - cachedAtMillis
-        return age in -MAX_CLOCK_BACKWARD_DRIFT_MILLIS until CACHE_TTL_MILLIS
+        val ttl = when {
+            lastBatchEvaluatedAtMillis == null -> CACHE_TTL_MILLIS
+            cachedAssignments.values.none { it.assignment != null } ->
+                negativeTtlSeconds.coerceIn(0L, Long.MAX_VALUE / 1000L) * 1000L
+            revision != null && revision == catalogRevision -> 86_400_000L
+            else -> CACHE_TTL_MILLIS
+        }
+        return age in -MAX_CLOCK_BACKWARD_DRIFT_MILLIS until ttl
     }
 
     private fun ensureGeneration(expected: Long) {
@@ -628,6 +795,12 @@ internal class AppActorExperimentManager(
     private data class CachedAssignmentMap(
         val entries: Map<String, CachedAssignment> = emptyMap(),
         val evaluatedAtMillis: Long? = null,
+        val appUserId: String? = null,
+        val context: EvaluationContext? = null,
+        val revision: String? = null,
+        val catalogRevision: String? = null,
+        val hasActive: Boolean? = null,
+        val negativeTtlSeconds: Long = 900L,
     )
 
     @Serializable

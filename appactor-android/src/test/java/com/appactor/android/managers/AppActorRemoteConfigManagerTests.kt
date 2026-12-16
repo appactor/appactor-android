@@ -639,6 +639,59 @@ class AppActorRemoteConfigManagerTests {
         coVerify(exactly = 2) { mockClient.getRemoteConfigs("user_android_123", "1.0.0", "TR", any()) }
     }
 
+    @Test
+    fun coldDiskModeAndSingleFlightRevalidation() = runBlocking {
+        var now = System.currentTimeMillis()
+        val store = createCacheStore("cold-mode")
+        val backend = mockk<AppActorBackendClient>()
+        val release = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val summaries = mutableListOf<String?>()
+        val summary = com.appactor.android.backend.dto.AppActorExperimentSummaryDTO(false, "one")
+        val ok = AppActorBackendHttpResponse(
+            body = sampleEnvelope(), statusCode = 200, eTag = "e1", signatureVerified = true,
+            remoteConfigRequiresUserContext = false, bodySha256 = "raw", experiments = summary,
+        )
+        coEvery { backend.getRemoteConfigs(null, any(), any(), null) } returns ok
+        coEvery { backend.getRemoteConfigs(null, any(), any(), "e1", "raw") } coAnswers {
+            started.complete(Unit)
+            release.await()
+            ok.copy(body = null, statusCode = 304, isNotModified = true, experiments = summary.copy(revision = "two"))
+        }
+        fun cold() = AppActorRemoteConfigManager(
+            backend, store, { "1" }, { "tr" }, { now },
+            onExperiments = { value, _ -> summaries += value.revision },
+        )
+        cold().getRemoteConfigs("u")
+        cold().getRemoteConfigs("u")
+        coVerify(exactly = 1) { backend.getRemoteConfigs(any(), any(), any(), any()) }
+        now += 310_000
+        val stale = cold()
+        withTimeout(3000) {
+            repeat(3) { assertEquals(true, stale.getRemoteConfigs("u")["has_rating"]?.boolValue) }
+            started.await()
+        }
+        release.complete(Unit)
+        stale.getRemoteConfigs("u", forceRefresh = true)
+        assertEquals("raw", store.load(null, "1", "TR")?.bodySha256)
+        assertEquals("one", summaries.first())
+        assertEquals("two", summaries.last())
+    }
+
+    @Test
+    fun privateModeSurvivesRestartWithoutSecondProbe() = runBlocking {
+        val backend = mockk<AppActorBackendClient>()
+        val store = createCacheStore("user-mode")
+        coEvery { backend.getRemoteConfigs(any(), any(), any(), any()) } returns AppActorBackendHttpResponse(
+            sampleEnvelope(), 200, signatureVerified = true, remoteConfigRequiresUserContext = true,
+        )
+        repeat(2) { createManager(backend, store).getRemoteConfigs("u") }
+        coVerify(exactly = 1) { backend.getRemoteConfigs(null, any(), any(), any()) }
+        coVerify(exactly = 1) { backend.getRemoteConfigs("u", any(), any(), any()) }
+        createManager(backend, store).getRemoteConfigs("u", forceRefresh = true)
+        coVerify(exactly = 2) { backend.getRemoteConfigs("u", any(), any(), any()) }
+    }
+
     private fun createManager(
         backendClient: AppActorBackendClient,
         cacheStore: AppActorRemoteConfigsCacheStore = createCacheStore("remote-config-${UUID.randomUUID()}"),

@@ -24,6 +24,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -333,6 +335,9 @@ class AppActorHttpBackendClientTests {
             okHttpClient = OkHttpClient.Builder()
                 .addInterceptor { chain ->
                     capturedNonce = chain.request().header("X-AppActor-Nonce")
+                    if (chain.request().url.encodedPath.startsWith("/v1/public/")) {
+                        return@addInterceptor response(chain, 404, "{}")
+                    }
                     capturedSignatureTarget = chain.request().header("X-AppActor-Signature-Target")
                     response(
                         chain = chain,
@@ -533,6 +538,9 @@ class AppActorHttpBackendClientTests {
         val client = backendClient(
             okHttpClient = OkHttpClient.Builder()
                 .addInterceptor { chain ->
+                    if (chain.request().url.encodedPath.startsWith("/v1/public/")) {
+                        return@addInterceptor response(chain, 404, "{}")
+                    }
                     sentAuthorization += chain.request().header("Authorization")
                     response(chain = chain, code = 200, body = fixture("fixtures/backend/offerings_android_sample.json"))
                 }
@@ -818,7 +826,7 @@ class AppActorHttpBackendClientTests {
                             """.trimIndent(),
                             headers = mapOf("x-appactor-experiment-sticky" to "v1.resigned.sig"),
                         )
-                        path == "/v1/payment/offerings" -> response(
+                        path.endsWith("/offerings") -> response(
                             chain = chain,
                             code = 200,
                             body = """{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""",
@@ -867,7 +875,8 @@ class AppActorHttpBackendClientTests {
         assertEquals("/v1/payment/login" to "v1.anon.sig", recordedHeaders[3])
         assertEquals("/v1/experiments/evaluate" to null, recordedHeaders[4])
         assertEquals("/v1/experiments/evaluate" to null, recordedHeaders[5])
-        assertEquals("/v1/payment/offerings" to null, recordedHeaders[6])
+        assertTrue(recordedHeaders[6].first.startsWith("/v1/public/catalog/"))
+        assertNull(recordedHeaders[6].second)
         assertEquals("/v1/remote-config" to null, recordedHeaders[7])
 
         // Oversized & non-ASCII response tokens must also be sanitized to null.
@@ -876,19 +885,160 @@ class AppActorHttpBackendClientTests {
         assertNull(AppActorExperimentStickyHeader.sanitize("v1.abc\r\nInjected: 1"))
     }
 
+    @Test
+    fun publicCatalogUsesOnlyCanonicalParametersAndPublicHeaders() = runBlocking {
+        val requests = mutableListOf<okhttp3.Request>()
+        val client = localInterceptedClient(OkHttpClient.Builder().addInterceptor { chain ->
+            requests += chain.request()
+            val body = if (chain.request().url.encodedPath.endsWith("offerings")) """{"data":{}}""" else """{"data":[]}"""
+            response(chain, 200, body, mapOf(
+                "X-AppActor-Has-Active-Experiments" to "true",
+                "X-AppActor-Experiments-Revision" to "abc",
+                "X-AppActor-Experiments-Negative-Ttl" to "15",
+            ))
+        }.build())
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest("pk_test_123".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val root = "/v1/public/catalog/$hash"
+        val result = client.getOfferings("etag", bodySha256 = "a".repeat(64))
+        assertEquals(true, result.experiments?.hasActive)
+        assertEquals("abc", result.experiments?.revision)
+        assertEquals(15L, result.experiments?.negativeTtlSeconds)
+        assertEquals("$root/offerings", requests.single().url.encodedPath)
+        assertNull(requests.single().url.encodedQuery)
+        assertEquals("etag", requests.single().header("If-None-Match"))
+        client.getRemoteConfigs(null, " V1.2 +~*_-ç ", "tr")
+        assertEquals("app_version=V1.2+%2B%7E*_-%C3%A7&country=TR", requests.last().url.encodedQuery)
+        client.getRemoteConfigs(null, "dev", "us")
+        assertEquals("country=US", requests.last().url.encodedQuery)
+        client.getRemoteConfigs(null, "1", "419")
+        assertEquals("app_version=1", requests.last().url.encodedQuery)
+        for (country in listOf("", "419", "001", " tr", "İT")) {
+            client.getRemoteConfigs(null, "1".repeat(65), country)
+            assertEquals("$root/remote-config", requests.last().url.encodedPath)
+            assertNull(requests.last().url.encodedQuery)
+        }
+        for (request in requests) {
+            assertEquals("pk_test_123", request.header("X-API-Key"))
+            assertEquals("application/json", request.header("Accept"))
+            assertTrue(request.headers.names().all { it in setOf("X-API-Key", "Accept", "If-None-Match") })
+        }
+    }
+
+    @Test
+    fun public404FallsBackOncePerResourceAndSession() = runBlocking {
+        val paths = mutableListOf<String>()
+        val validators = mutableListOf<String?>()
+        val client = localInterceptedClient(OkHttpClient.Builder().addInterceptor { chain ->
+            val path = chain.request().url.encodedPath
+            paths += path
+            validators += chain.request().header("If-None-Match")
+            when {
+                path.startsWith("/v1/public/") -> response(chain, 404, "{}")
+                path.endsWith("offerings") -> response(chain, 200, """{"data":{}}""")
+                else -> response(chain, 200, """{"data":[]}""")
+            }
+        }.build())
+        repeat(2) {
+            client.getOfferings("old-offerings", bodySha256 = null)
+            client.getRemoteConfigs(null, null, null, "old-config", bodySha256 = null)
+        }
+        // Upgrade entries can still revalidate on the legacy routes after the public 404.
+        assertEquals(listOf(null, "old-offerings", null, "old-config", "old-offerings", "old-config"), validators)
+        assertEquals(2, paths.count { it.startsWith("/v1/public/") })
+        assertEquals(2, paths.count { it == "/v1/payment/offerings" })
+        assertEquals(2, paths.count { it == "/v1/remote-config" })
+    }
+
+    @Test
+    fun catalogPreservesGzipButStripsPrivateHeadersOnTheWire() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"data":{}}"""))
+            val http = OkHttpClient.Builder().addNetworkInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder()
+                    .header("Authorization", "Bearer private")
+                    .header("Cookie", "session=private")
+                    .header("User-Agent", "private")
+                    .build())
+            }.build()
+            val client = localInterceptedClient(http, baseUrl = server.url("/").toString())
+            client.getOfferings()
+            val request = server.takeRequest()
+            assertEquals("gzip", request.getHeader("Accept-Encoding"))
+            assertEquals("pk_test_123", request.getHeader("X-API-Key"))
+            assertNull(request.getHeader("Authorization"))
+            assertNull(request.getHeader("Cookie"))
+            assertNull(request.getHeader("User-Agent"))
+        }
+    }
+
+    @Test
+    fun strippedCatalog304RetriesOnceWithoutValidatorAndNeverAcceptsUnsignedData() = runBlocking {
+        for (headers in listOf(emptyMap(), mapOf("X-AppActor-Signature-Mode" to "catalog-v1"))) {
+            val validators = mutableListOf<String?>()
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                validators += chain.request().header("If-None-Match")
+                response(chain, 304, "", headers + ("ETag" to "tag"))
+            }.build()
+            val client = localInterceptedClient(http, verifySignatures = true)
+            val failure = runCatching { client.getOfferings("tag", bodySha256 = "a".repeat(64)) }.exceptionOrNull()
+            assertEquals(listOf("tag", null), validators)
+            assertEquals("SignatureMissing", (failure as AppActorBackendException.Signature).result.name)
+        }
+    }
+
+    @Test
+    fun pollRecommendationsAndExperimentSignalsReachManagersOnBothStatuses() = runBlocking {
+        var status = 200
+        val client = localInterceptedClient(OkHttpClient.Builder().addInterceptor { chain ->
+            val customer = chain.request().url.encodedPath.contains("/customers/")
+            val body = when {
+                status == 304 -> ""
+                customer -> """{"data":{},"recommendedRefreshSeconds":600}"""
+                else -> """{"data":{"experiments":{"hasActive":false,"revision":"none","negativeTtlSeconds":90}}}"""
+            }
+            response(chain, status, body, mapOf(
+                "ETag" to "tag", "X-AppActor-Customer-Poll-Ttl" to "750",
+                "X-AppActor-Experiments-Revision" to "none", "X-AppActor-Has-Active-Experiments" to "false",
+            ))
+        }.build())
+        assertEquals(600L, client.getCustomer("user").body?.recommendedRefreshSeconds)
+        assertEquals(90L, client.getOfferings().body?.data?.experiments?.negativeTtlSeconds)
+        for (code in listOf(200, 304)) {
+            status = code
+            assertEquals(750L, client.getCustomer("user", "tag").customerPollTtl)
+            val result = client.getOfferings("tag", bodySha256 = "a".repeat(64))
+            assertEquals("none", result.experiments?.revision)
+            assertEquals(false, result.experiments?.hasActive)
+        }
+    }
+
+    @Test
+    fun acceptedFalseIsDecodedAtEitherLevel() = runBlocking {
+        val client = localInterceptedClient(OkHttpClient.Builder().addInterceptor { chain ->
+            response(chain, 202, """{"accepted":false,"data":{"accepted":false}}""")
+        }.build())
+        val request = com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO("id", "variant")
+        val result = client.postExperimentExposure("user", request)
+        assertEquals(false, result.body?.accepted)
+        assertEquals(false, result.body?.data?.accepted)
+    }
+
     private fun localInterceptedClient(
         okHttpClient: OkHttpClient,
         apiKey: String = "pk_test_123",
+        baseUrl: String = "http://127.0.0.1:18080",
+        verifySignatures: Boolean = false,
     ): AppActorHttpBackendClient {
         val context = ApplicationProvider.getApplicationContext<Context>()
         return AppActorHttpBackendClient(
             configuration = AppActorConfiguration(
                 context = context,
                 apiKey = apiKey,
-                baseUrl = "http://127.0.0.1:18080",
+                baseUrl = baseUrl,
                 options = AppActorConfiguration.Options(
-                    verifyResponseSignatures = false,
-                    requireResponseSignatures = false,
+                    verifyResponseSignatures = verifySignatures,
+                    requireResponseSignatures = verifySignatures,
                 ),
             ),
             okHttpClient = okHttpClient,

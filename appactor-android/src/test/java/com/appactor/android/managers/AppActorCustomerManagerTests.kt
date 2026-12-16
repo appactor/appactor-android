@@ -478,6 +478,52 @@ class AppActorCustomerManagerTests {
         verify(exactly = 0) { identityStore.setLastRequestId(any()) }
     }
 
+    @Test
+    fun dynamicCustomerPollingAppliesOnlyToVerifiedAutomaticReads() = runBlocking {
+        var now = 1710000000000L
+        val client = mockk<AppActorBackendClient>()
+        coEvery { client.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+        val manager = createCustomerManager(client, dateProviderMillis = { now })
+        val user = "appactor-anon-free"
+        val free = AppActorCustomerEnvelopeDTO(appUserId = user, customer = com.appactor.android.backend.dto.AppActorCustomerDTO())
+        fun expiresAfter(seconds: Long, id: String = user) {
+            now += seconds * 1000L - 1
+            assertTrue(manager.isCustomerCacheFresh(id))
+            now++
+            assertFalse(manager.isCustomerCacheFresh(id))
+        }
+        coEvery { client.getCustomer(user, any()) } returns freshCustomerResponse(free)
+        manager.getCustomerInfo(user)
+        manager.getCustomerInfo(user)
+        coVerify(exactly = 2) { client.getCustomer(user, any()) }
+        expiresAfter(21600)
+        manager.seedEnvelope("id", free.copy(appUserId = "id"), null, true, emptyMap())
+        expiresAfter(300, "id")
+        for (status in listOf("billing_retry", "grace", "grace_period")) {
+            val sub = com.appactor.android.backend.dto.AppActorSubscriptionDTO(status = status)
+            val body = free.copy(customer = free.customer.copy(subscriptions = mapOf("pro" to sub)))
+            manager.seedEnvelope(user, body, null, true, emptyMap())
+            expiresAfter(300)
+        }
+        manager.seedEnvelope(user, free, null, false, emptyMap())
+        assertFalse(manager.isCustomerCacheFresh(user))
+        coEvery { client.getCustomer(user, any()) } returns freshCustomerResponse(
+            free.copy(recommendedRefreshSeconds = 750L),
+        )
+        manager.getCustomerInfo(user)
+        expiresAfter(750)
+        coEvery { client.getCustomer(user, any()) } returns freshCustomerResponse(free).copy(customerPollTtl = 1L)
+        manager.getCustomerInfo(user)
+        expiresAfter(300)
+        coEvery { client.getCustomer(user, any()) } returns AppActorBackendHttpResponse(
+            null, 304, isNotModified = true, signatureVerified = true, customerPollTtl = 100000L,
+        )
+        manager.getCustomerInfo(user)
+        expiresAfter(86400)
+        manager.invalidateCustomerInfoCache(user)
+        assertEquals(null, manager.cachedInfo(user))
+    }
+
     private fun createCustomerManager(
         backendClient: AppActorBackendClient,
         storeAdapter: AppActorStoreAdapter = mockk<AppActorStoreAdapter>(relaxed = true).also { mock ->

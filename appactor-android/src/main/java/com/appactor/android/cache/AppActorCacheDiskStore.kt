@@ -101,11 +101,15 @@ internal class AppActorCacheDiskStore(
     fun updateTimestamp(
         resource: AppActorCacheResource,
         rotatedETag: String? = null,
+        customerPollTtl: Long? = null,
+        requiresUserContext: Boolean? = null,
     ): AppActorCacheEntry? = lock.withLock {
         val file = fileFor(resource)
         if (!file.exists()) return null
         val entry = decodeAndVerify(file, expectedResourceKey = resource.cacheKey) ?: return null
         val updated = entry.copy(
+            customerPollTtl = customerPollTtl ?: entry.customerPollTtl,
+            requiresUserContext = requiresUserContext ?: entry.requiresUserContext,
             eTag = rotatedETag ?: entry.eTag,
             cachedAtMillis = dateProviderMillis(),
             freshnessReset = false,
@@ -200,6 +204,9 @@ internal class AppActorCacheDiskStore(
                 append(entry.cachedAtMillis).append('\n')
                 append(entry.responseVerified).append('\n')
                 append(entry.verificationStatus?.name.orEmpty())
+                entry.bodySha256?.let { append("\nbodySha256=").append(it) }
+                entry.customerPollTtl?.let { append("\ncustomerPollTtl=").append(it) }
+                entry.requiresUserContext?.let { append("\nrequiresUserContext=").append(it) }
                 if (entry.freshnessReset) {
                     append('\n').append("freshnessReset=true")
                 }

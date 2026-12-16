@@ -95,11 +95,9 @@ internal class AppActorRestoreSyncCoordinator(
         Foreground,
     }
 
-    @Volatile
-    private var lastLifecycleSyncAtMillis: Long = 0L
-
-    @Volatile
-    private var lastLifecycleSyncUserId: String? = null
+    // Only debounce a failed batch if Play still reports exactly the same purchases.
+    private data class DeferredSync(val user: String, val at: Long, val purchases: List<AppActorStorePurchase>)
+    private var deferredSync: DeferredSync? = null
 
     internal data class CurrentPurchasesSyncMetadata(
         val sourceIntent: String,
@@ -318,19 +316,15 @@ internal class AppActorRestoreSyncCoordinator(
             ?.takeIf { it.isNotBlank() }
             ?: identityStore.currentAppUserId
             ?: identityStore.ensureAppUserId()
-        val now = dateProviderMillis()
-        if (trigger == LifecycleSyncTrigger.Foreground &&
-            lastLifecycleSyncUserId == initialAppUserId &&
-            (now - lastLifecycleSyncAtMillis) in 0L until FOREGROUND_SYNC_COOLDOWN_MS
-        ) {
-            return null
-        }
-
         val activePurchases = storeAdapter.queryActivePurchases().filter {
             it.purchaseState == AppActorStorePurchaseState.Purchased && !queueStore.pendingInAnotherProject(it.purchaseToken)
         }
-        lastLifecycleSyncAtMillis = dateProviderMillis()
-        lastLifecycleSyncUserId = initialAppUserId
+        val previousFailure = deferredSync
+        if (trigger == LifecycleSyncTrigger.Foreground && previousFailure?.user == initialAppUserId &&
+            previousFailure.purchases == activePurchases &&
+            dateProviderMillis() - previousFailure.at in 0L until FOREGROUND_SYNC_COOLDOWN_MS
+        ) return null
+        deferredSync = null
 
         val productEntitlements = ensureProductEntitlements(false)
         var latestCustomer: AppActorCustomerInfo? = null
@@ -434,6 +428,8 @@ internal class AppActorRestoreSyncCoordinator(
         }
 
         if (vanishedSubExists || changedOrNewBatch.isNotEmpty()) {
+            // A retryable sync failure must not leave the previous free snapshot fresh for hours.
+            customerManager.resetFreshness(initialAppUserId)
             val snapshotPurchases = (
                 individuallyProcessed.filter { it.productType == AppActorProductType.Subscription } +
                     batchEligible
@@ -510,15 +506,8 @@ internal class AppActorRestoreSyncCoordinator(
             if (allChunksSucceeded && snapshotStore != null) {
                 val syncedPurchases = individuallyProcessed + batchEligible
                 snapshotStore.saveSnapshot(syncAppUserId, syncedPurchases)
-                lastLifecycleSyncUserId = syncAppUserId
-                lastLifecycleSyncAtMillis = dateProviderMillis()
             } else if (deferredByBatch) {
-                // Retain the old snapshot but debounce foreground events while the
-                // receipt retry wake handles the failed items, including after a merge.
-                lastLifecycleSyncUserId = syncAppUserId
-                lastLifecycleSyncAtMillis = dateProviderMillis()
-            } else if (!allChunksSucceeded) {
-                lastLifecycleSyncAtMillis = 0L
+                deferredSync = DeferredSync(syncAppUserId, dateProviderMillis(), activePurchases)
             }
         } else if (individuallyProcessed.isNotEmpty() && snapshotStore != null) {
             snapshotStore.saveSnapshot(initialAppUserId, individuallyProcessed + batchEligible)

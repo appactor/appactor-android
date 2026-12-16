@@ -22,6 +22,14 @@ internal object AppActorAuthHeaderProvider {
         configuration: AppActorConfiguration,
         path: String,
     ): String? {
+        if (AppActorEndpointSigningPolicy.isCatalog(path)) {
+            builder.headers(okhttp3.Headers.Builder().apply {
+                set("Accept", "application/json")
+                set("X-API-Key", configuration.apiKey)
+                builder.build().header("If-None-Match")?.let { set("If-None-Match", it) }
+            }.build())
+            return null
+        }
         builder.header("User-Agent", userAgent(Build.VERSION.RELEASE, Build.MODEL, Build.ID))
         when (configuration.headerMode) {
             AppActorConfiguration.HeaderMode.Bearer -> {

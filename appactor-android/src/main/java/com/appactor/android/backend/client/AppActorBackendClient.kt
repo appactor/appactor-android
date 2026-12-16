@@ -28,7 +28,10 @@ internal interface AppActorBackendClient {
         stickyToken: String? = null,
     ): AppActorBackendHttpResponse<AppActorLoginResponseDTO>
 
-    suspend fun getOfferings(eTag: String? = null): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO>
+    suspend fun getOfferings(
+        eTag: String? = null,
+        bodySha256: String? = null,
+    ): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO>
 
     suspend fun getCustomer(
         appUserId: String,
@@ -40,6 +43,7 @@ internal interface AppActorBackendClient {
         appVersion: String?,
         country: String?,
         eTag: String? = null,
+        bodySha256: String? = null,
     ): AppActorBackendHttpResponse<AppActorRemoteConfigsEnvelopeDTO>
 
     suspend fun postExperimentAssignment(
