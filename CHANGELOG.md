@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.2
+
+- Routed public anonymous offerings and remote-config requests to CDN-cacheable `/v1/public/catalog/<pkHash>/{offerings,remote-config}` with canonical `app_version`/`country` sanitization, `X-API-Key`-only auth, gzip `Accept-Encoding` preservation, automatic `404` fallback to legacy routes, and `catalog-v1` Ed25519 signature verification (including `304 Not Modified` body-digest binding and clock calibration).
+- Added zero-wait cold-launch disk cache serving with background stale-while-revalidate (SWR) for offerings and remote config, persisting `requiresUserContext` mode decisions and feeding `X-AppActor-Has-Active-Experiments` / `X-AppActor-Experiments-Revision` updates on both `200` and `304` responses, with unified `AppActorClock` timestamps.
+- Replaced unconditional bootstrap experiment refresh with negative experiment TTL (`negativeTtlSeconds` / `X-AppActor-Experiments-Negative-Ttl`) and a 24-hour assigned-user revision lock that invalidates immediately on revision, context, entitlement, or identity transitions.
+- Added dynamic customer polling TTL support (`X-AppActor-Customer-Poll-Ttl` / `recommendedRefreshSeconds` clamped to `[300s, 86400s]`, defaulting to `6h` for anonymous free users and `5m` for identified/active/grace/billing-retry users) while preserving immediate network fetches for explicit `getCustomerInfo()`, purchases, restores, Play `onResume` syncs, revocations, and identity transitions.
+- Fixed `POST /v1/experiments/exposures` handling for `accepted: false`, added a bounded 7-day persistent retry queue for transient/503/429 exposure failures drained on startup and foreground, and permanently suppressed retries on signed `404` responses.
+
 ## 4.0.1
 
 - Hardened Play Billing replacement callback matching (`GooglePlayBillingClientBridge`) using product, account, and pre-launch tokens instead of a blanket `isReplacement` wildcard, preserving unrelated purchase updates.
