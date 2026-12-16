@@ -34,6 +34,7 @@ internal class AppActorOfferingsCacheStore(
         eTag: String?,
         verified: Boolean,
         preferredLocales: List<String> = listOf(Locale.getDefault().toLanguageTag()),
+        bodySha256: String? = null,
     ) {
         val wrappedPayload = AppActorBackendJson.instance.encodeToString(
             StoredOfferingsPayload(
@@ -47,6 +48,7 @@ internal class AppActorOfferingsCacheStore(
             payload = wrappedPayload,
             eTag = eTag,
             verified = verified,
+            bodySha256 = bodySha256,
         )
     }
 

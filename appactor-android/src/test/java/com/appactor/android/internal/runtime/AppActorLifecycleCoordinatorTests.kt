@@ -76,9 +76,29 @@ class AppActorLifecycleCoordinatorTests {
         runtime.scope.cancel()
     }
 
+    @Test
+    fun everyResumeQueriesBillingEvenWithoutASecondForegroundTransition() {
+        val runtime = createRuntimeState()
+        val host = RecordingLifecycleHost(runtime)
+        val callbacks = requireNotNull(AppActorLifecycleCoordinator(host).registerLifecycleCallbacksIfNeeded(runtime))
+        val activity = Activity()
+        callbacks.onActivityStarted(activity)
+        callbacks.onActivityResumed(activity)
+        callbacks.onActivityPaused(activity)
+        callbacks.onActivityResumed(activity)
+        assertTrue(host.billing.await(3, TimeUnit.SECONDS))
+        runtime.scope.cancel()
+    }
+
     private class RecordingLifecycleHost(
         private val runtime: AppActorRuntimeState,
     ) : AppActorLifecycleCoordinatorHost {
+
+        val billing = CountDownLatch(2)
+
+        override suspend fun syncPurchasesOnForeground(runtimeState: AppActorRuntimeState) {
+            billing.countDown()
+        }
 
         val operationOrder = Collections.synchronizedList(mutableListOf<String>())
         val drainCount = AtomicInteger(0)

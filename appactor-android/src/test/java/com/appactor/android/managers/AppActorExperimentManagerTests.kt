@@ -7,6 +7,7 @@ import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentResponseDTO
+import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
 import com.appactor.android.backend.dto.AppActorExperimentDTO
 import com.appactor.android.backend.dto.AppActorExperimentExposureDataDTO
 import com.appactor.android.backend.dto.AppActorExperimentExposureEnvelopeDTO
@@ -24,6 +25,7 @@ import com.appactor.android.models.AppActorExperimentTarget
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -705,6 +707,136 @@ class AppActorExperimentManagerTests {
         assertTrue(failure.await() is CancellationException)
         assertNull(manager.stickyTokenFor("user_race_1"))
         assertNull(cacheStore.loadStickyToken("user_race_1"))
+    }
+
+    @Test
+    fun negativeCacheSurvivesRestartUntilTtlActivationOrContextChange() = runBlocking {
+        var now = 1710000000000L
+        var country = "TR"
+        val store = createCacheStore("negative")
+        val client = mockClient(AppActorBackendHttpResponse(
+            AppActorExperimentsEvaluateEnvelopeDTO(AppActorExperimentsEvaluateDataDTO(
+                hasActiveExperiments = false, revision = "none",
+            )), 200, signatureVerified = true, experiments = AppActorExperimentSummaryDTO(negativeTtlSeconds = 10),
+        ))
+        fun cold() = AppActorExperimentManager(client, store, { "1" }, { country }, { now })
+        cold().refreshIfNeededForOfferingOverride("u")
+        now += 9999L
+        val manager = cold()
+        manager.refreshIfNeededForOfferingOverride("u")
+        coVerify(exactly = 1) { client.postExperimentsEvaluate(any(), any(), any()) }
+        now++
+        manager.refreshIfNeededForOfferingOverride("u")
+        country = "US"
+        manager.getAssignment("test", "u")
+        coVerify(exactly = 3) { client.postExperimentsEvaluate(any(), any(), any()) }
+        manager.observeCatalog("u", AppActorExperimentSummaryDTO(false, "none"), true)
+        now += 899_999
+        cold().refreshIfNeededForOfferingOverride("u")
+        coVerify(exactly = 3) { client.postExperimentsEvaluate(any(), any(), any()) }
+        manager.observeCatalog("u", AppActorExperimentSummaryDTO(true, "none"), true)
+        manager.refreshIfNeededForOfferingOverride("u")
+        coVerify(exactly = 4) { client.postExperimentsEvaluate(any(), any(), any()) }
+    }
+
+    @Test
+    fun assignedLockRequiresMatchingRevisionIdentityAndSortedEntitlements() = runBlocking {
+        var now = 1710000000000L
+        var version = "1"
+        var entitlements = setOf("b", "a")
+        val store = createCacheStore("lock")
+        val client = mockClient(successBatchResponse())
+        fun cold() = AppActorExperimentManager(
+            client, store, { version }, { "TR" }, { now }, activeEntitlements = { entitlements },
+        )
+        val first = cold()
+        first.observeCatalog("u", AppActorExperimentSummaryDTO(true, "r1"), true)
+        first.refreshIfNeededForOfferingOverride("u")
+        entitlements = setOf("a", "b")
+        now += 86_399_999
+        val manager = cold()
+        manager.refreshIfNeededForOfferingOverride("u")
+        assertEquals("variant_b", manager.getAssignment("paywall_copy", "u")?.variantKey)
+        coVerify(exactly = 1) { client.postExperimentsEvaluate(any(), any(), any()) }
+        now++
+        manager.refreshIfNeededForOfferingOverride("u")
+        manager.observeCatalog("u", AppActorExperimentSummaryDTO(true, "r2"), true)
+        manager.refreshIfNeededForOfferingOverride("u")
+        entitlements = setOf("a")
+        manager.refreshIfNeededForOfferingOverride("u")
+        version = "2"
+        manager.refreshIfNeededForOfferingOverride("u")
+        manager.invalidateIdentity()
+        manager.refreshIfNeededForOfferingOverride("u")
+        manager.refreshIfNeededForOfferingOverride("new")
+        coVerify(exactly = 7) { client.postExperimentsEvaluate(any(), any(), any()) }
+    }
+
+    @Test
+    fun exposureQueueSurvivesRestartAndSigned404IsTerminal() = runBlocking {
+        val sample = sampleAssignmentDto().copy(experiment = AppActorExperimentDTO("id", "key", "explicit", true))
+        val client = mockClient(AppActorBackendHttpResponse(
+            AppActorExperimentsEvaluateEnvelopeDTO(AppActorExperimentsEvaluateDataDTO(mapOf("key" to sample))), 200,
+        ))
+        var calls = 0
+        coEvery { client.postExperimentExposure(any(), any(), any()) } coAnswers {
+            when (++calls) {
+                1 -> AppActorBackendHttpResponse(AppActorExperimentExposureEnvelopeDTO(accepted = false), 202)
+                2 -> AppActorBackendHttpResponse(AppActorExperimentExposureEnvelopeDTO(
+                    data = AppActorExperimentExposureDataDTO(false)), 200)
+                3 -> throw AppActorBackendException.Http(503)
+                4 -> throw AppActorBackendException.Http(429)
+                5 -> throw IOException("offline")
+                6 -> throw AppActorBackendException.Http(404, signatureVerified = false)
+                else -> throw AppActorBackendException.Http(404, signatureVerified = true)
+            }
+        }
+        val store = createCacheStore("retry")
+        fun cold() = AppActorExperimentManager(client, store, { "1" }, { "TR" },
+            backgroundScope = CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined), context = context)
+        cold().getAssignment("key", "u")
+        cold().drainExposures("another")
+        assertEquals(1, calls)
+        repeat(8) { cold().drainExposures("u") }
+        cold().getAssignment("key", "u")
+        assertEquals(7, calls)
+    }
+
+    @Test
+    fun exposureQueueEvictsOldestExpiresAndClearsOnLogout() = runBlocking {
+        var now = 1710000000000L
+        val assignments = (1..51).associate { id ->
+            "$id" to sampleAssignmentDto().copy(experiment = AppActorExperimentDTO("$id", "$id", "explicit", true))
+        }
+        val client = mockClient(AppActorBackendHttpResponse(
+            AppActorExperimentsEvaluateEnvelopeDTO(AppActorExperimentsEvaluateDataDTO(assignments)), 200,
+        ))
+        val calls = mutableListOf<String>()
+        var accept = false
+        coEvery { client.postExperimentExposure(any(), any(), any()) } coAnswers {
+            calls += arg<AppActorExperimentExposureRequestDTO>(1).experimentId
+            AppActorBackendHttpResponse(AppActorExperimentExposureEnvelopeDTO(accepted = accept), 202)
+        }
+        val store = createCacheStore("bounded")
+        fun cold() = AppActorExperimentManager(client, store, { "1" }, { "TR" }, { now },
+            backgroundScope = CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined), context = context)
+        val manager = cold()
+        for (id in assignments.keys) manager.getAssignment(id, "u")
+        calls.clear()
+        accept = true
+        cold().drainExposures("u")
+        cold().drainExposures("u")
+        cold().getAssignment("2", "u")
+        assertEquals((2..51).map { "$it" }, calls)
+        accept = false
+        cold().getAssignment("1", "u")
+        now += 7 * 86400000L
+        cold().drainExposures("u")
+        assertEquals(51, calls.size)
+        cold().getAssignment("1", "u")
+        cold().clearCache("u")
+        cold().drainExposures("u")
+        assertEquals(52, calls.size)
     }
 
     private fun successBatchResponse(): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {

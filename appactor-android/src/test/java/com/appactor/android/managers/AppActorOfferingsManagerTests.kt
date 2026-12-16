@@ -1271,17 +1271,21 @@ class AppActorOfferingsManagerTests {
             Locale.setDefault(Locale.forLanguageTag("en-US"))
             // The backend isn't sent the locale, so both locales' payloads share the ETag.
             val backendClient = clientConfirmingE1()
+            var clock = System.currentTimeMillis()
             val manager = offeringsManager(
                 name = "offerings-304-other-locale",
+                now = { clock },
                 backendClient = backendClient,
                 storeAdapter = pricedStoreAdapter(failsOnQuery = { it == 2 }),
             )
             manager.getOfferings()
 
             Locale.setDefault(Locale.forLanguageTag("tr-TR"))
-            // The tr payload is saved, but enriching it fails.
+            // The tr payload is saved, but enriching it fails. Age it into the 304 path.
             assertNotNull(runCatching { manager.getOfferings() }.exceptionOrNull())
+            clock += 301_000L
             manager.getOfferings()
+            manager.awaitInFlightForTests()
             manager.getOfferings()
 
             // The 304 enriched the tr entry, so the last call found fresh tr offerings in memory.
@@ -1329,6 +1333,47 @@ class AppActorOfferingsManagerTests {
     // The two backends below answer by the ETag they are sent, as the backend's content-hash ETag does.
 
     /** The fixture as e1; for e1 a new payload (current offering "Updated") as e2; then 304s for e2. */
+    @Test
+    fun diskBootstrapSkipsFreshAndServesStaleBeforeOneRevalidation() = runBlocking {
+        var now = 1710000000000L
+        val store = offeringsCacheStore("swr") { now }
+        val client = mockk<AppActorBackendClient>()
+        val release = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val summaries = mutableListOf<String?>()
+        val summary = com.appactor.android.backend.dto.AppActorExperimentSummaryDTO(true, "r1")
+        coEvery { client.getOfferings("e1", "hash") } coAnswers {
+            started.complete(Unit)
+            release.await()
+            notModifiedResponse("e1").copy(experiments = summary.copy(revision = "r2"))
+        }
+        coEvery { client.getOfferings(null) } returns freshOfferingsResponse(
+            emptyOfferings().copy(data = AppActorOfferingsPayloadDTO(experiments = summary)),
+        ).copy(eTag = "e1", bodySha256 = "hash")
+        fun cold() = AppActorOfferingsManager(
+            client, store, offlineProductCatalogStore("swr"), pricedStoreAdapter(),
+            dateProviderMillis = { now }, onExperiments = { value, _ -> summaries += value.revision },
+        )
+        cold().getOfferings(forceRefresh = true)
+        val fresh = cold()
+        assertEquals(AppActorDiagnosticsDataSource.Cache, fresh.prefetchForBootstrap())
+        fresh.getOfferings()
+        coVerify(exactly = 1) { client.getOfferings(any()) }
+        now += 300_001
+        val stale = cold()
+        withTimeout(3000) {
+            stale.prefetchForBootstrap()
+            started.await()
+            repeat(3) { stale.getOfferings() }
+        }
+        release.complete(Unit)
+        stale.awaitInFlightForTests()
+        assertEquals(listOf("r1", "r2"), summaries)
+        assertEquals("hash", store.load()?.bodySha256)
+        assertEquals(now, store.load()?.cachedAtMillis)
+        coVerify(exactly = 1) { client.getOfferings("e1", "hash") }
+    }
+
     private fun clientServingNewPayloadAfterE1(): AppActorBackendClient {
         val first = fixtureOfferings()
         val second = first.copy(

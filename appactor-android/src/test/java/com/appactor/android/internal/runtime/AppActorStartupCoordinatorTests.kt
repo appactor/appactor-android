@@ -40,6 +40,31 @@ class AppActorStartupCoordinatorTests {
     }
 
     @Test
+    fun verifiedFreshCustomerSkipsOnlyAutomaticCustomerFetch() = runBlocking {
+        val user = "appactor-anon-test"
+        val runtime = createRuntimeState(appUserId = user)
+        val envelope = com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO(
+            appUserId = user, customer = com.appactor.android.backend.dto.AppActorCustomerDTO(),
+        )
+        runtime.customerManager.seedEnvelope(user, envelope, "tag", true, emptyMap())
+        runtime.experimentManager.observeCatalog(
+            user, com.appactor.android.backend.dto.AppActorExperimentSummaryDTO(false, "none"), true,
+        )
+        val host = RecordingStartupHost(runtime)
+        AppActorStartupCoordinator(host).start(runtime).bootstrapCompletionJob?.join()
+        assertTrue(host.operationOrder.contains("sync"))
+        assertTrue(host.operationOrder.contains("dead_letter_retry"))
+        assertFalse(host.operationOrder.contains("customer"))
+        assertTrue(runtime.canSkipCustomerPoll(user))
+        val queue = io.mockk.mockk<com.appactor.android.storage.AppActorReceiptQueueStore>(relaxed = true)
+        io.mockk.every { queue.pendingCount() } returns 1
+        assertFalse(runtime.copy(receiptQueueStore = queue).canSkipCustomerPoll(user))
+        runtime.customerManager.resetFreshness(user)
+        assertFalse(runtime.canSkipCustomerPoll(user))
+        runtime.scope.cancel()
+    }
+
+    @Test
     fun `startup bootstraps without an identify readiness phase`() = runBlocking {
         val runtime = createRuntimeState(
             options = runtimeTestOptions(),

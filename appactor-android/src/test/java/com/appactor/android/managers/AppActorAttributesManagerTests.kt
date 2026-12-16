@@ -568,7 +568,7 @@ class AppActorAttributesManagerTests {
         ): AppActorBackendHttpResponse<AppActorLoginResponseDTO> =
             unused()
 
-        override suspend fun getOfferings(eTag: String?): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> =
+        override suspend fun getOfferings(eTag: String?, bodySha256: String?): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> =
             unused()
 
         override suspend fun getCustomer(
@@ -581,6 +581,7 @@ class AppActorAttributesManagerTests {
             appVersion: String?,
             country: String?,
             eTag: String?,
+            bodySha256: String?,
         ): AppActorBackendHttpResponse<AppActorRemoteConfigsEnvelopeDTO> = unused()
 
         override suspend fun postExperimentAssignment(

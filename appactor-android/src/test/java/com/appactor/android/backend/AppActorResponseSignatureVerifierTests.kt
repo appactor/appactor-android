@@ -10,6 +10,70 @@ import java.util.Base64
 
 class AppActorResponseSignatureVerifierTests {
 
+    @Test
+    fun catalogSignatureBindsRawBodyValidatorTargetKeyAndTime() {
+        val keys = Ed25519Sign.KeyPair.newKeyPair()
+        val verifier = AppActorResponseSignatureVerifier
+        val pk = verifier.sha256Hex("pk_test".toByteArray())
+        val target = "/v1/public/catalog/$pk/remote-config?app_version=v1%2B2&country=TR"
+        val raw = """{ "data": [], "unknown": "ç" }""".toByteArray()
+        val hash = verifier.sha256Hex(raw)
+        val tag = "W/\"$hash\""
+        val start = 1710000000L
+        fun signed(end: Long): AppActorResponseSignatureHeaders {
+            val payload = "catalog-v1\n$pk\n$target\n$tag\n$start\n$end\n$hash"
+            return AppActorResponseSignatureHeaders(
+                signature = Base64.getEncoder().encodeToString(signPayload(keys, payload.toByteArray())),
+                signatureTimestamp = start.toString(), expires = end.toString(), bodySha256 = hash,
+                mode = "CaTaLoG-V1",
+            )
+        }
+        val valid = signed(start + 86400)
+        val success = AppActorResponseSignatureVerifier.VerificationResult.Success
+        val invalid = AppActorResponseSignatureVerifier.VerificationResult.SignatureInvalid
+        val expired = AppActorResponseSignatureVerifier.VerificationResult.TimestampOutOfRange
+        fun verify(
+            h: AppActorResponseSignatureHeaders = valid, bytes: ByteArray = raw, status: Int = 200,
+            sent: String? = tag.removePrefix("W/"), cached: String? = hash, path: String = target,
+            key: String = "pk_test", date: String? = null, etag: String? = tag,
+        ) = verifier.verifyCatalog(h, bytes, key, path, etag, status, sent, cached, date, keys.publicKey)
+        var now = start
+        AppActorClock.setClockForTests({ now * 1000 })
+        try {
+            assertEquals(success, verify())
+            assertEquals(invalid, verify(path = target + "&debug=true"))
+            assertEquals(invalid, verify(key = "pk_other"))
+            assertEquals(invalid, verify(bytes = raw + 32.toByte()))
+            assertEquals(invalid, verify(etag = "other"))
+            assertEquals(invalid, verify(status = 304))
+            assertEquals(success, verify(status = 304, bytes = byteArrayOf()))
+            assertEquals(invalid, verify(status = 304, bytes = byteArrayOf(), cached = null))
+            assertEquals(invalid, verify(status = 304, bytes = byteArrayOf(), cached = "wrong"))
+            assertEquals(invalid, verify(status = 304, bytes = byteArrayOf(), sent = "wrong"))
+            val missing = AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing
+            listOf(valid.copy(signature = null), valid.copy(signatureTimestamp = null),
+                valid.copy(expires = null), valid.copy(bodySha256 = null)).forEach { assertEquals(missing, verify(it)) }
+            assertEquals(missing, verify(etag = null))
+            assertEquals(expired, verify(signed(start)))
+            assertEquals(expired, verify(signed(start + 86401)))
+            now = start - 300
+            assertEquals(success, verify())
+            now--
+            assertEquals(expired, verify())
+            now = start + 86400
+            assertEquals(success, verify())
+            now++
+            assertEquals(expired, verify(date = "invalid"))
+            val date = "Sat, 9 Mar 2024 16:00:00 GMT"
+            assertEquals(invalid, verify(date = date, path = "wrong"))
+            assertEquals(now * 1000, AppActorClock.currentTimeMillis())
+            assertEquals(success, verify(date = date))
+            assertEquals(start * 1000, AppActorClock.currentTimeMillis())
+        } finally {
+            AppActorClock.resetForTests()
+        }
+    }
+
     // ── Nonce-based tests ──
 
     @Test

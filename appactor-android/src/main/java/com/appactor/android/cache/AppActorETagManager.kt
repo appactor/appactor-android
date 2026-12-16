@@ -30,6 +30,9 @@ internal class AppActorETagManager(
         payload: String,
         eTag: String?,
         verified: Boolean = responseVerificationEnabled,
+        bodySha256: String? = null,
+        customerPollTtl: Long? = null,
+        requiresUserContext: Boolean? = null,
     ) {
         val status = AppActorVerificationResult.from(verified)
         diskStore.save(
@@ -39,6 +42,9 @@ internal class AppActorETagManager(
                 cachedAtMillis = dateProviderMillis(),
                 responseVerified = verified,
                 verificationStatus = status,
+                bodySha256 = bodySha256,
+                customerPollTtl = customerPollTtl,
+                requiresUserContext = requiresUserContext,
             ),
             resource = resource,
         )
@@ -47,8 +53,10 @@ internal class AppActorETagManager(
     fun handleNotModified(
         resource: AppActorCacheResource,
         rotatedETag: String? = null,
+        customerPollTtl: Long? = null,
+        requiresUserContext: Boolean? = null,
     ): AppActorCachedValue? {
-        val entry = diskStore.updateTimestamp(resource, rotatedETag) ?: return null
+        val entry = diskStore.updateTimestamp(resource, rotatedETag, customerPollTtl, requiresUserContext) ?: return null
         if (entry.payload.isBlank()) {
             diskStore.clear(resource)
             return null
@@ -62,6 +70,9 @@ internal class AppActorETagManager(
             cachedAtMillis = entry.cachedAtMillis,
             verification = entry.resolvedStatus,
             freshnessReset = entry.freshnessReset,
+            bodySha256 = entry.bodySha256,
+            customerPollTtl = entry.customerPollTtl,
+            requiresUserContext = entry.requiresUserContext,
         )
     }
 
@@ -80,6 +91,9 @@ internal class AppActorETagManager(
             cachedAtMillis = entry.cachedAtMillis,
             verification = entry.resolvedStatus,
             freshnessReset = entry.freshnessReset,
+            bodySha256 = entry.bodySha256,
+            customerPollTtl = entry.customerPollTtl,
+            requiresUserContext = entry.requiresUserContext,
         )
     }
 

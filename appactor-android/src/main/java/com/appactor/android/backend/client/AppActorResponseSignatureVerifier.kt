@@ -144,6 +144,56 @@ internal object AppActorResponseSignatureVerifier {
         return verifySaltBased(headers, body, apiKey, requestPath, eTag, v1PublicKey, rootPublicKey, nowEpochSeconds)
     }
 
+    internal fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+
+    internal fun verifyCatalog(
+        headers: AppActorResponseSignatureHeaders,
+        rawBytes: ByteArray,
+        apiKey: String,
+        target: String,
+        eTag: String?,
+        status: Int,
+        sentETag: String?,
+        cachedBodySha256: String?,
+        httpDate: String?,
+        publicKey: ByteArray? = decodeBase64(v1PublicKeyBase64),
+    ): VerificationResult {
+        val signature = headers.signature ?: return VerificationResult.SignatureMissing
+        val signed = headers.signatureTimestamp ?: return VerificationResult.SignatureMissing
+        val expires = headers.expires ?: return VerificationResult.SignatureMissing
+        val hash = headers.bodySha256 ?: return VerificationResult.SignatureMissing
+        if (eTag.isNullOrBlank()) return VerificationResult.SignatureMissing
+        val tag = eTag.removePrefix("W/")
+        val matches = when (status) {
+            200 -> sha256Hex(rawBytes) == hash
+            304 -> rawBytes.isEmpty() && sentETag?.removePrefix("W/") == tag && cachedBodySha256 == hash
+            else -> false
+        }
+        if (!matches || tag != "\"$hash\"" || !hash.matches(Regex("[0-9a-f]{64}"))) {
+            return VerificationResult.SignatureInvalid
+        }
+        val start = signed.toLongOrNull() ?: return VerificationResult.SignatureInvalid
+        val end = expires.toLongOrNull() ?: return VerificationResult.SignatureInvalid
+        if (start < 0 || end <= start || end - start > 86400) return VerificationResult.TimestampOutOfRange
+        val pkHash = sha256Hex(apiKey.toByteArray())
+        val payload = listOf("catalog-v1", pkHash, target, eTag, signed, expires, hash).joinToString("\n")
+        val bytes = decodeBase64(signature) ?: return VerificationResult.SignatureInvalid
+        val verified = verifyV1(bytes, payload.toByteArray(), publicKey)
+        if (verified != VerificationResult.Success) return verified
+
+        // The Date header alone is never trusted to adjust the shared clock.
+        fun validAt(now: Double) = start <= now + maxTimestampDriftSeconds && now <= end
+        if (!validAt(AppActorClock.currentEpochSeconds())) {
+            val date = AppActorClock.parseHttpDateEpochSeconds(httpDate)
+            if (date == null || !validAt(date) || !AppActorClock.calibrateToEpochSeconds(date) ||
+                !validAt(AppActorClock.currentEpochSeconds())
+            ) return VerificationResult.TimestampOutOfRange
+        }
+        return VerificationResult.Success
+    }
+
     // ── Nonce-based verification ──
 
     private fun verifyNonceBased(
@@ -309,9 +359,7 @@ internal object AppActorResponseSignatureVerifier {
      * SHA-256 of the body (of no bytes when there is none). As on iOS.
      */
     internal fun requestBinding(method: String, target: String, body: ByteArray): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(body)
-        val hex = digest.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        return "$method\n$target\n$hex"
+        return "$method\n$target\n${sha256Hex(body)}"
     }
 
     private fun saltPayloadBytes(

@@ -29,6 +29,7 @@ internal data class AppActorOfferingsPayloadDTO(
     val currentOffering: AppActorOfferingDTO? = null,
     val offerings: List<AppActorOfferingDTO> = emptyList(),
     val productEntitlements: Map<String, List<String>> = emptyMap(),
+    val experiments: AppActorExperimentSummaryDTO? = null,
 )
 
 @Serializable

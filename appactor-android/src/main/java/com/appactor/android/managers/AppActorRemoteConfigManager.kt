@@ -1,6 +1,9 @@
 package com.appactor.android.managers
 
 import com.appactor.android.backend.client.AppActorBackendClient
+import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
+import com.appactor.android.internal.AppActorClock
+import kotlinx.coroutines.launch
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorRemoteConfigsEnvelopeDTO
@@ -25,8 +28,9 @@ internal class AppActorRemoteConfigManager(
     private val cacheStore: AppActorRemoteConfigsCacheStore,
     private val appVersionProvider: () -> String?,
     private val countryProvider: () -> String?,
-    private val dateProviderMillis: () -> Long = { System.currentTimeMillis() },
+    private val dateProviderMillis: () -> Long = { AppActorClock.currentTimeMillis() },
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
+    private val onExperiments: (AppActorExperimentSummaryDTO, Boolean) -> Unit = { _, _ -> },
 ) {
 
     private val stateLock = ReentrantLock()
@@ -47,9 +51,9 @@ internal class AppActorRemoteConfigManager(
     @Volatile
     private var lastCacheContext: RemoteConfigContext? = null
 
-    suspend fun getRemoteConfigs(appUserId: String): AppActorRemoteConfigs {
+    suspend fun getRemoteConfigs(appUserId: String, forceRefresh: Boolean = false): AppActorRemoteConfigs {
         val appVersion = normalizeOptional(appVersionProvider())
-        val country = normalizeOptional(countryProvider())?.uppercase(Locale.US)
+        val country = countryProvider()?.takeIf { it.matches(Regex("[a-zA-Z]{2}")) }?.uppercase(Locale.ROOT)
         val userContext = RemoteConfigContext(
             appUserId = contextAppUserId(appUserId),
             appVersion = appVersion,
@@ -59,6 +63,35 @@ internal class AppActorRemoteConfigManager(
         val modeContext = ModeContext(appVersion = appVersion, country = country)
 
         val (preferredContext, clearGenerationAtStart) = stateLock.withLock {
+            if (modeDecisions[modeContext] == null) {
+                // Only a response with an explicit mode (or a private response) can seed a cold read.
+                for (candidate in listOf(publicContext, userContext).distinct()) {
+                    val entry = cacheStore.load(candidate.appUserId, appVersion, country) ?: continue
+                    val requires = entry.requiresUserContext ?: continue
+                    if (requires != (candidate.appUserId != null)) continue
+                    requiresUserContextByContext[candidate] = requires
+                    modeDecisions[modeContext] = ModeDecision(
+                        if (requires) FetchMode.RequiresUser else FetchMode.PublicOnly, entry.cachedAtMillis,
+                    )
+                    break
+                }
+            }
+            if (!forceRefresh) {
+                val selected = if (modeDecisions[modeContext]?.mode == FetchMode.RequiresUser) userContext else publicContext
+                val cached = cachedConfigs[selected] ?: if (requiresUserContextByContext[selected] != null) {
+                    storedConfigs(selected, clearGeneration)
+                } else null
+                if (cached != null && (selected.appUserId != null || userContext.appUserId == null ||
+                        requiresUserContextByContext[selected] == false)
+                ) {
+                    lastLoadSource = AppActorDiagnosticsDataSource.Cache
+                    lastCacheContext = selected
+                    if (!isMemoryCacheFreshLocked(selected) && inFlight[publicContext] == null && inFlight[selected] == null) {
+                        refreshInBackgroundLocked(publicContext, userContext)
+                    }
+                    return cached
+                }
+            }
             preferredContextLocked(
                 userContext = userContext,
                 publicContext = publicContext,
@@ -66,7 +99,7 @@ internal class AppActorRemoteConfigManager(
             ) to clearGeneration
         }
         if (preferredContext.appUserId != null) {
-            val configs = resolveContext(preferredContext)
+            val configs = resolveContext(preferredContext, forceRefresh)
             val requiresUserContext = stateLock.withLock {
                 requiresUserContextByContext[preferredContext]
             }
@@ -74,7 +107,7 @@ internal class AppActorRemoteConfigManager(
             return configs
         }
 
-        val probe = runCatching { resolveContext(preferredContext) }.onFailure(::throwIfCancellation)
+        val probe = runCatching { resolveContext(preferredContext, forceRefresh) }.onFailure(::throwIfCancellation)
         val requiresUserContext = stateLock.withLock {
             requiresUserContextByContext[preferredContext]
         }
@@ -87,6 +120,7 @@ internal class AppActorRemoteConfigManager(
             requiresUserContext == true -> refetchWithUserContext(
                 userContext = userContext,
                 publicContext = preferredContext,
+                forceRefresh = forceRefresh,
                 modeContext = modeContext,
             )
 
@@ -97,6 +131,24 @@ internal class AppActorRemoteConfigManager(
                 if (!shouldFallbackToCache(error)) throw error
                 storedConfigs(userContext, clearGenerationAtStart) ?: throw error
             }
+        }
+    }
+
+    private fun refreshInBackgroundLocked(publicContext: RemoteConfigContext, userContext: RemoteConfigContext) {
+        val generation = clearGeneration
+        val probe = startFetchLocked(publicContext)
+        backgroundScope.launch {
+            runCatching {
+                probe.await()
+                val privateRequest = stateLock.withLock {
+                    if (generation != clearGeneration || userContext.appUserId == null ||
+                        requiresUserContextByContext[publicContext] != true
+                    ) return@withLock null
+                    discardPublicProbeCache(publicContext)
+                    inFlight[userContext] ?: startFetchLocked(userContext)
+                }
+                privateRequest?.await()
+            }.onFailure(::throwIfCancellation)
         }
     }
 
@@ -143,10 +195,10 @@ internal class AppActorRemoteConfigManager(
         }
     }
 
-    private suspend fun resolveContext(context: RemoteConfigContext): AppActorRemoteConfigs {
+    private suspend fun resolveContext(context: RemoteConfigContext, forceRefresh: Boolean): AppActorRemoteConfigs {
         val request = stateLock.withLock {
             val cached = cachedConfigs[context]
-            if (cached != null && isMemoryCacheFreshLocked(context)) {
+            if (!forceRefresh && cached != null && isMemoryCacheFreshLocked(context)) {
                 lastLoadSource = AppActorDiagnosticsDataSource.Cache
                 lastCacheContext = context
                 return cached
@@ -183,88 +235,44 @@ internal class AppActorRemoteConfigManager(
         requestGeneration: Long,
     ): AppActorRemoteConfigs {
         return try {
-            val response = backendClient.getRemoteConfigs(
-                appUserId = context.appUserId,
-                appVersion = context.appVersion,
-                country = context.country,
-                eTag = cacheStore.eTag(
-                    appUserId = context.appUserId,
-                    appVersion = context.appVersion,
-                    country = context.country,
-                    forceRefresh = false,
-                ),
-            )
-            ensureGeneration(context, requestGeneration)
-            // A response without the header counts as requiring the user, as it always has; so a
-            // context with no flag is one whose server answer this process hasn't had.
-            recordRequiresUserContext(context, response.remoteConfigRequiresUserContext ?: true)
-            when {
-                response.isNotModified -> {
-                    val cached = stateLock.withLock {
-                        ensureGenerationLocked(context, requestGeneration)
-                        cachedConfigs[context]?.also {
-                            cachedAtMillis[context] = dateProviderMillis()
-                            lastRequestId = response.requestId
-                            lastLoadSource = AppActorDiagnosticsDataSource.Cache
-                            lastCacheContext = context
-                        }
-                    }
-                    cached ?: run {
-                        val cachedValue = (cacheStore.handleNotModified(
-                            appUserId = context.appUserId,
-                            appVersion = context.appVersion,
-                            country = context.country,
-                            rotatedETag = response.eTag,
-                        ) ?: cacheStore.load(
-                            appUserId = context.appUserId,
-                            appVersion = context.appVersion,
-                            country = context.country,
-                        ))?.takeIf { it.payload.isNotBlank() }
-                        if (cachedValue != null) {
-                            decodeCached(
-                                payload = cachedValue.payload,
-                                cachedAtMillis = cachedValue.cachedAtMillis,
-                                requestId = response.requestId,
-                                requestGeneration = requestGeneration,
-                                context = context,
-                            )
-                        } else {
-                            cacheStore.clear(context.appUserId)
-                            val retry = backendClient.getRemoteConfigs(
-                                appUserId = context.appUserId,
-                                appVersion = context.appVersion,
-                                country = context.country,
-                                eTag = null,
-                            )
-                            val body = requireNotNull(retry.body) { "Remote config response body was null." }
-                            val payload = AppActorBackendJson.instance.encodeToString(body)
-                            persistDecoded(
-                                payload = payload,
-                                cachedAtMillis = dateProviderMillis(),
-                                requestId = retry.requestId ?: body.requestId,
-                                requestGeneration = requestGeneration,
-                                context = context,
-                                eTag = retry.eTag,
-                                verified = retry.signatureVerified,
-                            )
-                        }
-                    }
-                }
-
-                else -> {
-                    val body = requireNotNull(response.body) { "Remote config response body was null." }
-                    val payload = AppActorBackendJson.instance.encodeToString(body)
-                    persistDecoded(
-                        payload = payload,
-                        cachedAtMillis = dateProviderMillis(),
-                        requestId = response.requestId ?: body.requestId,
-                        requestGeneration = requestGeneration,
-                        context = context,
-                        eTag = response.eTag,
-                        verified = response.signatureVerified,
-                    )
+            val validator = cacheStore.load(context.appUserId, context.appVersion, context.country)
+            suspend fun request(eTag: String?) = backendClient.getRemoteConfigs(
+                context.appUserId, context.appVersion, context.country, eTag, validator?.bodySha256,
+            ).also { response ->
+                ensureGeneration(context, requestGeneration)
+                response.experiments?.let { onExperiments(it, response.signatureVerified) }
+                val requires = response.remoteConfigRequiresUserContext ?: true
+                stateLock.withLock {
+                    ensureGenerationLocked(context, requestGeneration)
+                    requiresUserContextByContext[context] = requires
+                    updateModeDecision(ModeContext(context.appVersion, context.country), requires)
                 }
             }
+            var response = request(validator?.eTag)
+            if (response.isNotModified) {
+                val entry = stateLock.withLock {
+                    ensureGenerationLocked(context, requestGeneration)
+                    cacheStore.handleNotModified(
+                        context.appUserId, context.appVersion, context.country, response.eTag,
+                        response.remoteConfigRequiresUserContext ?: true,
+                    )
+                }
+                if (entry != null) {
+                    return decodeCached(entry.payload, entry.cachedAtMillis, response.requestId, requestGeneration, context)
+                }
+                response = request(null)
+            }
+            val body = requireNotNull(response.body) { "Remote config response body was null." }
+            persistDecoded(
+                payload = AppActorBackendJson.instance.encodeToString(body),
+                cachedAtMillis = dateProviderMillis(),
+                requestId = response.requestId ?: body.requestId,
+                requestGeneration = requestGeneration,
+                context = context,
+                eTag = response.eTag,
+                verified = response.signatureVerified,
+                bodySha256 = response.bodySha256,
+            )
         } catch (throwable: Throwable) {
             ensureGeneration(context, requestGeneration)
             // A cancelled fetch is not answered from the cache.
@@ -312,6 +320,7 @@ internal class AppActorRemoteConfigManager(
         context: RemoteConfigContext,
         eTag: String?,
         verified: Boolean,
+        bodySha256: String?,
     ): AppActorRemoteConfigs {
         val decoded = AppActorBackendJson.instance.decodeFromString<AppActorRemoteConfigsEnvelopeDTO>(payload)
         val configs = decoded.toModel()
@@ -324,6 +333,8 @@ internal class AppActorRemoteConfigManager(
                 payload = payload,
                 eTag = eTag,
                 verified = verified,
+                bodySha256 = bodySha256,
+                requiresUserContext = requiresUserContextByContext[context],
             )
             ensureGenerationLocked(context, requestGeneration)
             rememberLocked(context, configs, cachedAtMillis, requestId ?: decoded.requestId, AppActorDiagnosticsDataSource.Network)
@@ -407,20 +418,12 @@ internal class AppActorRemoteConfigManager(
     private suspend fun refetchWithUserContext(
         userContext: RemoteConfigContext,
         publicContext: RemoteConfigContext,
+        forceRefresh: Boolean,
         modeContext: ModeContext,
     ): AppActorRemoteConfigs {
         updateModeDecision(modeContext, true)
         discardPublicProbeCache(publicContext)
-        return resolveContext(userContext)
-    }
-
-    private fun recordRequiresUserContext(
-        context: RemoteConfigContext,
-        requiresUserContext: Boolean,
-    ) {
-        stateLock.withLock {
-            requiresUserContextByContext[context] = requiresUserContext
-        }
+        return resolveContext(userContext, forceRefresh)
     }
 
     private fun discardPublicProbeCache(context: RemoteConfigContext) {
@@ -440,7 +443,7 @@ internal class AppActorRemoteConfigManager(
 
     private fun isMemoryCacheFreshLocked(context: RemoteConfigContext): Boolean {
         val cachedAt = cachedAtMillis[context] ?: return false
-        return dateProviderMillis() - cachedAt < CACHE_TTL_MILLIS
+        return dateProviderMillis() - cachedAt in -CACHE_TTL_MILLIS until CACHE_TTL_MILLIS
     }
 
     private fun ensureGeneration(

@@ -87,6 +87,7 @@ internal class AppActorCustomerManager(
             envelope = body.copy(appUserId = finalAppUserId),
             eTag = response.eTag,
             verified = response.signatureVerified,
+            pollTtl = response.customerPollTtl,
         )
         return newer ?: mapped.copy(
             appUserId = finalAppUserId,
@@ -141,6 +142,7 @@ internal class AppActorCustomerManager(
             envelope = body.toCustomerEnvelope(finalAppUserId),
             eTag = response.eTag,
             verified = response.signatureVerified,
+            pollTtl = response.customerPollTtl,
         )
         val customerInfo = newer ?: mapped.copy(
             appUserId = finalAppUserId,
@@ -213,7 +215,7 @@ internal class AppActorCustomerManager(
                 // A 304 only validates the representation sent with this request.
                 val current = cacheStore.load(appUserId)
                 val cached = if (eTag != null && current?.eTag == eTag) {
-                    cacheStore.handleNotModified(appUserId, response.eTag)
+                    cacheStore.handleNotModified(appUserId, response.eTag, response.customerPollTtl?.coerceIn(300L, 86400L))
                 } else current
                 if (cached != null) {
                     val decoded = decodeCachedCustomer(appUserId, cached.payload)
@@ -289,7 +291,9 @@ internal class AppActorCustomerManager(
         cacheStore.resetFreshness(appUserId)
     }
 
-    fun clearCache(appUserId: String) {
+    fun clearCache(appUserId: String) = invalidateCustomerInfoCache(appUserId)
+
+    internal fun invalidateCustomerInfoCache(appUserId: String) {
         synchronized(cacheLock) {
             clearGeneration[appUserId] = (clearGeneration[appUserId] ?: 0L) + 1
             inFlight.remove(appUserId)?.cancel()
@@ -301,7 +305,12 @@ internal class AppActorCustomerManager(
 
     fun isCustomerCacheFresh(appUserId: String): Boolean {
         val cached = cacheStore.load(appUserId) ?: return false
-        return !cached.freshnessReset && isCacheFresh(cached.cachedAtMillis)
+        if (cached.freshnessReset || cached.verification != AppActorVerificationResult.Verified) return false
+        val info = runCatching { decodeCachedCustomer(appUserId, cached.payload) }.getOrNull() ?: return false
+        if (info.appUserId != appUserId) return false
+        val ttl = cached.customerPollTtl ?: defaultPollSeconds(appUserId, info)
+        val age = dateProviderMillis() - cached.cachedAtMillis
+        return age in -AppActorOfflineEntitlementManager.MAX_CLOCK_BACKWARD_DRIFT_MILLIS until ttl.coerceIn(300L, 86400L) * 1000L
     }
 
     suspend fun activeEntitlementKeysOffline(appUserId: String): Set<String> {
@@ -325,6 +334,7 @@ internal class AppActorCustomerManager(
         eTag: String?,
         verified: Boolean,
         info: AppActorCustomerInfo,
+        pollTtl: Long? = null,
     ): AppActorCustomerInfo? = synchronized(cacheLock) {
         val current = cacheStore.load(appUserId)?.let { cached ->
             runCatching { decodeCachedCustomer(appUserId, cached.payload).copy(verification = cached.verification) }
@@ -339,6 +349,8 @@ internal class AppActorCustomerManager(
             payload = AppActorBackendJson.instance.encodeToString(envelope),
             eTag = eTag,
             verified = verified,
+            customerPollTtl = (pollTtl ?: envelope.recommendedRefreshSeconds ?: defaultPollSeconds(appUserId, info))
+                .coerceIn(300L, 86400L),
         )
         lastLoadSource = AppActorDiagnosticsDataSource.Network
         null
@@ -360,6 +372,7 @@ internal class AppActorCustomerManager(
             envelope = body.copy(appUserId = info.appUserId),
             eTag = response.eTag,
             verified = response.signatureVerified,
+            pollTtl = response.customerPollTtl,
             info = info,
         ) ?: info
     }
@@ -372,9 +385,10 @@ internal class AppActorCustomerManager(
         }.getOrNull()
     }
 
-    private fun isCacheFresh(cachedAtMillis: Long): Boolean {
-        val ageMillis = dateProviderMillis() - cachedAtMillis
-        return ageMillis in -AppActorOfflineEntitlementManager.MAX_CLOCK_BACKWARD_DRIFT_MILLIS until FOREGROUND_TTL_MILLIS
+    private fun defaultPollSeconds(appUserId: String, info: AppActorCustomerInfo): Long {
+        val frequent = !isAnonymousAppUserId(appUserId) || info.activeEntitlements.isNotEmpty() ||
+            info.subscriptions.values.any { it.status in setOf("grace", "grace_period", "billing_retry") }
+        return if (frequent) 300L else 21600L
     }
 
     private fun isWithinOfflineGrace(cachedAtMillis: Long): Boolean {
@@ -383,9 +397,6 @@ internal class AppActorCustomerManager(
             AppActorOfflineEntitlementManager.CUSTOMER_CACHE_TTL_MILLIS
     }
 
-    private companion object {
-        const val FOREGROUND_TTL_MILLIS: Long = 5 * 60 * 1_000
-    }
 }
 
 private fun AppActorLoginResponseDTO.toCustomerEnvelope(appUserId: String): AppActorCustomerEnvelopeDTO {

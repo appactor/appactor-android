@@ -13,6 +13,7 @@ import com.appactor.android.backend.dto.decodeFallbackOfferings
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.billing.GooglePlayStoreAdapter
+import com.appactor.android.internal.runtime.canSkipCustomerPoll
 import com.appactor.android.internal.runtime.AppActorCallbackState
 import com.appactor.android.internal.runtime.AppActorLifecycleCoordinator
 import com.appactor.android.internal.runtime.AppActorLifecycleCoordinatorHost
@@ -609,10 +610,13 @@ public object AppActor {
         val currentRuntime = requireConfiguredRuntime()
         val appUserId = currentRuntime.identityStore.currentAppUserId
             ?: currentRuntime.identityStore.ensureAppUserId()
-        currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(
-            appUserId = appUserId,
-            forceRefresh = forceRefresh,
-        )
+        if (!forceRefresh && currentRuntime.offeringsManager.hasCompatibleDiskCache()) {
+            currentRuntime.scope.launch {
+                currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(appUserId)
+            }
+        } else {
+            currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(appUserId, forceRefresh)
+        }
         return currentRuntime.offeringsManager.getOfferings(forceRefresh = forceRefresh).also {
             persistOfferingsSource(
                 runtimeSessionId = currentRuntime.sessionId,
@@ -1183,7 +1187,7 @@ public object AppActor {
             if (snapshot.runtime.sessionId != runtimeState.sessionId) {
                 return@executeGuardedRead null
             }
-            if (snapshot.runtime.customerManager.isCustomerCacheFresh(snapshot.appUserId)) {
+            if (snapshot.runtime.canSkipCustomerPoll(snapshot.appUserId)) {
                 return@executeGuardedRead null
             }
             val info = snapshot.runtime.customerManager.getCustomerInfo(

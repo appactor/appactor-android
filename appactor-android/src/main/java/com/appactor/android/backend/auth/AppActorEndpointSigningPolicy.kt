@@ -4,7 +4,7 @@ package com.appactor.android.backend.auth
  * Determines whether an endpoint requires a nonce for response signing.
  *
  * Nonce-required endpoints get per-request replay protection.
- * Nonce-free endpoints get salt-based signing, enabling CDN caching.
+ * Nonce-free endpoints use legacy salt signing or catalog-v1.
  */
 internal enum class AppActorEndpointSigningPolicy {
     NonceRequired,
@@ -19,8 +19,10 @@ internal enum class AppActorEndpointSigningPolicy {
             "/v1/remote-config",
         )
 
+        fun isCatalog(path: String): Boolean = path.contains("/v1/public/catalog/")
+
         fun forPath(path: String): AppActorEndpointSigningPolicy {
-            return if (nonceFreePathSuffixes.any { path.endsWith(it) }) NonceFree else NonceRequired
+            return if (isCatalog(path) || nonceFreePathSuffixes.any { path.endsWith(it) }) NonceFree else NonceRequired
         }
     }
 }

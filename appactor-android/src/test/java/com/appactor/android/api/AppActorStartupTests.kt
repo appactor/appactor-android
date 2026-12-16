@@ -115,27 +115,29 @@ class AppActorStartupTests {
     fun `configure does not wait for startup offerings enrichment to finish`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val queryStarted = CountDownLatch(1)
-        val releaseQuery = CountDownLatch(1)
+        val releaseStartup = CountDownLatch(1)
         val fakeStoreAdapter = FakeStoreAdapter(
             queryProductDetailsStarted = queryStarted,
-            releaseQueryProductDetails = releaseQuery,
+            releaseQueryProductDetails = releaseStartup,
             resolvedProducts = startupFixtureProducts(),
         )
         AppActor.storeAdapterFactory = { fakeStoreAdapter }
 
         TestBackendServer { request ->
-            when (val path = request.path?.substringBefore("?")) {
-                "/v1/payment/offerings" -> jsonResponse(startupOfferingsFixture())
-
-                else -> if (path?.startsWith("/v1/customers/") == true) {
+            val path = request.path.orEmpty().substringBefore("?")
+            when {
+                path.startsWith("/v1/public/catalog/") && path.endsWith("/offerings") ->
+                    jsonResponse(startupOfferingsFixture())
+                path.startsWith("/v1/customers/") -> {
+                    // Customer refresh runs independently of Play enrichment.
+                    releaseStartup.await(15, TimeUnit.SECONDS)
                     val appUserId = path.substringAfter("/v1/customers/")
                     customerEnvelope(
                         requestId = "req_customer_startup_non_blocking",
                         appUserId = appUserId,
                     ).let(::jsonResponse)
-                } else {
-                    jsonResponse("{}", 404)
                 }
+                else -> jsonResponse("{}", 404)
             }
         }.use { backend ->
             val configureFinished = CountDownLatch(1)
@@ -160,15 +162,16 @@ class AppActorStartupTests {
                 }
             }.start()
 
-            assertTrue(queryStarted.await(5, TimeUnit.SECONDS))
-            assertTrue(configureFinished.await(5, TimeUnit.SECONDS))
-            configureError.get()?.let { throw AssertionError("configure failed", it) }
-
-            assertEquals("user_android_123", AppActor.appUserId)
-            assertNull(AppActor.customerInfo.appUserId)
-            assertNull(AppActor.cachedOfferings)
-
-            releaseQuery.countDown()
+            try {
+                assertTrue(queryStarted.await(5, TimeUnit.SECONDS))
+                assertTrue(configureFinished.await(5, TimeUnit.SECONDS))
+                configureError.get()?.let { throw AssertionError("configure failed", it) }
+                assertEquals("user_android_123", AppActor.appUserId)
+                assertNull(AppActor.customerInfo.appUserId)
+                assertNull(AppActor.cachedOfferings)
+            } finally {
+                releaseStartup.countDown()
+            }
             withTimeout(5_000L) {
                 while (AppActor.cachedOfferings == null) {
                     kotlinx.coroutines.delay(10)

@@ -28,6 +28,10 @@ internal class AppActorExperimentCacheStore(
         eTagManager.clear(AppActorCacheResource.Experiments(appUserId))
     }
 
+    fun clearAssignments() {
+        eTagManager.clearPrefix("experiments_")
+    }
+
     fun loadStickyToken(appUserId: String): String? {
         if (appUserId.isBlank()) return null
         val resource = AppActorCacheResource.ExperimentSticky(

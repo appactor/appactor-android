@@ -23,22 +23,26 @@ internal class AppActorCustomerCacheStore(
         payload: String,
         eTag: String?,
         verified: Boolean,
+        customerPollTtl: Long? = null,
     ) {
         eTagManager.storeFresh(
             resource = AppActorCacheResource.Customer(appUserId),
             payload = payload,
             eTag = eTag,
             verified = verified,
+            customerPollTtl = customerPollTtl,
         )
     }
 
     fun handleNotModified(
         appUserId: String,
         rotatedETag: String? = null,
+        customerPollTtl: Long? = null,
     ): AppActorCachedValue? {
         return eTagManager.handleNotModified(
             resource = AppActorCacheResource.Customer(appUserId),
             rotatedETag = rotatedETag,
+            customerPollTtl = customerPollTtl,
         )
     }
 
