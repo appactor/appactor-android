@@ -33,7 +33,10 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -48,6 +51,69 @@ class AppActorCustomerManagerTests {
 
     private val context: Context
         get() = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun `a delayed 304 cannot rotate a newer seed etag`() = runBlocking {
+        val client = mockk<AppActorBackendClient>()
+        coEvery { client.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+        val manager = createCustomerManager(client)
+        val user = "user_android_123"
+        val old = fixtureCustomer("fixtures/backend/customer_android_active.json")
+        val newer = fixtureCustomer("fixtures/backend/customer_android_expired.json")
+        manager.seedEnvelope(user, old, "old", true, emptyMap())
+        coEvery { client.getCustomer(user, "old") } coAnswers {
+            manager.seedEnvelope(user, newer, "new", true, emptyMap())
+            AppActorBackendHttpResponse(null, 304, eTag = "rotated-old", isNotModified = true)
+        }
+        coEvery { client.getCustomer(user, "new") } returns freshCustomerResponse(newer)
+        assertEquals(newer.requestId, manager.getCustomerInfo(user).requestId)
+        manager.getCustomerInfo(user)
+        coVerify(exactly = 1) { client.getCustomer(user, "new") }
+    }
+
+    @Test
+    fun `older GET and seed cannot replace a newer customer or etag`() = runBlocking {
+        val client = mockk<AppActorBackendClient>()
+        coEvery { client.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+        val manager = createCustomerManager(client)
+        val user = "user_android_123"
+        val old = fixtureCustomer("fixtures/backend/customer_android_active.json")
+        val newer = fixtureCustomer("fixtures/backend/customer_android_expired.json")
+        coEvery { client.getCustomer(user, any()) } returns freshCustomerResponse(old)
+        manager.seedEnvelope(user, newer, "new", true, emptyMap())
+        assertEquals(newer.requestId, manager.getCustomerInfo(user).requestId)
+        assertEquals(newer.requestId, manager.seedEnvelope(user, old, "old", true, emptyMap()).requestId)
+        assertEquals(newer.requestId, manager.cachedInfo(user)?.requestId)
+        manager.getCustomerInfo(user)
+        coVerify(exactly = 2) { client.getCustomer(user, "new") }
+    }
+
+    @Test
+    fun `clear cancels shared GET and fences late forced responses`() = runBlocking {
+        val client = mockk<AppActorBackendClient>()
+        coEvery { client.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+        val manager = createCustomerManager(client)
+        val user = "user_android_123"
+        val response = freshCustomerResponse(fixtureCustomer("fixtures/backend/customer_android_active.json"))
+        for (forced in listOf(false, true)) {
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            coEvery { client.getCustomer(user, any()) } coAnswers {
+                started.complete(Unit)
+                release.await()
+                response
+            }
+            val request = async { runCatching { manager.getCustomerInfo(user, forced) } }
+            withTimeout(5000) { started.await() }
+            manager.clearCache(user)
+            try {
+                assertTrue(withTimeout(5000) { request.await() }.isFailure)
+            } finally {
+                release.complete(Unit)
+            }
+            assertEquals(null, manager.cachedInfo(user))
+        }
+    }
 
     @Test
     fun `identify seeds cache and updates identity`() = runBlocking {

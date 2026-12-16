@@ -122,14 +122,14 @@ internal class AppActorReceiptQueueDrainer(
         incoming: AppActorReceiptQueueItem,
         productEntitlements: Map<String, List<String>>,
     ): AppActorReceiptQueueItem? {
-        if (!existing.isRecoverableDeadLetter) {
+        if (!existing.isRecoverableDeadLetter || existing.ownerAfterSighting(incoming) != incoming.appUserId) {
             return null
         }
 
         val now = dateProviderMillis()
         val adoptClientContext = shouldAdoptDeadLetterClientPurchaseContext(existing, incoming)
         val baseline = existing.copy(
-            appUserId = existing.ownerAfterSighting(incoming.appUserId),
+            appUserId = incoming.appUserId,
             environment = incoming.environment,
             purchaseState = incoming.purchaseState,
             orderId = incoming.orderId ?: existing.orderId,
@@ -275,6 +275,8 @@ internal class AppActorReceiptQueueDrainer(
                         scheduleRetryOrDeadLetter(finishItem, null, "finish_failed", "Play finalization failed")
                     }
                     val envelope = AppActorCustomerEnvelopeDTO(
+                        snapshotDate = body.snapshotDate,
+                        requestDate = body.requestDate, requestDateMs = body.requestDateMs,
                         requestId = result.requestId, appUserId = normalizedItem.appUserId, customer = customerDTO,
                     )
                     val customerInfo = customerManager.seedEnvelope(

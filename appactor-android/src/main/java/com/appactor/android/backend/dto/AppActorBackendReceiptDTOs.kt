@@ -47,6 +47,9 @@ internal data class AppActorGoogleReceiptResponseDTO(
     val retryAfterSeconds: Double? = null,
     val acknowledgePurchase: Boolean? = null,
     val consumePurchase: Boolean? = null,
+    val requestDate: String? = null,
+    val requestDateMs: Long? = null,
+    val snapshotDate: String? = null,
 ) : AppActorRequestIdCarrier
 
 internal sealed interface AppActorGoogleReceiptPostResult {

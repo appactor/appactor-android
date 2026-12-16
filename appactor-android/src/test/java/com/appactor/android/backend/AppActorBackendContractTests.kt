@@ -17,6 +17,7 @@ import com.appactor.android.models.AppActorPackageType
 import com.appactor.android.models.AppActorProductType
 import com.appactor.android.models.AppActorStore
 import com.appactor.android.models.AppActorSubscriptionStatus
+import com.appactor.android.models.isSnapshotOlderThan
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -26,6 +27,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppActorBackendContractTests {
+
+    @Test
+    fun `snapshot date takes priority over later request time only for the same user`() {
+        val customer = AppActorBackendJson.instance.decodeFromString<AppActorCustomerEnvelopeDTO>(
+            """{"appUserId":"a","customer":{},"snapshotDate":"2026-01-01T00:00:00Z","requestDate":"2026-01-03T00:00:00Z"}"""
+        ).toModel()
+        val newer = customer.copy(snapshotDate = java.time.Instant.parse("2026-01-02T00:00:00Z"))
+        assertTrue(customer.isSnapshotOlderThan(newer))
+        assertFalse(newer.isSnapshotOlderThan(customer))
+        assertFalse(customer.isSnapshotOlderThan(newer.copy(appUserId = "b")))
+    }
+
+    @Test
+    fun `explicit renewal flags override status in both directions`() {
+        val dto = AppActorBackendJson.instance.decodeFromString<AppActorCustomerEnvelopeDTO>(
+            """{"customer":{"entitlements":{
+                "lifetime":{"isActive":true,"status":"active","willRenew":false},
+                "monthly":{"status":"active","unsubscribeDetectedAt":"2026-01-01T00:00:00Z","willRenew":true}
+            }}}"""
+        )
+        val entitlements = dto.toModel().entitlements
+        assertFalse(entitlements.getValue("lifetime").willRenew)
+        assertTrue(entitlements.getValue("monthly").willRenew)
+    }
+
+    @Test
+    fun `promotional ownership and non renewing products retain their wire values`() {
+        val entitlement = AppActorEntitlementDTO(ownershipType = "promotional").toModel("pro")
+        assertEquals("promotional", entitlement.ownershipType.wireValue)
+        val type = "non_renewing_subscription"
+        assertEquals(type, AppActorProductType.fromWireValue(type).wireValue)
+    }
+
+    @Test
+    fun `customer receipt and restore snapshots retain server dates`() {
+        val json = AppActorBackendJson.instance
+        val body = """{"customer":{},"requestDateMs":1710000000000,"status":"ok"}"""
+        val expected = java.time.Instant.ofEpochMilli(1710000000000)
+        val receipt = json.decodeFromString<AppActorGoogleReceiptResponseDTO>(body).toResult()
+        val restore = json.decodeFromString<AppActorGoogleRestoreResponseDTO>(
+            """{"customer":{},"requestDate":"$expected"}"""
+        ).toResult()
+        for (info in listOf(
+            json.decodeFromString<AppActorCustomerEnvelopeDTO>(body).toModel(),
+            (receipt as AppActorGoogleReceiptPostResult.Success).customerInfo,
+            restore.customerInfo,
+        )) {
+            assertEquals(expected, info?.requestDate)
+            assertEquals(expected, info?.snapshotDate)
+        }
+    }
 
     @Test
     fun `offerings fixture decodes and maps to public model`() {

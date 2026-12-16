@@ -34,6 +34,7 @@ import com.appactor.android.models.AppActorAttributesValidation
 import com.appactor.android.models.AppActorConfigValue
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
+import com.appactor.android.models.isSnapshotOlderThan
 import com.appactor.android.models.AppActorDebugCategory
 import com.appactor.android.models.AppActorDiagnosticsDataSource
 import com.appactor.android.models.AppActorEntitlementInfo
@@ -839,7 +840,11 @@ public object AppActor {
 
     public suspend fun activeEntitlementKeysOffline(): Set<String> {
         val snapshot = captureOperationSnapshot(resolveAppUserId = true)
-        return snapshot.runtime.customerManager.activeEntitlementKeysOffline(snapshot.appUserId)
+        val keys = snapshot.runtime.customerManager.activeEntitlementKeysOffline(snapshot.appUserId)
+        return transitionMutex.withLock {
+            val current = runtimeIfCurrentLocked(snapshot)
+            if (current?.identityStore?.currentAppUserId == snapshot.appUserId) keys else emptySet()
+        }
     }
 
     /**
@@ -1264,6 +1269,7 @@ public object AppActor {
             if (latestRuntime?.sessionId != currentRuntime.sessionId) {
                 return@synchronized null
             }
+            if (info.isSnapshotOlderThan(latestRuntime.lastCustomerInfo)) return@synchronized null
             // A 304 refresh brings the same info with only a new requestId. As on iOS that is no
             // change: the flow keeps its value, and a listener that has already been called with
             // this info isn't called again; one that re-fetches would otherwise loop.

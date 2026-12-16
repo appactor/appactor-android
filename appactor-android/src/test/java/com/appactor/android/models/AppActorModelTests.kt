@@ -5,8 +5,32 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
 
 class AppActorModelTests {
+
+    @Test
+    fun `grace period honors the later expiry and trusts active status without a deadline`() {
+        val past = Instant.EPOCH
+        val future = Instant.parse("2099-01-01T00:00:00Z")
+        fun check(expiry: Instant, grace: Instant?, active: Boolean, expected: Boolean) {
+            val entitlement = AppActorEntitlementInfo(
+                "premium", active, expirationDate = expiry, gracePeriodExpiresAt = grace,
+                subscriptionStatus = AppActorSubscriptionStatus.GracePeriod,
+            )
+            val subscription = AppActorSubscriptionInfo(
+                "monthly", "pro", isActive = active, expiresDate = expiry,
+                gracePeriodExpiresAt = grace, status = "grace",
+            )
+            assertEquals(expected, entitlement.isActive)
+            assertEquals(expected, subscription.isActive)
+        }
+        check(past, future, true, true)
+        check(past, past, true, false)
+        check(future, past, true, true)
+        check(past, null, true, true)
+        check(past, null, false, false)
+    }
 
     @Test
     fun `store maps known wire value`() {

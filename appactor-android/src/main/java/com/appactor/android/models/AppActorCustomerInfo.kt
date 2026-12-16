@@ -34,3 +34,10 @@ public data class AppActorCustomerInfo(
         public val empty: AppActorCustomerInfo = AppActorCustomerInfo()
     }
 }
+
+internal fun AppActorCustomerInfo.isSnapshotOlderThan(current: AppActorCustomerInfo): Boolean {
+    if (appUserId != current.appUserId || current.isComputedOffline) return false
+    val currentDate = current.snapshotDate ?: current.requestDate ?: return false
+    val incomingDate = snapshotDate ?: requestDate ?: return true
+    return incomingDate.isBefore(currentDate)
+}

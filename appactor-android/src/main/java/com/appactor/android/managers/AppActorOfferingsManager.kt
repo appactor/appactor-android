@@ -29,6 +29,7 @@ import com.appactor.android.models.AppActorOfferings
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorPackageType
 import com.appactor.android.models.AppActorProductType
+import com.appactor.android.models.isOneTime
 import com.appactor.android.models.AppActorStore
 import com.appactor.android.models.appActorStoreLookupProductId
 import kotlinx.coroutines.CompletableDeferred
@@ -711,6 +712,7 @@ internal class AppActorOfferingsManager(
     ): AppActorProductType {
         val packageKind = AppActorPackageType.fromServerValue(packageType)
         return when {
+            productType == AppActorProductType.NonRenewingSubscription.wireValue -> AppActorProductType.NonRenewingSubscription
             !basePlanId.isNullOrBlank() || !offerId.isNullOrBlank() -> AppActorProductType.Subscription
             packageKind == AppActorPackageType.Weekly ||
                 packageKind == AppActorPackageType.Monthly ||
@@ -814,8 +816,7 @@ private fun AppActorOfferings.toOfflineProductCatalog(): AppActorOfflineProductC
         .flatMap { offering -> offering.packages.asSequence() }
         .filter { appActorPackage ->
             appActorPackage.store == AppActorStore.PlayStore &&
-                (appActorPackage.productType == AppActorProductType.Consumable ||
-                    appActorPackage.productType == AppActorProductType.NonConsumable)
+                appActorPackage.productType.isOneTime
         }
         .groupBy { appActorPackage ->
             AppActorOfflineProductCatalog.oneTimeKey(
@@ -855,6 +856,8 @@ private fun AppActorOfferingsEnvelopeDTO.toOfflineProductCatalog(): AppActorOffl
         .mapNotNull { (productRef, packageType) ->
             val packageKind = AppActorPackageType.fromServerValue(packageType)
             val productType = when {
+                productRef.productType == AppActorProductType.NonRenewingSubscription.wireValue ->
+                    AppActorProductType.NonRenewingSubscription
                 !productRef.basePlanId.isNullOrBlank() || !productRef.offerId.isNullOrBlank() -> {
                     AppActorProductType.Subscription
                 }
@@ -868,9 +871,7 @@ private fun AppActorOfferingsEnvelopeDTO.toOfflineProductCatalog(): AppActorOffl
                 packageKind == AppActorPackageType.Consumable -> AppActorProductType.Consumable
                 else -> AppActorProductType.fromWireValue(productRef.productType)
             }
-            if (productType == AppActorProductType.Consumable ||
-                productType == AppActorProductType.NonConsumable
-            ) {
+            if (productType.isOneTime) {
                 AppActorOfflineProductCatalog.oneTimeKey(
                     appActorStoreLookupProductId(
                         productId = productRef.productId,

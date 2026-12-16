@@ -396,13 +396,17 @@ class AppActorReceiptQueueStoreTests {
     }
 
     @Test
-    fun `upsert moves a receipt no purchase flow captured to the newer user`() {
+    fun `passive sightings without a matching account cannot transfer a queued receipt`() {
         val store = AppActorAtomicJsonReceiptQueueStore(context, tempDirectory("queue-unbound-owner"))
         val seen = queueItem().copy(appUserId = "appactor-anon-old", clientDeliverySource = "transaction_updates")
         store.upsert(seen)
 
         store.upsert(queueItem().copy(appUserId = "user_b", clientDeliverySource = "foreground_sync"))
 
+        assertEquals(seen.appUserId, store.get(seen.key)?.appUserId)
+        store.upsert(seen.copy(appUserId = "user_b", obfuscatedAccountId = "unrelated"))
+        assertEquals(seen.appUserId, store.get(seen.key)?.appUserId)
+        store.upsert(seen.copy(appUserId = "user_b", sourceIntent = "restore", clientDeliverySource = "restore_flow"))
         assertEquals("user_b", store.get(seen.key)?.appUserId)
     }
 

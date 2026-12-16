@@ -23,6 +23,7 @@ internal data class AppActorCustomerEnvelopeDTO(
     override val requestId: String? = null,
     val appUserId: String? = null,
     val customer: AppActorCustomerDTO,
+    val snapshotDate: String? = null,
 ) : AppActorRequestIdCarrier
 
 internal object AppActorCustomerEnvelopeDTOSerializer : KSerializer<AppActorCustomerEnvelopeDTO> {
@@ -43,6 +44,7 @@ internal object AppActorCustomerEnvelopeDTOSerializer : KSerializer<AppActorCust
         val customer = jsonDecoder.json.decodeFromJsonElement(AppActorCustomerDTO.serializer(), customerElement)
 
         return AppActorCustomerEnvelopeDTO(
+            snapshotDate = objectValue["snapshotDate"]?.jsonPrimitive?.contentOrNull,
             requestDate = requestDate,
             requestDateMs = requestDateMs,
             requestId = requestId,
@@ -58,6 +60,7 @@ internal object AppActorCustomerEnvelopeDTOSerializer : KSerializer<AppActorCust
         val jsonEncoder = encoder as? JsonEncoder
             ?: throw SerializationException("AppActorCustomerEnvelopeDTO only supports JSON encoding.")
         val content = buildMap<String, kotlinx.serialization.json.JsonElement> {
+            value.snapshotDate?.let { put("snapshotDate", jsonEncoder.json.encodeToJsonElement(it)) }
             value.requestDate?.let { put("requestDate", jsonEncoder.json.encodeToJsonElement(it)) }
             value.requestDateMs?.let { put("requestDateMs", jsonEncoder.json.encodeToJsonElement(it)) }
             value.requestId?.let { put("requestId", jsonEncoder.json.encodeToJsonElement(it)) }
@@ -77,10 +80,12 @@ internal data class AppActorCustomerDTO(
     val entitlements: Map<String, AppActorEntitlementDTO> = emptyMap(),
     val subscriptions: Map<String, AppActorSubscriptionDTO> = emptyMap(),
     val nonSubscriptions: Map<String, List<AppActorNonSubscriptionDTO>> = emptyMap(),
+    val snapshotDate: String? = null,
 )
 
 @Serializable
 internal data class AppActorEntitlementDTO(
+    val willRenew: Boolean? = null,
     val isActive: Boolean = false,
     val status: String? = null,
     val expiresAt: String? = null,

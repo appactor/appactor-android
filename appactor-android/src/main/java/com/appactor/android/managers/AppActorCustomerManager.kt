@@ -16,6 +16,7 @@ import com.appactor.android.internal.AppActorClock
 import com.appactor.android.internal.AppActorSDK
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
+import com.appactor.android.models.isSnapshotOlderThan
 import com.appactor.android.models.AppActorDiagnosticsDataSource
 import com.appactor.android.models.AppActorVerificationResult
 import com.appactor.android.storage.AppActorFoldedAppUser
@@ -23,10 +24,12 @@ import com.appactor.android.storage.isAnonymousAppUserId
 import com.appactor.android.internal.runtime.appActorBackgroundScope
 import com.appactor.android.internal.runtime.launchSharedRequest
 import com.appactor.android.internal.runtime.throwIfCancellation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import java.util.Locale
 
 internal class AppActorCustomerManager(
@@ -41,7 +44,9 @@ internal class AppActorCustomerManager(
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
 ) {
 
-    private val inflightMutex = Mutex()
+    private val cacheLock = Any()
+    private val clearGeneration = mutableMapOf<String, Long>()
+    private val forcedGets = mutableMapOf<Job, String>()
     private val inFlight = linkedMapOf<String, CompletableDeferred<AppActorCustomerInfo>>()
     @Volatile
     private var lastLoadSource: AppActorDiagnosticsDataSource? = null
@@ -76,14 +81,14 @@ internal class AppActorCustomerManager(
         val finalAppUserId = body.appUserId ?: resolvedAppUserId
         identityStore.setAppUserId(finalAppUserId)
         identityStore.setLastRequestId(response.requestId)
-        saveEnvelope(
+        val newer = saveEnvelope(
             appUserId = finalAppUserId,
+            info = mapped,
             envelope = body.copy(appUserId = finalAppUserId),
             eTag = response.eTag,
             verified = response.signatureVerified,
         )
-        lastLoadSource = AppActorDiagnosticsDataSource.Network
-        return mapped.copy(
+        return newer ?: mapped.copy(
             appUserId = finalAppUserId,
             verification = AppActorVerificationResult.from(response.signatureVerified),
         )
@@ -130,14 +135,14 @@ internal class AppActorCustomerManager(
         } else null
         identityStore.setAppUserId(finalAppUserId, fold)
         identityStore.setLastRequestId(response.requestId ?: body.requestId)
-        saveEnvelope(
+        val newer = saveEnvelope(
             appUserId = finalAppUserId,
+            info = mapped,
             envelope = body.toCustomerEnvelope(finalAppUserId),
             eTag = response.eTag,
             verified = response.signatureVerified,
         )
-        lastLoadSource = AppActorDiagnosticsDataSource.Network
-        val customerInfo = mapped.copy(
+        val customerInfo = newer ?: mapped.copy(
             appUserId = finalAppUserId,
             requestId = response.requestId ?: mapped.requestId,
             verification = AppActorVerificationResult.from(response.signatureVerified),
@@ -158,20 +163,34 @@ internal class AppActorCustomerManager(
         // Never writes the identity: a fetch can outlive the session it was made for (a reset or
         // logout while it is in flight), and would then restore the previous user.
         if (forceRefresh) {
-            return fetchCustomerInfo(appUserId, forceRefresh = true)
+            // Cancel only this operation on clear, never the caller's own job.
+            return coroutineScope {
+                val job = coroutineContext.job
+                val generation = synchronized(cacheLock) {
+                    forcedGets[job] = appUserId
+                    clearGeneration[appUserId]
+                }
+                try {
+                    fetchCustomerInfo(appUserId, forceRefresh = true, generation)
+                } finally {
+                    synchronized(cacheLock) { forcedGets.remove(job) }
+                }
+            }
         }
-        val task = inflightMutex.withLock {
+        val task = synchronized(cacheLock) {
             inFlight[appUserId] ?: CompletableDeferred<AppActorCustomerInfo>().also { task ->
                 inFlight[appUserId] = task
-                backgroundScope.launchSharedRequest(
+                val generation = clearGeneration[appUserId]
+                val job = backgroundScope.launchSharedRequest(
                     request = task,
                     cleanup = {
-                        inflightMutex.withLock {
+                        synchronized(cacheLock) {
                             if (inFlight[appUserId] === task) inFlight.remove(appUserId)
                         }
                     },
-                    block = { fetchCustomerInfo(appUserId, forceRefresh = false) },
+                    block = { fetchCustomerInfo(appUserId, forceRefresh = false, generation) },
                 )
+                task.invokeOnCompletion { if (task.isCancelled) job.cancel() }
             }
         }
         return task.await()
@@ -180,36 +199,41 @@ internal class AppActorCustomerManager(
     private suspend fun fetchCustomerInfo(
         appUserId: String,
         forceRefresh: Boolean,
+        generation: Long?,
     ): AppActorCustomerInfo {
+        fun checkGeneration() {
+            if (clearGeneration[appUserId] != generation) throw CancellationException("Customer cache cleared")
+        }
         return try {
-            val response = backendClient.getCustomer(
-                appUserId = appUserId,
-                eTag = cacheStore.eTag(appUserId = appUserId, forceRefresh = forceRefresh),
-            )
-            when {
-                response.isNotModified -> {
-                    val cached = cacheStore.handleNotModified(appUserId = appUserId, rotatedETag = response.eTag)
-                        ?: cacheStore.load(appUserId)
-                    if (cached != null && cached.payload.isNotBlank()) {
-                        val decoded = decodeCachedCustomer(appUserId, cached.payload)
-                        lastLoadSource = AppActorDiagnosticsDataSource.Cache
-                        decoded.copy(
-                            requestId = response.requestId ?: decoded.requestId,
-                            verification = cached.verification,
-                        )
-                    } else {
-                        // 304 but cache is missing/empty/corrupt — clear ETag and retry fresh 200.
-                        cacheStore.clear(appUserId)
-                        val retry = backendClient.getCustomer(appUserId = appUserId, eTag = null)
-                        processFreshResponse(appUserId, retry)
-                    }
+            val eTag = cacheStore.eTag(appUserId, forceRefresh)
+            val response = backendClient.getCustomer(appUserId, eTag)
+            synchronized(cacheLock) {
+                checkGeneration()
+                if (!response.isNotModified) return processFreshResponse(appUserId, response)
+                // A 304 only validates the representation sent with this request.
+                val current = cacheStore.load(appUserId)
+                val cached = if (eTag != null && current?.eTag == eTag) {
+                    cacheStore.handleNotModified(appUserId, response.eTag)
+                } else current
+                if (cached != null) {
+                    val decoded = decodeCachedCustomer(appUserId, cached.payload)
+                    lastLoadSource = AppActorDiagnosticsDataSource.Cache
+                    return decoded.copy(
+                        requestId = response.requestId ?: decoded.requestId,
+                        verification = cached.verification,
+                    )
                 }
-
-                else -> processFreshResponse(appUserId, response)
+                cacheStore.clear(appUserId)
+            }
+            val retry = backendClient.getCustomer(appUserId, eTag = null)
+            synchronized(cacheLock) {
+                checkGeneration()
+                processFreshResponse(appUserId, retry)
             }
         } catch (throwable: Throwable) {
             // A cancelled fetch is not answered from the cache.
             throwIfCancellation(throwable)
+            synchronized(cacheLock) { checkGeneration() }
             val fallback = if (!forceRefresh) {
                 cacheStore.load(appUserId)
                     ?.takeIf {
@@ -253,7 +277,7 @@ internal class AppActorCustomerManager(
         // The response is authoritative even if the cache is full or unavailable.
         val info = envelope.toModel(productEntitlements).copy(verification = AppActorVerificationResult.from(verified))
         try {
-            saveEnvelope(appUserId, envelope, eTag, verified)
+            saveEnvelope(appUserId, envelope, eTag, verified, info)?.let { return it }
         } catch (failure: Exception) {
             throwIfCancellation(failure)
             com.appactor.android.internal.logging.AppActorLogger.warn("Could not cache the accepted purchase response")
@@ -266,8 +290,13 @@ internal class AppActorCustomerManager(
     }
 
     fun clearCache(appUserId: String) {
-        cacheStore.clear(appUserId)
-        lastLoadSource = null
+        synchronized(cacheLock) {
+            clearGeneration[appUserId] = (clearGeneration[appUserId] ?: 0L) + 1
+            inFlight.remove(appUserId)?.cancel()
+            forcedGets.filterValues { it == appUserId }.keys.forEach { it.cancel() }
+            cacheStore.clear(appUserId)
+            lastLoadSource = null
+        }
     }
 
     fun isCustomerCacheFresh(appUserId: String): Boolean {
@@ -295,13 +324,24 @@ internal class AppActorCustomerManager(
         envelope: AppActorCustomerEnvelopeDTO,
         eTag: String?,
         verified: Boolean,
-    ) {
+        info: AppActorCustomerInfo,
+    ): AppActorCustomerInfo? = synchronized(cacheLock) {
+        val current = cacheStore.load(appUserId)?.let { cached ->
+            runCatching { decodeCachedCustomer(appUserId, cached.payload).copy(verification = cached.verification) }
+                .getOrNull()
+        }
+        if (current != null && info.copy(appUserId = appUserId).isSnapshotOlderThan(current)) {
+            lastLoadSource = AppActorDiagnosticsDataSource.Cache
+            return@synchronized current
+        }
         cacheStore.save(
             appUserId = appUserId,
             payload = AppActorBackendJson.instance.encodeToString(envelope),
             eTag = eTag,
             verified = verified,
         )
+        lastLoadSource = AppActorDiagnosticsDataSource.Network
+        null
     }
 
     private fun processFreshResponse(
@@ -309,19 +349,19 @@ internal class AppActorCustomerManager(
         response: AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO>,
     ): AppActorCustomerInfo {
         val body = requireNotNull(response.body) { "Customer response body was null." }
-        saveEnvelope(
-            appUserId = appUserId,
-            envelope = body.copy(appUserId = body.appUserId ?: appUserId),
-            eTag = response.eTag,
-            verified = response.signatureVerified,
-        )
-        lastLoadSource = AppActorDiagnosticsDataSource.Network
-        return body.toModel(productEntitlements = offeringsManager.currentProductEntitlements())
+        val info = body.toModel(productEntitlements = offeringsManager.currentProductEntitlements())
             .copy(
                 appUserId = body.appUserId ?: appUserId,
                 requestId = response.requestId ?: body.requestId,
                 verification = AppActorVerificationResult.from(response.signatureVerified),
             )
+        return saveEnvelope(
+            appUserId = appUserId,
+            envelope = body.copy(appUserId = info.appUserId),
+            eTag = response.eTag,
+            verified = response.signatureVerified,
+            info = info,
+        ) ?: info
     }
 
     private fun appVersion(): String? {

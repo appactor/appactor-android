@@ -106,8 +106,8 @@ internal fun <T> CoroutineScope.launchSharedRequest(
     request: CompletableDeferred<T>,
     cleanup: suspend () -> Unit,
     block: suspend () -> T,
-) {
-    launch(start = CoroutineStart.ATOMIC) {
+): kotlinx.coroutines.Job {
+    return launch(start = CoroutineStart.ATOMIC) {
         val result = try {
             Result.success(block())
         } catch (throwable: Throwable) {

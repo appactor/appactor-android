@@ -862,6 +862,7 @@ package com.appactor.android.models {
     method public String getWireValue();
     property public final String wireValue;
     enum_constant public static final com.appactor.android.models.AppActorOwnershipType FamilyShared;
+    enum_constant public static final com.appactor.android.models.AppActorOwnershipType Promotional;
     enum_constant public static final com.appactor.android.models.AppActorOwnershipType Purchased;
     enum_constant public static final com.appactor.android.models.AppActorOwnershipType Unknown;
     field public static final com.appactor.android.models.AppActorOwnershipType.Companion Companion;
@@ -1037,6 +1038,7 @@ package com.appactor.android.models {
     property public final String wireValue;
     enum_constant public static final com.appactor.android.models.AppActorProductType Consumable;
     enum_constant public static final com.appactor.android.models.AppActorProductType NonConsumable;
+    enum_constant public static final com.appactor.android.models.AppActorProductType NonRenewingSubscription;
     enum_constant public static final com.appactor.android.models.AppActorProductType Subscription;
     enum_constant public static final com.appactor.android.models.AppActorProductType Unknown;
     field public static final com.appactor.android.models.AppActorProductType.Companion Companion;

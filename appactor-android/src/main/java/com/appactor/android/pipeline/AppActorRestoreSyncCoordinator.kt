@@ -188,14 +188,16 @@ internal class AppActorRestoreSyncCoordinator(
         // dead letters by the launch retry) for that user. An unknown-type dead letter revives
         // only when its purchase is seen again, so it goes back through the queue, which keeps
         // a purchase-flow receipt with its buyer.
-        val (revivableItems, queuedItems) = if (unfinishedOnly) {
-            queueStore.snapshot().partition { it.isRecoverableDeadLetter }
+        val queue = queueStore.snapshot()
+        val restoring = metadata.sourceIntent == SOURCE_INTENT_RESTORE
+        val skippedPurchaseTokens = if (restoring) {
+            excludedPurchaseTokens
         } else {
-            emptyList<AppActorReceiptQueueItem>() to emptyList()
+            excludedPurchaseTokens + queue.otherUserQueuedTokens(appUserId)
         }
-        val skippedPurchaseTokens = excludedPurchaseTokens +
-            queuedItems.filter { it.appUserId != appUserId }.map { it.purchaseToken }
-        val revivablePurchaseTokens = revivableItems.mapTo(HashSet()) { it.purchaseToken }
+        val revivablePurchaseTokens = queue.filter { it.isRecoverableDeadLetter && it.appUserId == appUserId }
+            .mapTo(HashSet()) { it.purchaseToken }
+        val allowedIds = identityStore.allowedObfuscatedAccountIds(appUserId)
 
         storeAdapter.queryActivePurchases().filter { it.purchaseState == AppActorStorePurchaseState.Purchased }.forEach { purchase ->
             if (purchase.purchaseToken in skippedPurchaseTokens ||
@@ -205,8 +207,13 @@ internal class AppActorRestoreSyncCoordinator(
             }
             val normalized = normalizePurchaseForPosting(purchase)
             val pendingUpdateContext = consumePendingPurchaseUpdateContext(normalized)
+            val pendingAppUserId = pendingUpdateContext?.appUserId?.takeIf { it.isNotBlank() } ?: appUserId
+            val account = normalized.obfuscatedAccountId?.takeIf(String::isNotBlank)
+            if (!restoring && account != null) {
+                val buyerIds = if (pendingAppUserId == appUserId) allowedIds else identityStore.allowedObfuscatedAccountIds(pendingAppUserId)
+                if (account !in buyerIds) return@forEach
+            }
             if (pendingUpdateContext != null) {
-                val pendingAppUserId = pendingUpdateContext.appUserId?.takeIf { it.isNotBlank() } ?: appUserId
                 val customerInfo = enqueueAndProcess(
                     normalized,
                     productEntitlements,
@@ -336,23 +343,23 @@ internal class AppActorRestoreSyncCoordinator(
         val snapshotStore = playSnapshotStore
         val previousSnapshot = snapshotStore?.loadSnapshot(initialAppUserId)
         val previousEntries = previousSnapshot?.entries.orEmpty()
-        val allowedObfuscatedIds = allowedObfuscatedAccountIds(initialAppUserId)
-
-        val (revivableItems, queuedItems) = queueStore.snapshot().partition { it.isRecoverableDeadLetter }
-        val otherUserQueuedTokens = queuedItems
-            .filter { it.appUserId != initialAppUserId }
+        val allowedObfuscatedIds = identityStore.allowedObfuscatedAccountIds(initialAppUserId)
+        val queue = queueStore.snapshot()
+        val otherUserQueuedTokens = queue.otherUserQueuedTokens(initialAppUserId)
+        val revivablePurchaseTokens = queue.filter { it.isRecoverableDeadLetter && it.appUserId == initialAppUserId }
             .mapTo(HashSet()) { it.purchaseToken }
-        val revivablePurchaseTokens = revivableItems.mapTo(HashSet()) { it.purchaseToken }
 
         val eligiblePurchases = activePurchases
             .map { normalizePurchaseForPosting(it) }
             .filter { purchase ->
                 if (purchase.purchaseToken in otherUserQueuedTokens) return@filter false
+                val account = purchase.obfuscatedAccountId?.takeIf(String::isNotBlank)
+                if (account != null && account !in allowedObfuscatedIds) return@filter false
                 !purchase.isAcknowledged ||
                     hasPendingEntryForUser(purchase.purchaseToken, initialAppUserId) ||
                     purchase.purchaseToken in revivablePurchaseTokens ||
                     purchase.purchaseToken in previousEntries ||
-                    (purchase.obfuscatedAccountId?.takeIf(String::isNotBlank) in allowedObfuscatedIds)
+                    account != null
             }
 
         val individuallyProcessed = mutableListOf<AppActorStorePurchase>()
@@ -521,14 +528,6 @@ internal class AppActorRestoreSyncCoordinator(
         return latestCustomer
     }
 
-    private fun allowedObfuscatedAccountIds(appUserId: String): Set<String> {
-        val folded = identityStore.foldedAppUser?.takeIf { it.into == appUserId }?.anonymousId
-        return setOfNotNull(
-            appActorGoogleObfuscatedAccountId(appUserId),
-            folded?.let(::appActorGoogleObfuscatedAccountId),
-        )
-    }
-
     suspend fun restorePurchasesAssumingLocked(
         maxPurchases: Int = 500,
         appUserIdOverride: String? = null,
@@ -621,6 +620,9 @@ internal class AppActorRestoreSyncCoordinator(
                 val restoredCustomer = customerManager.seedEnvelope(
                     appUserId = resolvedAppUserId,
                     envelope = AppActorCustomerEnvelopeDTO(
+                        snapshotDate = body.snapshotDate,
+                        requestDate = body.requestDate,
+                        requestDateMs = body.requestDateMs,
                         requestId = body.requestId,
                         appUserId = resolvedAppUserId,
                         customer = body.customer,
@@ -802,7 +804,11 @@ internal class AppActorRestoreSyncCoordinator(
         finalizeRestoredActivePurchases(chunk.filter { batchPurchaseKey(it) in successful }, userId)
         val customer = customerManager.seedEnvelope(
             appUserId = userId,
-            envelope = AppActorCustomerEnvelopeDTO(requestId = body.requestId, appUserId = userId, customer = body.customer),
+            envelope = AppActorCustomerEnvelopeDTO(
+                snapshotDate = body.snapshotDate,
+                requestDate = body.requestDate, requestDateMs = body.requestDateMs,
+                requestId = body.requestId, appUserId = userId, customer = body.customer,
+            ),
             eTag = null,
             verified = verified,
             productEntitlements = entitlements,
@@ -906,7 +912,8 @@ internal class AppActorRestoreSyncCoordinator(
         ).copy(
             shouldAcknowledge = !purchase.isAcknowledged &&
                 (purchase.productType == AppActorProductType.Subscription ||
-                    purchase.productType == AppActorProductType.NonConsumable),
+                    purchase.productType == AppActorProductType.NonConsumable ||
+                    purchase.productType == AppActorProductType.NonRenewingSubscription),
             shouldConsume = false,
             phase = AppActorReceiptQueuePhase.NeedsFinish,
             nextRetryAtMillis = 0L,
@@ -1071,3 +1078,11 @@ private fun successfulBatchPurchaseKeys(
 
     return purchases.asSequence().map(::batchPurchaseKey).toSet()
 }
+
+internal fun AppActorIdentityStore.allowedObfuscatedAccountIds(appUserId: String): Set<String> {
+    val folded = foldedAppUser?.takeIf { it.into == appUserId }?.anonymousId
+    return setOfNotNull(appActorGoogleObfuscatedAccountId(appUserId), folded?.let(::appActorGoogleObfuscatedAccountId))
+}
+
+internal fun List<AppActorReceiptQueueItem>.otherUserQueuedTokens(appUserId: String): Set<String> =
+    filter { it.appUserId != appUserId }.mapTo(HashSet()) { it.purchaseToken }

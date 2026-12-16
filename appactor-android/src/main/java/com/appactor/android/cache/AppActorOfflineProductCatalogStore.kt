@@ -2,6 +2,7 @@ package com.appactor.android.cache
 
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.models.AppActorProductType
+import com.appactor.android.models.isOneTime
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -12,7 +13,7 @@ internal data class AppActorOfflineProductCatalog(
     fun oneTimeProductType(productId: String): AppActorProductType? {
         return AppActorProductType.fromWireValue(
             oneTimeProductKinds[oneTimeKey(productId)]
-        ).takeIf { it == AppActorProductType.Consumable || it == AppActorProductType.NonConsumable }
+        ).takeIf { it.isOneTime }
     }
 
     companion object {

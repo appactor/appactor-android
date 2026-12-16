@@ -41,6 +41,9 @@ internal data class AppActorGoogleRestoreResponseDTO(
     val transferred: Boolean = false,
     val results: List<AppActorGoogleBatchResultDTO> = emptyList(),
     override val requestId: String? = null,
+    val requestDate: String? = null,
+    val requestDateMs: Long? = null,
+    val snapshotDate: String? = null,
 ) : AppActorRequestIdCarrier
 
 internal data class AppActorGoogleRestoreResult(
@@ -76,6 +79,9 @@ internal data class AppActorGoogleSyncResponseDTO(
     val transferred: Boolean = false,
     val results: List<AppActorGoogleBatchResultDTO> = emptyList(),
     override val requestId: String? = null,
+    val requestDate: String? = null,
+    val requestDateMs: Long? = null,
+    val snapshotDate: String? = null,
 ) : AppActorRequestIdCarrier
 
 @Serializable
@@ -110,6 +116,9 @@ internal fun AppActorGoogleRestoreResponseDTO.toSyncResponse(): AppActorGoogleSy
     return AppActorGoogleSyncResponseDTO(
         appUserId = appUserId,
         customer = customer,
+        snapshotDate = snapshotDate,
+        requestDate = requestDate,
+        requestDateMs = requestDateMs,
         syncedCount = restoredCount,
         transferred = transferred,
         results = results,
