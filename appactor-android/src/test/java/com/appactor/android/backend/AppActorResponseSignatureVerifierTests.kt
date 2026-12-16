@@ -2,6 +2,7 @@ package com.appactor.android.backend
 
 import com.appactor.android.backend.client.AppActorResponseSignatureHeaders
 import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
+import com.appactor.android.internal.AppActorClock
 import com.google.crypto.tink.subtle.Ed25519Sign
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -10,6 +11,28 @@ import java.util.Base64
 class AppActorResponseSignatureVerifierTests {
 
     // ── Nonce-based tests ──
+
+    @Test
+    fun `only a verified nonce timestamp recalibrates without Date`() {
+        val keyPair = Ed25519Sign.KeyPair.newKeyPair()
+        val payload = "nonce\n1710000000\npk_test\n{}".toByteArray()
+        val headers = AppActorResponseSignatureHeaders(
+            requestNonce = "nonce", signatureTimestamp = "1710000000",
+            signature = Base64.getEncoder().encodeToString(signPayload(keyPair, payload)),
+        )
+        fun verify(body: String) = AppActorResponseSignatureVerifier.verifyWithClockCalibration(
+            headers, body, "nonce", "pk_test", "/identify", "", null, v1PublicKey = keyPair.publicKey,
+        )
+        AppActorClock.setClockForTests({ 1710100000000L })
+        try {
+            verify("tampered")
+            assertEquals(1710100000000L, AppActorClock.currentTimeMillis())
+            assertEquals(AppActorResponseSignatureVerifier.VerificationResult.Success, verify("{}"))
+            assertEquals(1710000000000L, AppActorClock.currentTimeMillis())
+        } finally {
+            AppActorClock.resetForTests()
+        }
+    }
 
     @Test
     fun `v1 nonce based signature verifies successfully`() {

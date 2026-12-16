@@ -50,9 +50,8 @@ internal object AppActorClock {
         nowMillis: Long = currentTimeMillis(),
     ): Boolean {
         if (!storedIsActive) return false
-        val effectiveExpiration = if (subscriptionStatus == AppActorSubscriptionStatus.GracePeriod &&
-            gracePeriodExpiresAt != null
-        ) {
+        val effectiveExpiration = if (subscriptionStatus == AppActorSubscriptionStatus.GracePeriod) {
+            if (gracePeriodExpiresAt == null) return true
             maxOf(expirationDate ?: gracePeriodExpiresAt, gracePeriodExpiresAt)
         } else {
             expirationDate

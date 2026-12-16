@@ -108,6 +108,8 @@ internal fun AppActorCustomerEnvelopeDTO.toModel(
         appUserId = appUserId,
         requestId = requestId,
         requestDate = requestDate,
+        requestDateMs = requestDateMs,
+        snapshotDate = snapshotDate,
         productEntitlements = productEntitlements,
     )
 }
@@ -116,19 +118,22 @@ internal fun AppActorCustomerDTO.toModel(
     appUserId: String? = null,
     requestId: String? = null,
     requestDate: String? = null,
+    requestDateMs: Long? = null,
+    snapshotDate: String? = null,
     productEntitlements: Map<String, List<String>> = emptyMap(),
 ): AppActorCustomerInfo {
-    val requestedAt = requestDate.toInstantOrNull()
+    val requestedAt = requestDate.toInstantOrNull() ?: requestDateMs?.let(Instant::ofEpochMilli)
+    val snapshotAt = snapshotDate.toInstantOrNull() ?: this.snapshotDate.toInstantOrNull() ?: requestedAt
     return AppActorCustomerInfo(
         entitlements = entitlements.mapValues { (identifier, dto) -> dto.toModel(identifier) },
         subscriptions = subscriptions.mapValues { (key, dto) -> dto.toModel(key) },
         nonSubscriptions = nonSubscriptions.mapValues { (_, values) -> values.map { it.toModel() } },
         consumableBalances = null,
         tokenBalance = tokenBalance?.let { AppActorTokenBalance(it.renewable, it.nonRenewable, it.total) },
-        snapshotDate = requestedAt,
+        snapshotDate = snapshotAt,
         appUserId = appUserId,
         requestId = requestId,
-        requestDate = requestedAt,
+        requestDate = requestedAt ?: snapshotAt,
         firstSeen = firstSeen.toInstantOrNull(),
         lastSeen = lastSeen.toInstantOrNull(),
         managementUrl = managementUrl,
@@ -139,12 +144,6 @@ internal fun AppActorCustomerDTO.toModel(
 
 internal fun AppActorEntitlementDTO.toModel(identifier: String): AppActorEntitlementInfo {
     val subscriptionStatus = AppActorSubscriptionStatus.fromWireValue(status)
-    // The entitlement DTO carries no autoRenew flag, so derive willRenew from a real
-    // auto-renew signal: an entitled status with no unsubscribe detected. A cancelled-but-
-    // still-entitled subscription (unsubscribeDetectedAt set) must report willRenew=false to
-    // stay consistent with AppActorSubscriptionInfo.willRenew (autoRenew ?: false). A billing
-    // issue alone does not turn off auto-renew (renewal is being retried), so it is not used.
-    val willRenew = subscriptionStatus.isEntitled && unsubscribeDetectedAt == null
     val purchased = purchaseDate.toInstantOrNull()
     val renewed = renewedAt.toInstantOrNull()
     return AppActorEntitlementInfo(
@@ -155,7 +154,7 @@ internal fun AppActorEntitlementDTO.toModel(identifier: String): AppActorEntitle
         grantedBy = grantedBy,
         ownershipType = AppActorOwnershipType.fromWireValue(ownershipType),
         periodType = AppActorPeriodType.fromWireValue(periodType),
-        willRenew = willRenew,
+        willRenew = willRenew ?: (subscriptionStatus.isEntitled && unsubscribeDetectedAt == null),
         subscriptionStatus = subscriptionStatus,
         store = AppActorStore.fromWireValue(store),
         basePlanId = basePlanId,
@@ -228,6 +227,9 @@ internal fun AppActorGoogleReceiptResponseDTO.toResult(
             requestId = requestId,
             customerInfo = customer?.toModel(
                 requestId = requestId,
+                requestDate = requestDate,
+                requestDateMs = requestDateMs,
+                snapshotDate = snapshotDate,
                 productEntitlements = productEntitlements,
             ),
             acknowledgePurchase = acknowledgePurchase ?: false,
@@ -256,7 +258,11 @@ internal fun AppActorGoogleRestoreResponseDTO.toResult(
 ): AppActorGoogleRestoreResult {
     return AppActorGoogleRestoreResult(
         customerInfo = customer.toModel(
+            appUserId = appUserId,
             requestId = requestId,
+            requestDate = requestDate,
+            requestDateMs = requestDateMs,
+            snapshotDate = snapshotDate,
             productEntitlements = productEntitlements,
         ),
         restoredCount = restoredCount,

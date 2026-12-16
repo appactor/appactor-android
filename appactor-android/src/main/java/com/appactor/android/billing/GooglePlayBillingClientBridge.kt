@@ -80,22 +80,20 @@ internal class GooglePlayBillingClientBridge(
         val purchaseList = purchases.orEmpty()
         val matchedSlot = takeMatchingPurchaseSlot(billingResult, purchaseList)
         val resolvedProductType = matchedSlot?.productType ?: AppActorProductType.Unknown
-        // A prepaid plan's Purchase carrying a pending top-up or plan change is the old purchase,
-        // unchanged; the update arrives as a purchase of its own once it is paid. (A waiting
-        // purchase flow still reports it as pending, below.)
-        val purchasePayloads = purchaseList
-            .filter { it.pendingPurchaseUpdate == null && it.purchaseState == Purchase.PurchaseState.PURCHASED }
-            .map { it.toPayload(resolvedProductType) }
-
+        val launched = matchedSlot?.let { purchaseList.filter(it::matches) }.orEmpty()
         val launch = billingResult.toLaunchResult(
             productType = resolvedProductType,
-            purchases = purchaseList,
+            purchases = launched,
             expectedProductId = matchedSlot?.expectedProductId,
         )
-        val handledByContinuation = resumePurchaseContinuationIfActive(matchedSlot?.continuation, launch)
-        // A pending checkout can share a callback with unrelated, fully paid purchases.
-        val deliveredPaid = handledByContinuation && launch is AppActorBillingLaunchResult.Purchased
-        if (purchasePayloads.isNotEmpty() && !deliveredPaid && !isShutDown) {
+        val handled = resumePurchaseContinuationIfActive(matchedSlot?.continuation, launch)
+        // Play can combine a checkout and unrelated renewals in the same callback. Forward
+        // only paid purchases that were not delivered to the waiting flow.
+        val purchasePayloads = purchaseList
+            .filter { it.pendingPurchaseUpdate == null && it.purchaseState == Purchase.PurchaseState.PURCHASED }
+            .filterNot { handled && launch is AppActorBillingLaunchResult.Purchased && it in launched }
+            .map { it.toPayload(if (it in launched) resolvedProductType else AppActorProductType.Unknown) }
+        if (purchasePayloads.isNotEmpty() && !isShutDown) {
             val sent = purchaseUpdatesChannel.trySend(
                 AppActorBillingPurchaseUpdate(
                     purchaseTokens = purchasePayloads.mapTo(linkedSetOf()) { it.purchaseToken },
@@ -142,10 +140,21 @@ internal class GooglePlayBillingClientBridge(
     private class PendingPurchaseSlot(
         val expectedProductId: String,
         val productType: AppActorProductType,
-        val isReplacement: Boolean,
+        val accountId: String?,
+        val existingTokens: Set<String>,
+        val deferredProducts: List<String>,
         val continuation: CancellableContinuation<AppActorBillingLaunchResult>,
         var timeoutJob: Job? = null,
-    )
+    ) {
+        fun matches(purchase: Purchase): Boolean {
+            val account = purchase.accountIdentifiers?.obfuscatedAccountId
+            if (!accountId.isNullOrBlank() && !account.isNullOrBlank() && account != accountId) return false
+            purchase.pendingPurchaseUpdate?.let { return expectedProductId in it.products.orEmpty() }
+            if (purchase.purchaseToken in existingTokens) return false
+            if (expectedProductId in purchase.products) return true
+            return purchase.purchaseToken.isNotBlank() && purchase.products.any { it in deferredProducts }
+        }
+    }
 
     @OptIn(InternalCoroutinesApi::class)
     private fun resumePurchaseContinuationIfActive(
@@ -165,11 +174,7 @@ internal class GooglePlayBillingClientBridge(
         val current = activePurchaseSlot ?: return@synchronized null
         val matchesPurchase = billingResult.responseCode != BillingResponseCode.OK ||
             purchases.isEmpty() ||
-            current.isReplacement ||
-            purchases.any { purchase ->
-                current.expectedProductId in purchase.products ||
-                    purchase.pendingPurchaseUpdate?.products?.contains(current.expectedProductId) == true
-            }
+            purchases.any(current::matches)
         if (!matchesPurchase) return@synchronized null
         activePurchaseSlot = null
         current.timeoutJob?.cancel()
@@ -340,6 +345,16 @@ internal class GooglePlayBillingClientBridge(
         }
         val params = paramsBuilder.build()
 
+        // DEFERRED can report a new token still carrying the old product until renewal.
+        val active = if (!oldPurchaseToken.isNullOrBlank() &&
+            replacementMode == BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.DEFERRED
+        ) {
+            queryPurchases(AppActorProductType.Subscription)
+        } else emptyList()
+        val existingTokens = active.mapTo(mutableSetOf()) { it.purchaseToken }
+        oldPurchaseToken?.let { existingTokens.add(it) }
+        val deferredProducts = active.firstOrNull { it.purchaseToken == oldPurchaseToken }?.products.orEmpty()
+
         // Google requires launchBillingFlow on the main thread. There the failure the library also
         // posts to the listener runs after this returns, instead of racing it.
         return withContext(Dispatchers.Main.immediate) {
@@ -349,7 +364,9 @@ internal class GooglePlayBillingClientBridge(
                 val slot = PendingPurchaseSlot(
                     expectedProductId = resolvedProductDetails.productId,
                     productType = productType,
-                    isReplacement = !oldPurchaseToken.isNullOrBlank(),
+                    accountId = obfuscatedAccountId,
+                    existingTokens = existingTokens,
+                    deferredProducts = deferredProducts,
                     continuation = continuation,
                 )
                 val replacedConflict = synchronized(purchaseSlotLock) {
@@ -416,11 +433,7 @@ internal class GooglePlayBillingClientBridge(
     }
 
     override suspend fun queryPurchases(productType: AppActorProductType): List<AppActorBillingPurchasePayload> {
-        if (productType != AppActorProductType.Subscription && productType != AppActorProductType.Consumable &&
-            productType != AppActorProductType.NonConsumable
-        ) {
-            return emptyList()
-        }
+        if (productType == AppActorProductType.Unknown) return emptyList()
 
         return executeWhenReady {
             suspendCancellableCoroutine { continuation ->
@@ -454,12 +467,6 @@ internal class GooglePlayBillingClientBridge(
     override suspend fun queryPurchaseHistory(
         productType: AppActorProductType,
     ): List<AppActorBillingPurchaseHistoryPayload> {
-        if (productType != AppActorProductType.Subscription &&
-            productType != AppActorProductType.Consumable &&
-            productType != AppActorProductType.NonConsumable
-        ) {
-            return emptyList()
-        }
         return queryPurchases(productType).map { it.toHistoryPayload() }
     }
 
@@ -1028,9 +1035,7 @@ private fun BillingResult.toBillingError(defaultMessage: String): AppActorError 
 private fun AppActorProductType.toBillingProductType(): String {
     return when (this) {
         AppActorProductType.Subscription -> BillingClient.ProductType.SUBS
-        AppActorProductType.Consumable,
-        AppActorProductType.NonConsumable -> BillingClient.ProductType.INAPP
-        AppActorProductType.Unknown -> BillingClient.ProductType.INAPP
+        else -> BillingClient.ProductType.INAPP
     }
 }
 

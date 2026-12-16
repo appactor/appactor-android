@@ -80,6 +80,38 @@ class AppActorPaymentProcessorTests {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
+    fun `automatic sync and live redelivery leave another users recoverable receipt alone`() = runBlocking {
+        val item = purchaseFlowReceipt("foreign", "user_a").copy(
+            phase = com.appactor.android.storage.AppActorReceiptQueuePhase.DeadLettered,
+            productType = "unknown", clientDeliverySource = "transaction_updates",
+            clientPurchaseAttemptId = null, clientPurchaseAttemptStartedAt = null,
+        )
+        val purchase = item.toStorePurchase().copy(productType = AppActorProductType.Subscription)
+        val dependencies = createDependencies(
+            receiptResponse = AppActorBackendHttpResponse(fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json"), 200),
+            activePurchases = listOf(purchase),
+        )
+        dependencies.queueStore.upsert(item)
+        dependencies.processor.syncCurrentPurchases(unfinishedOnly = true)
+        dependencies.processor.syncLifecyclePurchases(isLaunch = true)
+        dependencies.processor.processLivePurchaseUpdates(listOf(purchase))
+        assertTrue(dependencies.postedReceipts.isEmpty())
+        assertTrue(dependencies.syncRequests.flatMap { it.purchases }.isEmpty())
+        assertEquals(item, dependencies.queueStore.snapshot().single())
+    }
+
+    @Test
+    fun `posted marker for one user cannot suppress another users receipt`() = runBlocking {
+        val dependencies = createDependencies(
+            receiptResponse = AppActorBackendHttpResponse(fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json"), 200),
+        )
+        val purchases = listOf(planlessMonthlyPurchase())
+        dependencies.processor.processPurchaseUpdates(purchases, appUserIdOverride = "user_a")
+        dependencies.processor.processPurchaseUpdates(purchases, appUserIdOverride = "user_b")
+        assertEquals(listOf("user_a", "user_b"), dependencies.postedReceipts.map { it.appUserId })
+    }
+
+    @Test
     fun `cache failure after successful post cannot prevent Play finalization`() = runBlocking {
         val response = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
         val dependencies = createDependencies(
@@ -209,7 +241,7 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `purchase success posts receipt acknowledges purchase and clears queue`() = runBlocking {
-        val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
+        val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json").copy(requestDateMs = 1710000000000L)
         val dependencies = createDependencies(
             receiptResponse = AppActorBackendHttpResponse(
                 body = receiptResponse,
@@ -222,11 +254,12 @@ class AppActorPaymentProcessorTests {
         val result = dependencies.processor.purchase(Activity(), monthlyPackage())
 
         val success = result as AppActorPurchaseResult.Success
+        assertEquals(1710000000000L, success.customerInfo.snapshotDate?.toEpochMilli())
         assertTrue(success.customerInfo.hasActiveEntitlement("premium"))
         assertEquals(listOf("token_123"), dependencies.acknowledgedTokens)
         assertTrue(dependencies.consumedTokens.isEmpty())
         assertTrue(dependencies.queueStore.snapshot().isEmpty())
-        assertTrue(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_123"))
+        assertTrue(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:monthly001:token_123"))
         val receipt = dependencies.postedReceipts.single()
         assertEquals("purchase_flow", receipt.clientDeliverySource)
         assertTrue(receipt.clientPurchaseAttemptStartedAt?.isNotBlank() == true)
@@ -497,7 +530,7 @@ class AppActorPaymentProcessorTests {
         assertTrue(snapshot.single().lastError?.isNotBlank() == true)
         assertTrue(dependencies.acknowledgedTokens.isEmpty())
         assertFalse(snapshot.single().finishedOnDevice)
-        assertFalse(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_123"))
+        assertFalse(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:monthly001:token_123"))
     }
 
     @Test
@@ -529,7 +562,7 @@ class AppActorPaymentProcessorTests {
         assertEquals(listOf("token_123"), dependencies.acknowledgedTokens)
         assertTrue(dependencies.queueStore.snapshot().isEmpty())
         // A revived subscription is posted, and so recorded, without its base plan.
-        assertTrue(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:token_123"))
+        assertTrue(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:token_123"))
     }
 
     @Test
@@ -557,7 +590,7 @@ class AppActorPaymentProcessorTests {
         assertEquals(com.appactor.android.storage.AppActorReceiptQueuePhase.NeedsPost, queued.phase)
         assertTrue(dependencies.acknowledgedTokens.isEmpty())
         assertTrue(dependencies.consumedTokens.isEmpty())
-        assertFalse(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_123"))
+        assertFalse(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:monthly001:token_123"))
         assertTrue((dependencies.queueStore.getRateLimitCooldownMillis() ?: 0L) > System.currentTimeMillis())
     }
 
@@ -654,7 +687,7 @@ class AppActorPaymentProcessorTests {
             ),
         )
         dependencies.ledgerStore.markPosted(
-            AppActorReceiptQueueItem.makeKey(
+            "user_android_123:" + AppActorReceiptQueueItem.makeKey(
                 purchaseToken = "token_123",
                 productId = "com.appactor.pro.monthly",
                 basePlanId = "monthly001",
@@ -711,9 +744,9 @@ class AppActorPaymentProcessorTests {
         assertEquals(listOf("GPA.same.chain.0", "GPA.same.chain.1"), dependencies.postedReceipts.map { it.orderId })
         assertEquals(
             listOf(
-                "google:com.appactor.pro.monthly:monthly001:token_same_chain_123",
-                "google:com.appactor.pro.monthly:monthly001:token_same_chain_123:orderId=GPA.same.chain.0",
-                "google:com.appactor.pro.monthly:monthly001:token_same_chain_123:orderId=GPA.same.chain.1",
+                "user_android_123:google:com.appactor.pro.monthly:monthly001:token_same_chain_123",
+                "user_android_123:google:com.appactor.pro.monthly:monthly001:token_same_chain_123:orderId=GPA.same.chain.0",
+                "user_android_123:google:com.appactor.pro.monthly:monthly001:token_same_chain_123:orderId=GPA.same.chain.1",
             ),
             dependencies.ledgerStore.snapshot().keys.sorted(),
         )
@@ -1212,12 +1245,10 @@ class AppActorPaymentProcessorTests {
         val queued = purchaseFlowReceipt(token = "token_bought_by_a", appUserId = "user_a")
         dependencies.queueStore.upsert(queued.copy(nextRetryAtMillis = System.currentTimeMillis() + 60_000L))
 
-        dependencies.processor.processPurchaseUpdates(
-            purchases = listOf(queued.toStorePurchase()),
-            appUserIdOverride = "user_b",
-        )
+        dependencies.processor.processLivePurchaseUpdates(listOf(queued.toStorePurchase()))
 
-        assertEquals("user_a", dependencies.postedReceipts.single().appUserId)
+        assertTrue(dependencies.postedReceipts.isEmpty())
+        assertEquals("user_a", dependencies.queueStore.get(queued.key)?.appUserId)
     }
 
     @Test
@@ -1459,7 +1490,7 @@ class AppActorPaymentProcessorTests {
         }
         dependencies.queueStore.upsert(queuedItem)
         dependencies.ledgerStore.markPosted(
-            AppActorReceiptQueueItem.makeKey(
+            "user_android_123:" + AppActorReceiptQueueItem.makeKey(
                 purchaseToken = queuedItem.purchaseToken,
                 productId = queuedItem.productId,
                 basePlanId = queuedItem.basePlanId,
@@ -1887,7 +1918,7 @@ class AppActorPaymentProcessorTests {
         // individually enqueued and processed through the receipt pipeline,
         // ensuring it gets acknowledged so Google does not auto-refund after 3 days.
         assertEquals(listOf("token_sync_ok", "token_sync_conflict"), dependencies.acknowledgedTokens)
-        assertTrue(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_sync_conflict"))
+        assertTrue(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:monthly001:token_sync_conflict"))
     }
 
     @Test
@@ -1993,7 +2024,7 @@ class AppActorPaymentProcessorTests {
     }
 
     @Test
-    fun `process purchase updates prefers current identity over stale purchase obfuscated account id`() = runBlocking {
+    fun `live updates reject purchases bound to a previous identity`() = runBlocking {
         val receiptResponse = fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json")
         val dependencies = createDependencies(
             receiptResponse = AppActorBackendHttpResponse(
@@ -2020,9 +2051,8 @@ class AppActorPaymentProcessorTests {
             purchaseSignature = "signature_obfuscated_user_123",
         )
 
-        dependencies.processor.processPurchaseUpdates(listOf(purchase))
-
-        assertEquals("user_new", dependencies.postedReceipts.single().appUserId)
+        assertNull(dependencies.processor.processLivePurchaseUpdates(listOf(purchase)))
+        assertTrue(dependencies.postedReceipts.isEmpty())
     }
 
     @Test
@@ -2516,7 +2546,7 @@ class AppActorPaymentProcessorTests {
         assertTrue(dependencies.queueStore.snapshot().isEmpty())
         assertTrue(
             dependencies.ledgerStore.isPosted(
-                AppActorReceiptQueueItem.makeKey(
+                "user_android_123:" + AppActorReceiptQueueItem.makeKey(
                     purchaseToken = activePurchase.purchaseToken,
                     productId = activePurchase.productId,
                 )
@@ -2743,7 +2773,7 @@ class AppActorPaymentProcessorTests {
 
     @Test
     fun `restore purchases posts bulk restore and returns customer snapshot`() = runBlocking {
-        val restoreResponse = fixtureRestoreResponse("fixtures/backend/google_restore_sample.json")
+        val restoreResponse = fixtureRestoreResponse("fixtures/backend/google_restore_sample.json").copy(requestDateMs = 1710000000000L)
         val activePurchase = AppActorStorePurchase(
             productId = "com.appactor.pro.monthly",
             productType = AppActorProductType.Subscription,
@@ -2778,6 +2808,7 @@ class AppActorPaymentProcessorTests {
 
         val info = dependencies.processor.restorePurchases()
 
+        assertEquals(1710000000000L, info.snapshotDate?.toEpochMilli())
         assertTrue(info.hasActiveEntitlement("premium"))
         assertEquals(1, dependencies.restoreRequests.size)
         assertEquals("restore", dependencies.restoreRequests.single().sourceIntent)
@@ -2790,7 +2821,7 @@ class AppActorPaymentProcessorTests {
         assertEquals(0, dependencies.postedReceipts.size)
         assertEquals(listOf("token_restore_123"), dependencies.acknowledgedTokens)
         assertTrue(dependencies.queueStore.snapshot().isEmpty())
-        assertTrue(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_restore_123"))
+        assertTrue(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:monthly001:token_restore_123"))
     }
 
     @Test
@@ -2909,7 +2940,7 @@ class AppActorPaymentProcessorTests {
         // Synced purchase is finalized via batch path; conflicted purchase is
         // individually enqueued and processed, ensuring Google acknowledgement.
         assertEquals(listOf("token_restore_ok", "token_restore_conflict"), dependencies.acknowledgedTokens)
-        assertTrue(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_restore_conflict"))
+        assertTrue(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:monthly001:token_restore_conflict"))
     }
 
     @Test
@@ -3054,7 +3085,7 @@ class AppActorPaymentProcessorTests {
         assertTrue(requestPurchases.any { it.purchaseToken == "token_restore_dupe_123" })
         assertTrue(requestPurchases.any { it.purchaseToken == "token_history_only_123" })
         assertEquals(listOf("token_restore_dupe_123"), dependencies.acknowledgedTokens)
-        assertFalse(dependencies.ledgerStore.isPosted("google:com.appactor.pro.yearly:yearly001:token_history_only_123"))
+        assertFalse(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.yearly:yearly001:token_history_only_123"))
     }
 
     @Test
@@ -3118,7 +3149,7 @@ class AppActorPaymentProcessorTests {
             dependencies.acknowledgedTokens,
         )
         assertTrue(dependencies.queueStore.snapshot().isEmpty())
-        assertTrue(dependencies.ledgerStore.isPosted("google:com.appactor.pro.monthly:monthly001:token_restore_followup_123"))
+        assertTrue(dependencies.ledgerStore.isPosted("user_android_123:google:com.appactor.pro.monthly:monthly001:token_restore_followup_123"))
     }
 
     @Test

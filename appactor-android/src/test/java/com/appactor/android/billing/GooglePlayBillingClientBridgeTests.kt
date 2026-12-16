@@ -61,6 +61,32 @@ class GooglePlayBillingClientBridgeTests {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
+    fun `deferred replacement ignores unrelated updates and only returns the new token`() = runBlocking {
+        val old = playPurchase("original", "monthly", acknowledged = true)
+        val fake = FakeBillingClient(ownedPurchases = listOf(old))
+        lateinit var listener: PurchasesUpdatedListener
+        val bridge = GooglePlayBillingClientBridge(context, billingClientFactory = { _, updates ->
+            listener = updates
+            fake
+        })
+        val launch = async {
+            bridge.launchPurchase(
+                mockk(relaxed = true), inAppProductDetails("annual"), AppActorProductType.Subscription,
+                null, null, "original", BillingFlowParams.SubscriptionUpdateParams.ReplacementMode.DEFERRED,
+            )
+        }
+        withTimeout(5_000) { while (fake.launchBillingFlowCalls == 0) delay(10) }
+        val ok = billingResult(BillingClient.BillingResponseCode.OK)
+        listener.onPurchasesUpdated(ok, mutableListOf(pendingPrepaidUpdatePurchase(), old))
+        listener.onPurchasesUpdated(ok, mutableListOf(playPurchase("coins", "other"), playPurchase("new", "monthly")))
+        val result = withTimeout(5_000) { launch.await() } as AppActorBillingLaunchResult.Purchased
+        assertEquals("new", result.purchases.single().purchaseToken)
+        assertEquals(setOf("original"), withTimeout(5_000) { bridge.purchaseUpdates().first() }.purchaseTokens)
+        assertEquals(setOf("coins"), withTimeout(5_000) { bridge.purchaseUpdates().first() }.purchaseTokens)
+        bridge.shutdown()
+    }
+
+    @Test
     fun `connect refreshes storefront on subsequent connects`() = runBlocking {
         val fakeBillingClient = FakeBillingClient(
             storefrontCountryCodes = ArrayDeque(listOf("US", "TR")),

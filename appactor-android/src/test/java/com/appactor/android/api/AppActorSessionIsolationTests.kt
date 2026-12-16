@@ -6,6 +6,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
+import com.appactor.android.billing.AppActorStoreAdapter
+import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.cache.AppActorCacheDiskStore
 import com.appactor.android.cache.AppActorETagManager
 import com.appactor.android.cache.AppActorOfflineProductCatalog
@@ -15,6 +17,7 @@ import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
 import com.appactor.android.storage.AppActorReceiptQueuePhase
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -46,6 +49,42 @@ class AppActorSessionIsolationTests {
     fun setUp() {
         resetApiTestState()
         AppActor.storeAdapterFactory = { FakeStoreAdapter() }
+    }
+
+    @Test
+    fun `offline keys are discarded if logout occurs during Play query`() = runBlocking {
+        val purchase = runtimeTestPurchase().copy(isAcknowledged = true)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val adapter = object : AppActorStoreAdapter by FakeStoreAdapter() {
+            var pause = false
+            override suspend fun queryActivePurchases(): List<AppActorStorePurchase> {
+                if (pause) {
+                    started.complete(Unit)
+                    release.await()
+                }
+                return listOf(purchase)
+            }
+        }
+        AppActor.storeAdapterFactory = { adapter }
+        val catalog = AppActorOfflineProductCatalogStore(AppActorETagManager(AppActorCacheDiskStore(context)))
+        catalog.save(AppActorOfflineProductCatalog(mapOf("android:${purchase.productId}" to listOf("pro"))))
+        val offline = AppActorConfiguration(context, "pk_test_123", "user_runtime_123", baseUrl = "http://127.0.0.1:1")
+        AppActor.configure(offline)
+        try {
+            AppActor.awaitBootstrapForTests()
+            assertEquals(setOf("pro"), AppActor.activeEntitlementKeysOffline())
+            adapter.pause = true
+            val keys = async { AppActor.activeEntitlementKeysOffline() }
+            withTimeout(5000) { started.await() }
+            adapter.pause = false
+            AppActor.logOut()
+            release.complete(Unit)
+            assertTrue(keys.await().isEmpty())
+        } finally {
+            release.complete(Unit)
+            AppActor.reset()
+        }
     }
 
     @Test

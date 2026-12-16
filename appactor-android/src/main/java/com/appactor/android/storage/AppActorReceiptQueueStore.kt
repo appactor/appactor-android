@@ -77,17 +77,13 @@ internal data class AppActorReceiptQueueItem(
     val isRecoverableDeadLetter: Boolean
         get() = phase == AppActorReceiptQueuePhase.DeadLettered && productType == AppActorProductType.Unknown.wireValue
 
-    /**
-     * Who the item belongs to once its purchase is seen again for [incomingAppUserId]. One being
-     * posted or finished keeps its user. So does one a purchase flow queued: it belongs to the user
-     * who bought it, whichever session sees it later (after a logout or an account switch), as on iOS.
-     */
-    fun ownerAfterSighting(incomingAppUserId: String): String =
-        if (phase == AppActorReceiptQueuePhase.Posting || phase == AppActorReceiptQueuePhase.NeedsFinish || hasPurchaseBinding) {
-            appUserId
-        } else {
-            incomingAppUserId
-        }
+    // Only an explicit restore can move an unbound receipt. Passive redelivery is not
+    // evidence of ownership, even when Play supplies an account id.
+    fun ownerAfterSighting(incoming: AppActorReceiptQueueItem): String =
+        if (incoming.sourceIntent == "restore" && incoming.clientDeliverySource == "restore_flow" &&
+            phase != AppActorReceiptQueuePhase.Posting && phase != AppActorReceiptQueuePhase.NeedsFinish &&
+            !hasPurchaseBinding
+        ) incoming.appUserId else appUserId
 
     private val hasPurchaseBinding: Boolean
         get() = hasPurchaseAttempt || clientDeliverySource == "purchase_flow" || offeringId != null || packageId != null
@@ -239,7 +235,8 @@ internal class AppActorAtomicJsonReceiptQueueStore(
                 item
             } else {
                 val adoptClientContext = shouldAdoptClientPurchaseContext(existing, item)
-                val appUserId = existing.ownerAfterSighting(item.appUserId)
+                val appUserId = existing.ownerAfterSighting(item)
+                if (appUserId != item.appUserId) return
                 item.copy(
                     appUserId = appUserId,
                     productType = if (item.productType != AppActorProductType.Unknown.wireValue) item.productType else existing.productType,
