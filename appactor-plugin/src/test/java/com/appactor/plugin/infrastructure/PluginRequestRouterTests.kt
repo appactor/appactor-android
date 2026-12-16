@@ -3,6 +3,7 @@ package com.appactor.plugin.infrastructure
 import android.app.Activity
 import android.content.Context
 import com.appactor.android.api.AppActor
+import com.appactor.android.models.AppActorEntitlementInfo
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.android.models.AppActorCustomerInfo
@@ -10,6 +11,7 @@ import com.appactor.android.models.AppActorLogLevel
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
 import com.appactor.android.models.AppActorOptions
+import com.appactor.android.models.AppActorOwnershipType
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorPackageType
 import com.appactor.android.models.AppActorPlatformInfo
@@ -21,6 +23,7 @@ import com.appactor.android.models.AppActorStore
 import com.appactor.plugin.AppActorPlugin
 import com.appactor.plugin.encoding.CustomerInfoSurrogate
 import com.appactor.plugin.encoding.OfferingsSurrogate
+import com.appactor.plugin.encoding.PackageSurrogate
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -45,6 +48,18 @@ import java.time.Instant
 import java.util.Date
 
 class PluginRequestRouterTests {
+    @Test
+    fun `surrogates preserve promotional ownership and non renewing product type`() {
+        val grant = AppActorEntitlementInfo("pro", true, ownershipType = AppActorOwnershipType.fromWireValue("promotional"))
+        val customer = CustomerInfoSurrogate(AppActorCustomerInfo(entitlements = mapOf("pro" to grant)))
+        val product = AppActorPackage(
+            id = "pass", store = AppActorStore.PlayStore, productId = "pass",
+            productType = AppActorProductType.fromWireValue("non_renewing_subscription"),
+        )
+        assertEquals("promotional", customer.entitlements.getValue("pro").ownershipType)
+        assertEquals("non_renewing_subscription", PackageSurrogate(product).productType)
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun `callback completes once for cancellation and unexpected throwable`() {

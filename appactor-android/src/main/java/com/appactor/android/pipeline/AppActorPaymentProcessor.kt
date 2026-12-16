@@ -334,13 +334,24 @@ internal class AppActorPaymentProcessor(
                 ?.takeIf { it.isNotBlank() }
                 ?: identityStore.currentAppUserId
                 ?: identityStore.ensureAppUserId()
-            processedAppUserId = defaultAppUserId
+            val queue = queueStore.snapshot()
+            val otherUserQueuedTokens = queue.otherUserQueuedTokens(defaultAppUserId)
+            val allowedIds = identityStore.allowedObfuscatedAccountIds(defaultAppUserId)
             val productEntitlements = ensureProductEntitlements()
             var latestCustomer: AppActorCustomerInfo? = null
             paid.forEach { purchase ->
                 val updateContext = purchaseUpdateContextOverrides[purchase.purchaseToken]
                     ?: resolvePurchaseUpdateContext(purchase)
+                // A pending attempt can carry its own buyer across an identity transition.
                 val receiptAppUserId = updateContext.appUserId?.takeIf { it.isNotBlank() } ?: defaultAppUserId
+                val defaultBuyer = receiptAppUserId == defaultAppUserId
+                val excluded = if (defaultBuyer) otherUserQueuedTokens else queue.otherUserQueuedTokens(receiptAppUserId)
+                if (purchase.purchaseToken in excluded) return@forEach
+                val account = purchase.obfuscatedAccountId?.takeIf(String::isNotBlank)
+                if (account != null) {
+                    val buyerIds = if (defaultBuyer) allowedIds else identityStore.allowedObfuscatedAccountIds(receiptAppUserId)
+                    if (account !in buyerIds) return@forEach
+                }
                 if (processedAppUserId == null || processedAppUserId == defaultAppUserId) {
                     processedAppUserId = receiptAppUserId
                 }
@@ -969,18 +980,19 @@ internal class AppActorPaymentProcessor(
     private fun isPurchasePosted(item: AppActorReceiptQueueItem): Boolean {
         if (postedLedgerStore.isPosted(postedLedgerKey(item))) return true
         if (!isLegacyKeyedQueueItem(item)) return false
-        return postedLedgerStore.isPosted(legacyQueueKey(item))
+        return postedLedgerStore.isPosted(postedLedgerKey(item, legacyQueueKey(item)))
     }
 
     private fun markPurchasePosted(item: AppActorReceiptQueueItem) {
         val primaryKey = postedLedgerKey(item)
-        val legacyKey = legacyQueueKey(item)
+        val legacyKey = postedLedgerKey(item, legacyQueueKey(item))
         postedLedgerStore.markPosted(primaryKey)
         if (legacyKey != primaryKey) {
             postedLedgerStore.markPosted(legacyKey)
         }
-        if (item.key != primaryKey && item.key != legacyKey) {
-            postedLedgerStore.markPosted(item.key)
+        val queueKey = postedLedgerKey(item, item.key)
+        if (queueKey != primaryKey && queueKey != legacyKey) {
+            postedLedgerStore.markPosted(queueKey)
         }
     }
 
@@ -1052,7 +1064,8 @@ internal class AppActorPaymentProcessor(
         return item.key == legacyQueueKey(item)
     }
 
-    private fun postedLedgerKey(item: AppActorReceiptQueueItem): String = item.keyFromFields()
+    private fun postedLedgerKey(item: AppActorReceiptQueueItem, key: String = item.keyFromFields()): String =
+        "${item.appUserId}:$key"
 
     sealed interface ReceiptPipelineStatus {
         val requestId: String?

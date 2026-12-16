@@ -9,6 +9,7 @@ import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorProductType
+import com.appactor.android.models.isOneTime
 import com.appactor.android.models.AppActorStore
 import com.appactor.android.models.AppActorStoreCapability
 import com.appactor.android.models.AppActorStorefront
@@ -107,6 +108,7 @@ internal class GooglePlayStoreAdapter(
             replacementMode = request.replacementMode,
         )
         val resolvedRequest = resolved.toRequest(obfuscatedAccountId = request.obfuscatedAccountId)
+            .copy(oldPurchaseToken = request.oldPurchaseToken)
         return when (launchResult) {
             is AppActorBillingLaunchResult.Purchased -> {
                 val mapped = launchResult.purchases.flatMap { it.toLaunchedStorePurchases(resolvedRequest) }
@@ -677,7 +679,7 @@ internal class GooglePlayStoreAdapter(
             .map { it.product }
             .filter { it.productId == productId }
             .map { it.productType }
-            .filter { it == AppActorProductType.Consumable || it == AppActorProductType.NonConsumable }
+            .filter { it.isOneTime }
             .distinct()
 
         return when (matches.size) {
@@ -758,8 +760,7 @@ private fun AppActorStoreProductRequest.resolutionKind(): ProductResolutionKind 
     return when {
         !basePlanId.isNullOrBlank() || !offerId.isNullOrBlank() -> ProductResolutionKind.Subscription
         productType == AppActorProductType.Subscription -> ProductResolutionKind.Subscription
-        productType == AppActorProductType.Consumable || productType == AppActorProductType.NonConsumable ->
-            ProductResolutionKind.OneTime
+        productType.isOneTime -> ProductResolutionKind.OneTime
         else -> ProductResolutionKind.Ambiguous
     }
 }
@@ -805,6 +806,10 @@ private fun AppActorBillingPurchasePayload.toLaunchedStorePurchases(
     request: AppActorStoreProductRequest,
 ): List<AppActorStorePurchase> {
     if (products.isEmpty() || request.productId in products) return listOf(toStorePurchase(request))
+    // Only a deferred subscription can report a different product for a launch.
+    if (request.oldPurchaseToken.isNullOrBlank() || request.productType != AppActorProductType.Subscription) {
+        return emptyList()
+    }
     return products.map { productId ->
         toStorePurchase(
             AppActorStoreProductRequest(

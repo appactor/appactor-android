@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.1
+
+- Hardened Play Billing replacement callback matching (`GooglePlayBillingClientBridge`) using product, account, and pre-launch tokens instead of a blanket `isReplacement` wildcard, preserving unrelated purchase updates.
+- Added cross-user isolation across dead-letter revival, queued receipt ownership (`ownerAfterSighting`), live `PurchasesUpdatedListener` updates, and user-scoped `postedLedgerStore` keys.
+- Added monotonic snapshot freshness checks across disk cache, ETag storage, and published customer state, plus cancellation and generation fencing of in-flight `GET /customer` requests on `clearCache()`.
+- Added post-suspend identity verification to `activeEntitlementKeysOffline()`, aligned grace-period evaluation with iOS when `gracePeriodExpiresAt == null`, honored explicit server `willRenew` values, and fell back to the signed `X-AppActor-Signature-Timestamp` header for clock-skew recalibration when HTTP `Date` is absent.
+- Added `AppActorOwnershipType.Promotional` and `AppActorProductType.NonRenewingSubscription` (additive public API).
+
 ## 4.0.0
 
 - **Breaking:** Remove all third-party integrations, advertising identifiers, ad consent / IAB TCF collection, general attribution, Google Play Install Referrer (`com.android.installreferrer`), and provider push-token forwarding (`$fcmToken`).

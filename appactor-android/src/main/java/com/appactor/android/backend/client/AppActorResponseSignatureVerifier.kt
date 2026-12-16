@@ -87,25 +87,20 @@ internal object AppActorResponseSignatureVerifier {
             requestBinding = requestBinding,
             statusCode = statusCode,
         )
-        val httpDateEpochSeconds = AppActorClock.parseHttpDateEpochSeconds(httpDateHeader)
+        if (sentNonce == null) return result
+        val signedTimestamp = headers?.signatureTimestamp?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return result
+        val serverTime = AppActorClock.parseHttpDateEpochSeconds(httpDateHeader) ?: signedTimestamp
         if (result == VerificationResult.Success) {
-            if (sentNonce != null && httpDateEpochSeconds != null) {
-                val signedTimestamp = headers?.signatureTimestamp?.toDoubleOrNull()?.takeIf { it.isFinite() }
-                if (signedTimestamp != null && abs(httpDateEpochSeconds - signedTimestamp) <= maxTimestampDriftSeconds) {
-                    AppActorClock.calibrateToEpochSeconds(httpDateEpochSeconds)
-                }
+            if (abs(serverTime - signedTimestamp) <= maxTimestampDriftSeconds) {
+                AppActorClock.calibrateToEpochSeconds(serverTime)
             }
-            return VerificationResult.Success
-        }
-
-        val mayRecalibrate = sentNonce != null &&
-            httpDateEpochSeconds != null &&
-            (result == VerificationResult.TimestampOutOfRange ||
-                result == VerificationResult.IntermediateCertInvalid ||
-                result == VerificationResult.IntermediateKeyExpired)
-        if (!mayRecalibrate) {
             return result
         }
+        if (result != VerificationResult.TimestampOutOfRange &&
+            result != VerificationResult.IntermediateCertInvalid &&
+            result != VerificationResult.IntermediateKeyExpired
+        ) return result
+
         val verifiedAtServerDate = verify(
             headers = headers,
             body = body,
@@ -115,12 +110,12 @@ internal object AppActorResponseSignatureVerifier {
             eTag = eTag,
             v1PublicKey = v1PublicKey,
             rootPublicKey = rootPublicKey,
-            nowEpochSeconds = requireNotNull(httpDateEpochSeconds),
+            nowEpochSeconds = serverTime,
             requestBinding = requestBinding,
             statusCode = statusCode,
         )
         if (verifiedAtServerDate == VerificationResult.Success &&
-            AppActorClock.calibrateToEpochSeconds(httpDateEpochSeconds)
+            AppActorClock.calibrateToEpochSeconds(serverTime)
         ) {
             return VerificationResult.Success
         }
