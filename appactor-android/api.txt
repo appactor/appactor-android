@@ -50,6 +50,8 @@ package com.appactor.android.api {
     method public void setOnReceiptPipelineEvent(kotlin.jvm.functions.Function1<? super com.appactor.android.models.AppActorReceiptPipelineEvent,kotlin.Unit>?);
     method public suspend Object? setPhoneNumber(String? phoneNumber, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? syncPurchases(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
+    method public suspend Object? trackExposure(com.appactor.android.models.AppActorExperimentAssignment assignment, kotlin.coroutines.Continuation<? super java.lang.Boolean>);
+    method public suspend Object? trackExposure(String experimentKey, kotlin.coroutines.Continuation<? super java.lang.Boolean>);
     method public suspend Object? unsetAttribute(String key, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     property public final String? appUserId;
     property public final com.appactor.android.models.AppActorOfferings? cachedOfferings;
@@ -656,10 +658,11 @@ package com.appactor.android.models {
   }
 
   public final class AppActorExperimentAssignment {
-    ctor public AppActorExperimentAssignment(String experimentId, String experimentKey, String variantId, String variantKey, com.appactor.android.models.AppActorConfigValue payload, com.appactor.android.models.AppActorConfigValueType valueType, String assignedAt, optional String? exposureMode, optional boolean shouldReportExposure, optional boolean isHoldout, optional com.appactor.android.models.AppActorExperimentTarget? target);
+    ctor public AppActorExperimentAssignment(String experimentId, String experimentKey, String variantId, String variantKey, com.appactor.android.models.AppActorConfigValue payload, com.appactor.android.models.AppActorConfigValueType valueType, String assignedAt, optional String? exposureMode, optional boolean shouldReportExposure, optional boolean isHoldout, optional com.appactor.android.models.AppActorExperimentTarget? target, optional String? exposureToken);
     method public String component1();
     method public boolean component10();
     method public com.appactor.android.models.AppActorExperimentTarget? component11();
+    method public String? component12();
     method public String component2();
     method public String component3();
     method public String component4();
@@ -668,11 +671,12 @@ package com.appactor.android.models {
     method public String component7();
     method public String? component8();
     method public boolean component9();
-    method public com.appactor.android.models.AppActorExperimentAssignment copy(String experimentId, String experimentKey, String variantId, String variantKey, com.appactor.android.models.AppActorConfigValue payload, com.appactor.android.models.AppActorConfigValueType valueType, String assignedAt, String? exposureMode, boolean shouldReportExposure, boolean isHoldout, com.appactor.android.models.AppActorExperimentTarget? target);
+    method public com.appactor.android.models.AppActorExperimentAssignment copy(String experimentId, String experimentKey, String variantId, String variantKey, com.appactor.android.models.AppActorConfigValue payload, com.appactor.android.models.AppActorConfigValueType valueType, String assignedAt, String? exposureMode, boolean shouldReportExposure, boolean isHoldout, com.appactor.android.models.AppActorExperimentTarget? target, String? exposureToken);
     method public String getAssignedAt();
     method public String getExperimentId();
     method public String getExperimentKey();
     method public String? getExposureMode();
+    method public String? getExposureToken();
     method public com.appactor.android.models.AppActorConfigValue getPayload();
     method public boolean getShouldReportExposure();
     method public com.appactor.android.models.AppActorExperimentTarget? getTarget();
@@ -684,6 +688,7 @@ package com.appactor.android.models {
     property public final String experimentId;
     property public final String experimentKey;
     property public final String? exposureMode;
+    property public final String? exposureToken;
     property public final boolean isHoldout;
     property public final com.appactor.android.models.AppActorConfigValue payload;
     property public final boolean shouldReportExposure;

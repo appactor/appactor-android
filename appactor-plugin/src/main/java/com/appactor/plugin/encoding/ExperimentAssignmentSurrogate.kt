@@ -45,6 +45,7 @@ internal data class ExperimentAssignmentSurrogate(
     @SerialName("should_report_exposure") val shouldReportExposure: Boolean = false,
     @SerialName("is_holdout") val isHoldout: Boolean = false,
     val target: ExperimentTargetSurrogate? = null,
+    @SerialName("exposure_token") val exposureToken: String? = null,
 ) {
     constructor(from: AppActorExperimentAssignment) : this(
         experimentId = from.experimentId,
@@ -58,5 +59,6 @@ internal data class ExperimentAssignmentSurrogate(
         shouldReportExposure = from.shouldReportExposure,
         isHoldout = from.isHoldout,
         target = from.target?.let(ExperimentTargetSurrogate::from),
+        exposureToken = from.exposureToken,
     )
 }

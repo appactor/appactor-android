@@ -7,6 +7,7 @@ import com.appactor.android.pipeline.AppActorRetryConfiguration
 import android.os.Handler
 import android.os.Looper
 import com.appactor.android.backend.client.AppActorBackendException
+import com.appactor.android.backend.client.AppActorExperimentStickyAction
 import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
 import com.appactor.android.backend.dto.AppActorOfferingsEnvelopeDTO
 import com.appactor.android.backend.dto.decodeFallbackOfferings
@@ -515,20 +516,22 @@ public object AppActor {
                 if (currentAppUserId != currentRuntime.identityStore.currentAppUserId) {
                     currentRuntime.customerManager.clearCache(currentAppUserId)
                 }
-                currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
-                currentRuntime.experimentManager.clearCache(
-                    appUserId = currentAppUserId,
-                    clearStickyToken = isCurrentAnonymous || currentAppUserId != loginTargetUserId,
-                )
-                if (isCurrentAnonymous) {
-                    loginOutcome.experimentStickyToken?.let { resignedToken ->
-                        currentRuntime.experimentManager.adoptStickyToken(
-                            appUserId = loginTargetUserId,
-                            token = resignedToken,
-                            verified = loginOutcome.signatureVerified,
-                        )
-                    }
+                for (userId in setOf(currentAppUserId, loginTargetUserId)) {
+                    currentRuntime.remoteConfigManager.clearCache(userId)
+                    currentRuntime.experimentManager.clearCache(
+                        appUserId = userId,
+                        clearStickyToken = userId == currentAppUserId &&
+                            (isCurrentAnonymous || currentAppUserId != loginTargetUserId),
+                    )
                 }
+                val acceptToken = isCurrentAnonymous ||
+                    loginOutcome.experimentStickyAction == AppActorExperimentStickyAction.Replace
+                currentRuntime.experimentManager.adoptStickyToken(
+                    appUserId = loginTargetUserId,
+                    token = if (acceptToken) loginOutcome.experimentStickyToken else null,
+                    verified = loginOutcome.signatureVerified,
+                    action = loginOutcome.experimentStickyAction,
+                )
                 info to loginTargetUserId
             } finally {
                 transitionResults = currentRuntime.paymentProcessor.endIdentityTransition()
@@ -947,6 +950,24 @@ public object AppActor {
             assignment
         }
     }
+
+    /** Reports a cached assignment without enrolling. Returns true only for a newly accepted exposure. */
+    public suspend fun trackExposure(experimentKey: String): Boolean {
+        if (experimentKey.isBlank()) {
+            throw AppActorError.InvalidConfiguration("experimentKey must not be blank.")
+        }
+        return executeWrite { snapshot ->
+            val manager = snapshot.runtime.experimentManager
+            val assignment = manager.cachedAssignment(experimentKey, snapshot.appUserId) ?: return@executeWrite false
+            manager.reportExposureIfNeeded(snapshot.appUserId, assignment)
+        }
+    }
+
+    /** Reports an explicit exposure for the current user. Skipped and queued reports return false. */
+    public suspend fun trackExposure(assignment: AppActorExperimentAssignment): Boolean =
+        executeWrite { snapshot ->
+            snapshot.runtime.experimentManager.reportExposureIfNeeded(snapshot.appUserId, assignment)
+        }
 
     public suspend fun getStorefront(): AppActorStorefront? {
         val currentRuntime = currentRuntimeSnapshot() ?: return null

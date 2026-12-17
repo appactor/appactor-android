@@ -6,6 +6,7 @@ import com.appactor.android.storage.appActorPreferences
 import android.content.Context
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendJson
+import com.appactor.android.backend.client.AppActorExperimentStickyAction
 import com.appactor.android.backend.client.AppActorExperimentStickyHeader
 import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentResponseDTO
@@ -107,12 +108,15 @@ internal class AppActorExperimentManager(
     private val queuedExposures = linkedMapOf<String, PendingExposure>()
     private val draining = hashSetOf<String>()
 
+    private enum class ExposureSource { Automatic, Manual, Queue }
+
     @Serializable
     private data class PendingExposure(
         val user: String,
         val dedupKey: String,
         val request: AppActorExperimentExposureRequestDTO,
         val createdMillis: Long,
+        val exposureToken: String? = null,
     )
 
     private val exposurePrefs = context?.let {
@@ -188,10 +192,7 @@ internal class AppActorExperimentManager(
             if (!shouldFallbackToCache(throwable)) {
                 throw throwable.toAppActorError("Failed to evaluate experiments.")
             }
-            stateLock.withLock {
-                useAssignmentsOfLocked(appUserId)
-                cachedAssignments[experimentKey]?.assignment?.toPublic()
-            } ?: throw throwable.toAppActorError("Failed to evaluate experiments.")
+            cachedAssignment(experimentKey, appUserId) ?: throw throwable.toAppActorError("Failed to evaluate experiments.")
         }
 
         if (resolved != null) {
@@ -200,12 +201,15 @@ internal class AppActorExperimentManager(
         return resolved
     }
 
-    fun activeOfferingOverrideId(appUserId: String?): String? {
-        if (appUserId.isNullOrBlank()) return null
-        return stateLock.withLock {
-            activeOfferingOverrideAssignmentLocked(appUserId)
-                ?.let { (it.target as? AppActorExperimentTarget.Offering)?.offeringId }
+    fun cachedAssignment(experimentKey: String, appUserId: String): AppActorExperimentAssignment? =
+        stateLock.withLock {
+            useAssignmentsOfLocked(appUserId)
+            cachedAssignments[experimentKey]?.takeIf { withinOfflineLimit(it.cachedAtMillis) }?.assignment?.toPublic()
         }
+
+    fun activeOfferingOverride(appUserId: String?): AppActorExperimentAssignment? {
+        if (appUserId.isNullOrBlank()) return null
+        return stateLock.withLock { activeOfferingOverrideAssignmentLocked(appUserId) }
     }
 
     suspend fun refreshIfNeededForOfferingOverride(
@@ -231,28 +235,26 @@ internal class AppActorExperimentManager(
         offeringId: String,
     ) {
         if (appUserId.isNullOrBlank() || offeringId.isBlank()) return
-        val assignment = stateLock.withLock {
-            useAssignmentsOfLocked(appUserId)
-            cachedAssignments.values
-                .asSequence()
-                .mapNotNull { it.assignment }
-                .filter { !it.isHoldout }
-                .map { it.toPublic() }
-                .firstOrNull { candidate ->
-                    (candidate.target as? AppActorExperimentTarget.Offering)?.offeringId == offeringId
-                }
-        } ?: return
-        maybeAutoReportExposure(appUserId, assignment)
+        val assignment = activeOfferingOverride(appUserId) ?: return
+        if ((assignment.target as? AppActorExperimentTarget.Offering)?.offeringId == offeringId) {
+            maybeAutoReportExposure(appUserId, assignment)
+        }
     }
 
     private fun activeOfferingOverrideAssignmentLocked(appUserId: String): AppActorExperimentAssignment? {
         useAssignmentsOfLocked(appUserId)
-        return cachedAssignments.values
-            .asSequence()
-            .mapNotNull { it.assignment }
-            .filter { !it.isHoldout }
-            .map { it.toPublic() }
-            .firstOrNull { it.target is AppActorExperimentTarget.Offering }
+        // A holdout wins over every offering, regardless of its key or target.
+        var winner: CachedPublicAssignment? = null
+        for (key in cachedAssignments.keys.sorted()) {
+            val entry = cachedAssignments.getValue(key)
+            if (!withinOfflineLimit(entry.cachedAtMillis)) continue
+            val assignment = entry.assignment ?: continue
+            if (assignment.isHoldout) return assignment.toPublic()
+            if (winner == null && assignment.target?.type == "offering" && assignment.target.offeringId != null) {
+                winner = assignment
+            }
+        }
+        return winner?.toPublic()
     }
 
     fun requestId(): String? = lastRequestId
@@ -268,16 +270,10 @@ internal class AppActorExperimentManager(
         appUserId: String,
         token: String?,
         verified: Boolean,
+        action: AppActorExperimentStickyAction? = null,
     ) {
         if (appUserId.isBlank()) return
-        val sanitized = AppActorExperimentStickyHeader.sanitize(token) ?: return
-        stateLock.withLock {
-            persistStickyTokenLocked(
-                appUserId = appUserId,
-                token = sanitized,
-                verified = verified,
-            )
-        }
+        stateLock.withLock { applyStickyActionLocked(appUserId, token, verified, action) }
     }
 
     internal fun invalidateIdentity() {
@@ -387,9 +383,6 @@ internal class AppActorExperimentManager(
                 stickyToken = outgoingStickyToken,
             )
             val body = requireNotNull(response.body) { "Experiments evaluate response body was null." }
-            val returnedStickyToken = AppActorExperimentStickyHeader.sanitize(
-                response.experimentStickyToken ?: body.data.stickyToken,
-            )
             val now = dateProviderMillis()
             val active = body.data.hasActiveExperiments ?: response.experiments?.hasActive
             val assignments = if (active == false) emptyMap() else body.data.assignments
@@ -412,7 +405,8 @@ internal class AppActorExperimentManager(
                 requestGeneration = requestGeneration,
                 appUserId = appUserId,
                 verified = response.signatureVerified,
-                stickyToken = returnedStickyToken,
+                stickyToken = response.experimentStickyToken ?: body.data.stickyToken,
+                stickyAction = response.experimentStickyAction,
             )
         } catch (unsupported: UnsupportedOperationException) {
             throw unsupported
@@ -424,7 +418,10 @@ internal class AppActorExperimentManager(
             val fallback = stateLock.withLock {
                 ensureGenerationLocked(requestGeneration)
                 useAssignmentsOfLocked(appUserId)
-                cachedAssignments.takeIf { it.isNotEmpty() || lastBatchEvaluatedAtMillis != null }
+                val evaluatedAt = lastBatchEvaluatedAtMillis
+                if (evaluatedAt != null && !withinOfflineLimit(evaluatedAt)) return@withLock null
+                cachedAssignments.filterValues { withinOfflineLimit(it.cachedAtMillis) }
+                    .takeIf { it.isNotEmpty() || evaluatedAt != null }
                     ?.mapValuesNotNull { it.assignment?.toPublic() }
             } ?: throw throwable.toAppActorError("Failed to evaluate experiments.")
             ensureGeneration(requestGeneration)
@@ -471,9 +468,6 @@ internal class AppActorExperimentManager(
                             stickyToken = outgoingStickyToken,
                         )
                         val body = requireNotNull(response.body) { "Experiment response body was null." }
-                        val returnedStickyToken = AppActorExperimentStickyHeader.sanitize(
-                            response.experimentStickyToken ?: body.data.stickyToken,
-                        )
                         val cached = CachedAssignment(
                             assignment = body.data.toCached(),
                             cachedAtMillis = dateProviderMillis(),
@@ -485,7 +479,8 @@ internal class AppActorExperimentManager(
                             requestGeneration = generation,
                             appUserId = appUserId,
                             verified = response.signatureVerified,
-                            stickyToken = returnedStickyToken,
+                            stickyToken = response.experimentStickyToken ?: body.data.stickyToken,
+                            stickyAction = response.experimentStickyAction,
                         )
                     } catch (throwable: Throwable) {
                         throwIfCancellation(throwable)
@@ -495,7 +490,7 @@ internal class AppActorExperimentManager(
                         val fallback = stateLock.withLock {
                             ensureGenerationLocked(generation)
                             useAssignmentsOfLocked(appUserId)
-                            cachedAssignments[experimentKey]
+                            cachedAssignments[experimentKey]?.takeIf { withinOfflineLimit(it.cachedAtMillis) }
                         } ?: throw throwable.toAppActorError("Failed to fetch experiment assignment.")
                         ensureGeneration(generation)
                         fallback.assignment?.toPublic()
@@ -505,23 +500,30 @@ internal class AppActorExperimentManager(
         }
     }
 
-    private fun isReportableExplicitExposure(assignment: AppActorExperimentAssignment): Boolean =
-        assignment.exposureMode == "explicit" && assignment.shouldReportExposure && !assignment.isHoldout
-
-    private fun maybeAutoReportExposure(
+    private fun pendingExposure(
         appUserId: String,
         assignment: AppActorExperimentAssignment,
-    ) {
-        if (!isReportableExplicitExposure(assignment)) {
-            return
-        }
-        val dedupKey = "$appUserId|${assignment.experimentId}|${assignment.variantId}|${assignment.assignedAt}"
-        val generation = cacheGeneration
-        val pending = PendingExposure(
-            appUserId, dedupKey, AppActorExperimentExposureRequestDTO(assignment.experimentId, assignment.variantId),
-            dateProviderMillis(),
+    ): PendingExposure? {
+        if (assignment.isHoldout || assignment.exposureMode != "explicit" || !assignment.shouldReportExposure) return null
+        return PendingExposure(
+            user = appUserId,
+            dedupKey = "$appUserId|${assignment.experimentId}|${assignment.variantId}|${assignment.assignedAt}",
+            request = AppActorExperimentExposureRequestDTO(assignment.experimentId, assignment.variantId),
+            createdMillis = dateProviderMillis(),
+            exposureToken = assignment.exposureToken,
         )
-        backgroundScope.launch { sendExposureOnce(pending, generation, retry = false) }
+    }
+
+    private fun maybeAutoReportExposure(appUserId: String, assignment: AppActorExperimentAssignment) {
+        val generation = cacheGeneration
+        val pending = pendingExposure(appUserId, assignment) ?: return
+        backgroundScope.launch { sendExposureOnce(pending, generation, ExposureSource.Automatic) }
+    }
+
+    suspend fun reportExposureIfNeeded(appUserId: String, assignment: AppActorExperimentAssignment): Boolean {
+        val generation = cacheGeneration
+        val pending = pendingExposure(appUserId, assignment) ?: return false
+        return sendExposureOnce(pending, generation, ExposureSource.Manual)
     }
 
     private fun pruneExpiredLocked() {
@@ -538,46 +540,51 @@ internal class AppActorExperimentManager(
             queuedExposures.values.filter { it.user == user }
         }
         try {
-            for (item in pending) sendExposureOnce(item, generation, retry = true)
+            for (item in pending) sendExposureOnce(item, generation, ExposureSource.Queue)
         } finally {
             synchronized(exposureLock) { draining.remove(user) }
         }
     }
 
-    private suspend fun sendExposureOnce(item: PendingExposure, generation: Long, retry: Boolean) {
+    private suspend fun sendExposureOnce(item: PendingExposure, generation: Long, source: ExposureSource): Boolean {
         val key = item.dedupKey
         synchronized(exposureLock) {
             pruneExpiredLocked()
             if (cacheGeneration != generation || key in reportedExposures || key in suppressedExposures ||
-                (key in queuedExposures) != retry || !inFlightExposures.add(key)
-            ) return
+                (source == ExposureSource.Automatic && key in queuedExposures) ||
+                (source == ExposureSource.Queue && key !in queuedExposures) ||
+                !inFlightExposures.add(key)
+            ) return false
         }
         try {
             val token = stateLock.withLock {
                 ensureGenerationLocked(generation)
                 stickyTokenLocked(item.user)
             }
-            val response = backendClient.postExperimentExposure(item.user, item.request, token)
-            response.experimentStickyToken?.let {
-                stateLock.withLock {
-                    ensureGenerationLocked(generation)
-                    adoptStickyToken(item.user, it, response.signatureVerified)
-                }
+            val request = item.request.copy(exposureToken = item.exposureToken)
+            val response = backendClient.postExperimentExposure(item.user, request, token)
+            stateLock.withLock {
+                ensureGenerationLocked(generation)
+                applyStickyActionLocked(
+                    item.user, response.experimentStickyToken, response.signatureVerified, response.experimentStickyAction,
+                )
             }
             synchronized(exposureLock) {
-                if (cacheGeneration != generation) return
-                if (response.body?.accepted == false || response.body?.data?.accepted == false) {
-                    enqueueLocked(item)
-                } else {
+                if (cacheGeneration != generation) return false
+                val accepted = response.body?.accepted != false && response.body?.data?.accepted != false
+                if (accepted) {
                     reportedExposures.add(key)
                     queuedExposures.remove(key)
+                } else {
+                    enqueueLocked(item)
                 }
                 persistReportedExposuresLocked()
+                return accepted
             }
         } catch (failure: Throwable) {
             throwIfCancellation(failure)
             synchronized(exposureLock) {
-                if (cacheGeneration != generation) return
+                if (cacheGeneration != generation) return false
                 val http = failure as? AppActorBackendException.Http
                 when {
                     http?.statusCode == 404 && http.signatureVerified -> {
@@ -590,6 +597,7 @@ internal class AppActorExperimentManager(
                 }
                 persistReportedExposuresLocked()
             }
+            return false
         } finally {
             synchronized(exposureLock) { inFlightExposures.remove(key) }
         }
@@ -675,8 +683,7 @@ internal class AppActorExperimentManager(
         cachedStickyTokens[appUserId]?.let { cached ->
             val sanitized = AppActorExperimentStickyHeader.sanitize(cached)
             if (sanitized != null) return sanitized
-            cachedStickyTokens.remove(appUserId)
-            cacheStore.clearStickyToken(appUserId)
+            clearStickyTokenLocked(appUserId)
         }
         val loaded = cacheStore.loadStickyToken(appUserId)
         if (loaded != null) {
@@ -685,23 +692,26 @@ internal class AppActorExperimentManager(
         return loaded
     }
 
-    private fun persistStickyTokenLocked(
+    private fun clearStickyTokenLocked(appUserId: String) {
+        cachedStickyTokens.remove(appUserId)
+        cacheStore.clearStickyToken(appUserId)
+    }
+
+    private fun applyStickyActionLocked(
         appUserId: String,
-        token: String,
+        token: String?,
         verified: Boolean,
+        action: AppActorExperimentStickyAction?,
     ) {
-        val sanitized = AppActorExperimentStickyHeader.sanitize(token)
-        if (sanitized == null) {
-            cachedStickyTokens.remove(appUserId)
-            cacheStore.clearStickyToken(appUserId)
-            return
+        when (action) {
+            AppActorExperimentStickyAction.Clear -> if (verified) clearStickyTokenLocked(appUserId)
+            AppActorExperimentStickyAction.Keep -> Unit
+            AppActorExperimentStickyAction.Replace, null -> {
+                val sanitized = AppActorExperimentStickyHeader.sanitize(token) ?: return
+                cachedStickyTokens[appUserId] = sanitized
+                cacheStore.saveStickyToken(appUserId, sanitized, verified)
+            }
         }
-        cachedStickyTokens[appUserId] = sanitized
-        cacheStore.saveStickyToken(
-            appUserId = appUserId,
-            token = sanitized,
-            verified = verified,
-        )
     }
 
     private fun persistBatchAssignments(
@@ -715,6 +725,7 @@ internal class AppActorExperimentManager(
         appUserId: String,
         verified: Boolean,
         stickyToken: String?,
+        stickyAction: AppActorExperimentStickyAction?,
     ): Map<String, AppActorExperimentAssignment> {
         return stateLock.withLock {
             ensureGenerationLocked(requestGeneration)
@@ -730,9 +741,7 @@ internal class AppActorExperimentManager(
             cachedAssignments.clear()
             cachedAssignments.putAll(entries)
             persistCache(appUserId, evaluatedAtMillis, verified)
-            if (stickyToken != null) {
-                persistStickyTokenLocked(appUserId, stickyToken, verified)
-            }
+            applyStickyActionLocked(appUserId, stickyToken, verified, stickyAction)
             ensureGenerationLocked(requestGeneration)
             entries.mapValuesNotNull { it.assignment?.toPublic() }
         }
@@ -746,6 +755,7 @@ internal class AppActorExperimentManager(
         appUserId: String,
         verified: Boolean,
         stickyToken: String?,
+        stickyAction: AppActorExperimentStickyAction?,
     ): AppActorExperimentAssignment? {
         return stateLock.withLock {
             ensureGenerationLocked(requestGeneration)
@@ -753,13 +763,14 @@ internal class AppActorExperimentManager(
             lastRequestId = requestId
             cachedAssignments[experimentKey] = cached
             persistCache(appUserId, lastBatchEvaluatedAtMillis, verified)
-            if (stickyToken != null) {
-                persistStickyTokenLocked(appUserId, stickyToken, verified)
-            }
+            applyStickyActionLocked(appUserId, stickyToken, verified, stickyAction)
             ensureGenerationLocked(requestGeneration)
             cached.assignment?.toPublic()
         }
     }
+
+    private fun withinOfflineLimit(cachedAtMillis: Long): Boolean =
+        dateProviderMillis() - cachedAtMillis in -MAX_CLOCK_BACKWARD_DRIFT_MILLIS..MAX_OFFLINE_STALE_AGE_MILLIS
 
     private fun isFresh(cachedAtMillis: Long): Boolean {
         val age = dateProviderMillis() - cachedAtMillis
@@ -770,7 +781,7 @@ internal class AppActorExperimentManager(
             revision != null && revision == catalogRevision -> 86_400_000L
             else -> CACHE_TTL_MILLIS
         }
-        return age in -MAX_CLOCK_BACKWARD_DRIFT_MILLIS until ttl
+        return age in -MAX_CLOCK_BACKWARD_DRIFT_MILLIS until ttl && age <= MAX_OFFLINE_STALE_AGE_MILLIS
     }
 
     private fun ensureGeneration(expected: Long) {
@@ -822,6 +833,7 @@ internal class AppActorExperimentManager(
         val shouldReportExposure: Boolean = false,
         val isHoldout: Boolean = false,
         val target: CachedTarget? = null,
+        val exposureToken: String? = null,
     ) {
         fun toPublic(): AppActorExperimentAssignment {
             return AppActorExperimentAssignment(
@@ -836,6 +848,7 @@ internal class AppActorExperimentManager(
                 shouldReportExposure = shouldReportExposure,
                 isHoldout = isHoldout,
                 target = target?.toPublic(),
+                exposureToken = exposureToken,
             )
         }
     }
@@ -877,6 +890,7 @@ internal class AppActorExperimentManager(
             shouldReportExposure = experimentValue.shouldReportExposure ?: false,
             isHoldout = variantValue.isHoldout ?: false,
             target = variantValue.target?.toCachedTarget(),
+            exposureToken = exposureToken,
         )
     }
 
@@ -890,6 +904,7 @@ internal class AppActorExperimentManager(
     }
 
     private companion object {
+        private const val MAX_OFFLINE_STALE_AGE_MILLIS: Long = 7L * 86_400_000L
         const val CACHE_TTL_MILLIS: Long = 5 * 60 * 1_000L
         const val MAX_CLOCK_BACKWARD_DRIFT_MILLIS: Long = 5 * 60 * 1_000L
         const val EXPOSURE_PREFS_NAME = "appactor_experiment_exposures"

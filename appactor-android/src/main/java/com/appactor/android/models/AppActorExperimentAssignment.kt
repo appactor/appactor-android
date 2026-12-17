@@ -19,4 +19,5 @@ public data class AppActorExperimentAssignment(
     val shouldReportExposure: Boolean = false,
     val isHoldout: Boolean = false,
     val target: AppActorExperimentTarget? = null,
+    val exposureToken: String? = null,
 )

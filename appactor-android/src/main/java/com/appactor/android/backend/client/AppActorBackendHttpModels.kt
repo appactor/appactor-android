@@ -11,6 +11,8 @@ internal object AppActorBackendJson {
     }
 }
 
+internal enum class AppActorExperimentStickyAction { Keep, Replace, Clear }
+
 internal object AppActorExperimentStickyHeader {
     const val HEADER_NAME: String = "X-AppActor-Experiment-Sticky"
     const val MAX_LENGTH: Int = 4096
@@ -76,6 +78,7 @@ internal data class AppActorBackendHttpResponse<T>(
     val bodySha256: String? = null,
     val experiments: com.appactor.android.backend.dto.AppActorExperimentSummaryDTO? = null,
     val customerPollTtl: Long? = null,
+    val experimentStickyAction: AppActorExperimentStickyAction? = null,
 )
 
 internal sealed class AppActorBackendException(
