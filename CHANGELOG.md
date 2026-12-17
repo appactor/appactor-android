@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.0.3
+
+- Suppressed offerings (`current = null`, `all = emptyMap()`, preserving `productEntitlements` and `verification`) when a user is enrolled in a no-paywall holdout experiment, without emitting exposure reports.
+- Aligned offering override selection to deterministic alphabetical key order (matching iOS) and made `cachedOfferings` passive (zero exposure side effects on cache reads).
+- Cleared both outgoing and target user experiment and remote-config caches on `logIn()`, gating legacy token-only handoff on anonymous folds or explicit `replace`.
+- Added `X-AppActor-Experiment-Sticky-Action` (`keep | replace | clear`) handling across `/v1/experiments/evaluate`, `/v1/experiments/:key/assignments`, `/v1/experiments/exposures`, and `/v1/payment/login`.
+- Added overflow-safe per-assignment signed `exposureToken` decoding, persistence, plugin JSON serialization (`exposure_token`), and propagation on `POST /v1/experiments/exposures` (including offline retries).
+- Added manual `AppActor.trackExposure(experimentKey)` and `trackExposure(assignment)` APIs (including flushing offline-queued exposures) and `track_experiment_exposure` in `appactor-plugin`.
+- Bounded offline experiment cache fallback to a 7-day maximum stale age.
+
 ## 4.0.2
 
 - Routed public anonymous offerings and remote-config requests to CDN-cacheable `/v1/public/catalog/<pkHash>/{offerings,remote-config}` with canonical `app_version`/`country` sanitization, `X-API-Key`-only auth, gzip `Accept-Encoding` preservation, automatic `404` fallback to legacy routes, and `catalog-v1` Ed25519 signature verification (including `304 Not Modified` body-digest binding and clock calibration).
