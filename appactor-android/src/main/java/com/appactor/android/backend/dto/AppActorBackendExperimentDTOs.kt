@@ -39,6 +39,7 @@ internal data class AppActorExperimentAssignmentResponseDTO(
     val variant: AppActorExperimentVariantDTO? = null,
     val assignedAt: String? = null,
     val stickyToken: String? = null,
+    val exposureToken: String? = null,
 )
 
 @Serializable
@@ -71,6 +72,7 @@ internal data class AppActorExperimentTargetDTO(
 internal data class AppActorExperimentExposureRequestDTO(
     val experimentId: String,
     val variantId: String,
+    val exposureToken: String? = null,
 )
 
 @Serializable

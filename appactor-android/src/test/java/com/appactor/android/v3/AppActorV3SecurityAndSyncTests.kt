@@ -12,12 +12,16 @@ import com.android.billingclient.api.PurchasesUpdatedListener
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
+import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.AppActorHttpBackendClient
 import com.appactor.android.backend.client.AppActorResponseSignatureHeaders
 import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
 import com.appactor.android.backend.dto.AppActorBackendErrorDTO
 import com.appactor.android.backend.dto.AppActorCustomerDTO
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
+import com.appactor.android.backend.dto.AppActorExperimentsEvaluateEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorGoogleBatchResultDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptResponseDTO
 import com.appactor.android.backend.dto.AppActorGoogleSyncResponseDTO
@@ -42,12 +46,14 @@ import com.appactor.android.billing.GooglePlayStoreAdapter
 import com.appactor.android.cache.AppActorCacheDiskStore
 import com.appactor.android.cache.AppActorCustomerCacheStore
 import com.appactor.android.cache.AppActorETagManager
+import com.appactor.android.cache.AppActorExperimentCacheStore
 import com.appactor.android.cache.AppActorOfflineProductCatalogStore
 import com.appactor.android.cache.AppActorOfferingsCacheStore
 import com.appactor.android.internal.AppActorClock
 import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.internal.runtime.clearRuntimeTestStorage
 import com.appactor.android.managers.AppActorCustomerManager
+import com.appactor.android.managers.AppActorExperimentManager
 import com.appactor.android.managers.AppActorOfferingsManager
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
@@ -513,7 +519,7 @@ class AppActorV3SecurityAndSyncTests {
     }
 
     @Test
-    fun `offerings keys all by offeringKey and honors offeringOverrideIdProvider without overriding holdout`() = runBlocking {
+    fun `offerings suppress holdouts and report only the alphabetically first override on active reads`() = runBlocking {
         val backendClient = mockk<AppActorBackendClient>(relaxed = true)
         val storeAdapter = mockk<AppActorStoreAdapter>(relaxed = true)
         val cacheDir = File(context.cacheDir, "tests/offerings-${UUID.randomUUID()}")
@@ -566,6 +572,7 @@ class AppActorV3SecurityAndSyncTests {
                 data = AppActorOfferingsPayloadDTO(
                     currentOffering = defaultOffering,
                     offerings = listOf(defaultOffering, experimentOffering),
+                    productEntitlements = mapOf("monthly" to listOf("premium")),
                 ),
                 requestId = "req_off_1",
             ),
@@ -591,23 +598,60 @@ class AppActorV3SecurityAndSyncTests {
             }
         }
 
-        var overrideId: String? = "off_exp"
+        val experiments = AppActorExperimentManager(
+            backendClient, AppActorExperimentCacheStore(eTagManager), { "1" }, { "TR" },
+            backgroundScope = CoroutineScope(Dispatchers.Unconfined),
+        )
+        fun assignment(key: String, id: String, holdout: Boolean = false) = """
+            "$key": {
+                "inExperiment":true, "assignedAt":"now",
+                "experiment":{"id":"$key","key":"$key","exposureMode":"explicit","shouldReportExposure":true},
+                "variant":{"id":"v","key":"v","payload":{},"isHoldout":$holdout,
+                    "target":{"type":"offering","offeringId":"$id"}}
+            }
+        """
+        suspend fun evaluate(vararg assignments: String) {
+            val body = AppActorBackendJson.instance.decodeFromString<AppActorExperimentsEvaluateEnvelopeDTO>(
+                """{"data":{"assignments":{${assignments.joinToString()}}}}""",
+            )
+            coEvery { backendClient.postExperimentsEvaluate(any(), any(), any()) } returns AppActorBackendHttpResponse(body, 200)
+            experiments.refresh("user")
+        }
+        val reports = mutableListOf<String>()
+        coEvery { backendClient.postExperimentExposure(any(), any(), any()) } answers {
+            reports += arg<AppActorExperimentExposureRequestDTO>(1).experimentId
+            AppActorBackendHttpResponse(AppActorExperimentExposureEnvelopeDTO(accepted = true), 200)
+        }
         val manager = AppActorOfferingsManager(
             backendClient = backendClient,
             cacheStore = cacheStore,
             offlineProductCatalogStore = offlineCatalogStore,
             storeAdapter = storeAdapter,
-            offeringOverrideIdProvider = { overrideId },
+            offeringOverrideProvider = { experiments.activeOfferingOverride("user") },
+            onOfferingOverrideApplied = { experiments.reportOfferingOverrideExposureIfNeeded("user", it) },
         )
 
+        val baseline = manager.getOfferings()
+        assertEquals("default_paywall", baseline.current?.offeringKey)
+        val first = assignment("alpha", "off_exp")
+        val last = assignment("zulu", "off_default")
+        evaluate(first, assignment("holdout", "off_default", holdout = true))
+        val suppressed = manager.getOfferings()
+        assertNull(suppressed.current)
+        assertTrue(suppressed.all.isEmpty())
+        assertEquals(mapOf("monthly" to listOf("premium")), suppressed.productEntitlements)
+        assertEquals(baseline.verification, suppressed.verification)
+        assertEquals(suppressed, manager.cached())
+        assertTrue(reports.isEmpty())
+
+        evaluate(last, assignment("beta", "off_exp"), first)
+        assertEquals("exp_paywall", manager.cached()?.current?.offeringKey)
+        assertTrue(reports.isEmpty())
         val overridden = manager.getOfferings()
         assertEquals(setOf("default_paywall", "exp_paywall"), overridden.all.keys)
         assertEquals("exp_paywall", overridden.current?.offeringKey)
-
-        // Holdout/null override preserves backend default current offering without refetching.
-        overrideId = null
-        val holdout = manager.getOfferings()
-        assertEquals("default_paywall", holdout.current?.offeringKey)
+        manager.getOfferings()
+        assertEquals(listOf("alpha"), reports)
     }
 
     @Test

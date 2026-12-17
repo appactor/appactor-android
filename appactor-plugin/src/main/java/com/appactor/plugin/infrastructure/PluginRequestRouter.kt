@@ -22,6 +22,7 @@ internal object PluginRequestRouter {
             GetOfferingsRequest,
             GetRemoteConfigsRequest,
             GetExperimentAssignmentRequest,
+            TrackExperimentExposureRequest,
             ResetRequest,
             SetLogLevelRequest,
             GetSdkVersionRequest,

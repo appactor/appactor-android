@@ -6,7 +6,10 @@ import com.appactor.android.api.AppActor
 import com.appactor.android.models.AppActorEntitlementInfo
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorAttributeValue
+import com.appactor.android.models.AppActorConfigValueType
 import com.appactor.android.models.AppActorCustomerInfo
+import com.appactor.android.models.AppActorExperiment
+import com.appactor.android.models.AppActorExperimentAssignment
 import com.appactor.android.models.AppActorLogLevel
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
@@ -148,9 +151,41 @@ class PluginRequestRouterTests {
         assertFalse(methods.contains("set_keyword"))
         assertFalse(methods.contains("set_creative"))
         assertTrue(methods.contains("get_experiment_assignment"))
+        assertTrue(methods.contains("track_experiment_exposure"))
         assertFalse(methods.contains("get_cached_experiment_assignment"))
         assertFalse(methods.contains("refresh_experiments"))
         assertFalse(methods.contains("log_experiment_exposure"))
+    }
+
+    @Test
+    fun `get experiment assignment includes the exposure token`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.getExperimentAssignment("headline") } returns AppActorExperimentAssignment(
+                experimentId = "exp", experimentKey = "headline", variantId = "v", variantKey = "a",
+                payload = AppActorExperiment("headline", null).payload, valueType = AppActorConfigValueType.Json,
+                assignedAt = "now", exposureToken = "proof",
+            )
+            val result = PluginRequestRouter.route("get_experiment_assignment", """{"experiment_key":"headline"}""")
+            val payload = PluginCoder.json.parseToJsonElement(result.jsonString).jsonObject.getValue("success").jsonObject
+            assertEquals("proof", payload.getValue("exposure_token").jsonPrimitive.content)
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
+    @Test
+    fun `track experiment exposure returns the reported flag`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.trackExposure("headline") } returnsMany listOf(true, false)
+            for (reported in listOf(true, false)) {
+                val result = PluginRequestRouter.route("track_experiment_exposure", """{"experiment_key":"headline"}""")
+                assertEquals("""{"success":{"reported":$reported}}""", result.jsonString)
+            }
+        } finally {
+            unmockkObject(AppActor)
+        }
     }
 
     @Test

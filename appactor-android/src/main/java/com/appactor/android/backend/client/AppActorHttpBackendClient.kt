@@ -446,6 +446,7 @@ internal class AppActorHttpBackendClient(
                             bodySha256 = rawResponse.bodySha256,
                             experiments = rawResponse.experiments,
                             customerPollTtl = rawResponse.customerPollTtl,
+                            experimentStickyAction = rawResponse.experimentStickyAction,
                             experimentStickyToken = rawResponse.experimentStickyToken,
                         )
                     }
@@ -466,6 +467,7 @@ internal class AppActorHttpBackendClient(
                             bodySha256 = rawResponse.bodySha256,
                             experiments = rawResponse.experiments,
                             customerPollTtl = rawResponse.customerPollTtl,
+                            experimentStickyAction = rawResponse.experimentStickyAction,
                             experimentStickyToken = resolvedStickyToken,
                         )
                     }
@@ -758,6 +760,12 @@ internal class AppActorHttpBackendClient(
                     customerPollTtl = response.header("X-AppActor-Customer-Poll-Ttl")?.toLongOrNull(),
                     remoteConfigRequiresUserContext = remoteConfigRequiresUserContext,
                     experimentStickyToken = experimentStickyToken,
+                    experimentStickyAction = when (response.header("X-AppActor-Experiment-Sticky-Action")?.trim()?.lowercase()) {
+                        "keep" -> AppActorExperimentStickyAction.Keep
+                        "replace" -> AppActorExperimentStickyAction.Replace
+                        "clear" -> AppActorExperimentStickyAction.Clear
+                        else -> null
+                    },
                 )
             }
         } catch (backendException: AppActorBackendException) {
@@ -947,4 +955,5 @@ private data class RawBackendResponse(
     val retryAfterHeader: String?,
     val remoteConfigRequiresUserContext: Boolean?,
     val experimentStickyToken: String?,
+    val experimentStickyAction: AppActorExperimentStickyAction?,
 )

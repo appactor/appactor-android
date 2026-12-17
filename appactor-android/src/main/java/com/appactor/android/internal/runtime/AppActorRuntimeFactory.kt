@@ -139,8 +139,8 @@ internal class AppActorRuntimeFactory(
             offlineProductCatalogStore = offlineProductCatalogStore,
             storeAdapter = storeAdapter,
             backgroundScope = scope,
-            offeringOverrideIdProvider = {
-                experimentManagerRef?.activeOfferingOverrideId(identityStore.currentAppUserId)
+            offeringOverrideProvider = {
+                experimentManagerRef?.activeOfferingOverride(identityStore.currentAppUserId)
             },
             onOfferingOverrideApplied = { offeringId ->
                 experimentManagerRef?.reportOfferingOverrideExposureIfNeeded(

@@ -4,6 +4,7 @@ import android.os.Build
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.client.AppActorBackendJson
+import com.appactor.android.backend.client.AppActorExperimentStickyAction
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
@@ -99,6 +100,7 @@ internal class AppActorCustomerManager(
         val customerInfo: AppActorCustomerInfo,
         val experimentStickyToken: String?,
         val signatureVerified: Boolean,
+        val experimentStickyAction: AppActorExperimentStickyAction? = null,
     )
 
     suspend fun logIn(
@@ -152,6 +154,7 @@ internal class AppActorCustomerManager(
         return LoginOutcome(
             customerInfo = customerInfo,
             experimentStickyToken = response.experimentStickyToken,
+            experimentStickyAction = response.experimentStickyAction,
             signatureVerified = response.signatureVerified,
         )
     }

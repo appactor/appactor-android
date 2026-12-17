@@ -24,6 +24,8 @@ import com.appactor.android.internal.runtime.launchSharedRequest
 import com.appactor.android.internal.runtime.throwIfCancellation
 import com.appactor.android.models.AppActorDiagnosticsDataSource
 import com.appactor.android.models.AppActorError
+import com.appactor.android.models.AppActorExperimentAssignment
+import com.appactor.android.models.AppActorExperimentTarget
 import com.appactor.android.models.AppActorVerificationResult
 import com.appactor.android.models.AppActorMetadata
 import com.appactor.android.models.AppActorOffering
@@ -58,7 +60,7 @@ internal class AppActorOfferingsManager(
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
     private val dateProviderMillis: () -> Long = { AppActorClock.currentTimeMillis() },
     private val onExperiments: (AppActorExperimentSummaryDTO, Boolean) -> Unit = { _, _ -> },
-    private val offeringOverrideIdProvider: (() -> String?)? = null,
+    private val offeringOverrideProvider: (() -> AppActorExperimentAssignment?)? = null,
     private val onOfferingOverrideApplied: ((String) -> Unit)? = null,
 ) {
 
@@ -85,7 +87,7 @@ internal class AppActorOfferingsManager(
                 suitableInMemoryCacheLocked()?.let { cached ->
                     lastLoadSource = AppActorDiagnosticsDataSource.Cache
                     if (!isMemoryCacheFreshLocked() && inFlight == null) startFetchLocked(false)
-                    return applyOfferingOverride(cached)
+                    return applyOfferingOverride(cached, reportExposure = true)
                 }
                 inFlight?.let { return@withLock it }
                 loadCachedPayloadForImmediateReturnLocked()?.let { disk ->
@@ -97,7 +99,7 @@ internal class AppActorOfferingsManager(
             // A forced caller may join a network refresh, never a disk-only enrichment.
             inFlight?.takeUnless { it === diskEnrichment } ?: startFetchLocked(forceRefresh)
         }
-        return applyOfferingOverride(request.await())
+        return applyOfferingOverride(request.await(), reportExposure = true)
     }
 
     private fun startDiskEnrichmentLocked(
@@ -203,7 +205,7 @@ internal class AppActorOfferingsManager(
 
     internal fun hasCompatibleDiskCache(): Boolean = loadCachedPayloadForImmediateReturnLocked() != null
 
-    fun cached(): AppActorOfferings? = cachedOfferings?.let(::applyOfferingOverride)
+    fun cached(): AppActorOfferings? = cachedOfferings?.let { applyOfferingOverride(it, reportExposure = false) }
 
     fun lastLoadSource(): AppActorDiagnosticsDataSource? = lastLoadSource
 
@@ -572,13 +574,15 @@ internal class AppActorOfferingsManager(
         )
     }
 
-    private fun applyOfferingOverride(offerings: AppActorOfferings): AppActorOfferings {
-        val overrideId = offeringOverrideIdProvider?.invoke()?.takeIf { it.isNotBlank() }
-            ?: return offerings
+    private fun applyOfferingOverride(offerings: AppActorOfferings, reportExposure: Boolean): AppActorOfferings {
+        val assignment = offeringOverrideProvider?.invoke() ?: return offerings
+        if (assignment.isHoldout) return offerings.copy(current = null, all = emptyMap())
+        val overrideId = (assignment.target as? AppActorExperimentTarget.Offering)?.offeringId
+            ?.takeIf { it.isNotBlank() } ?: return offerings
         val overridden = offerings.all.values.firstOrNull {
             it.id == overrideId || it.offeringKey == overrideId
         } ?: return offerings
-        onOfferingOverrideApplied?.invoke(overridden.id)
+        if (reportExposure) onOfferingOverrideApplied?.invoke(overrideId)
         if (offerings.current?.id == overridden.id) return offerings
         val updatedCurrent = overridden.copy(isCurrent = true)
         val updatedAll = offerings.all.mapValues { (_, offering) ->

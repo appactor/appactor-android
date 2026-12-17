@@ -1171,7 +1171,7 @@ class AppActorIdentityTransitionTests {
     }
 
     @Test
-    fun `identified to identified login NEVER carries over sticky token and reset wipes all sticky tokens`() = runBlocking {
+    fun `identified login sends no previous token and adopts the returned target token until reset`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val loginStickyHeaders = CopyOnWriteArrayList<String?>()
         val evaluateStickyByUser = CopyOnWriteArrayList<Pair<String?, String?>>()
@@ -1210,8 +1210,8 @@ class AppActorIdentityTransitionTests {
                 "/v1/payment/login" -> {
                     loginStickyHeaders += sticky
                     jsonResponse(loginEnvelope(requestId = "req_login_switch", appUserId = "user_b"))
-                        // Even if a buggy intermediary echoed a header, identified->identified must never adopt it.
-                        .addHeader("X-AppActor-Experiment-Sticky", "v1.should_be_ignored.sig")
+                        .addHeader("X-AppActor-Experiment-Sticky-Action", "replace")
+                        .addHeader("X-AppActor-Experiment-Sticky", "v1.target.sig")
                 }
                 else -> {
                     if (path.startsWith("/v1/customers/")) {
@@ -1237,15 +1237,15 @@ class AppActorIdentityTransitionTests {
             AppActor.awaitBootstrapForTests()
             AppActor.shared.getExperimentAssignment("paywall_test")
 
-            // Identified user_a -> identified user_b must NEVER send or adopt sticky token.
+            // The outgoing identified user’s token must stay private.
             AppActor.shared.logIn("user_b")
             assertEquals(listOf<String?>(null), loginStickyHeaders)
 
             evaluateStickyByUser.clear()
             AppActor.shared.getExperimentAssignment("paywall_test")
             assertTrue(
-                "Expected user_b first evaluate to send null sticky token (zero carryover), got $evaluateStickyByUser",
-                evaluateStickyByUser.any { it.first == "user_b" && it.second == null },
+                "Expected the login response token for user_b, got $evaluateStickyByUser",
+                evaluateStickyByUser.any { it.first == "user_b" && it.second == "v1.target.sig" },
             )
 
             // reset() wipes all sticky tokens on disk so reconfiguring as user_b starts clean.

@@ -5,6 +5,7 @@ import com.appactor.android.internal.AppActorSDK
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendException
+import com.appactor.android.backend.client.AppActorExperimentStickyAction
 import com.appactor.android.backend.client.AppActorExperimentStickyHeader
 import com.appactor.android.backend.client.AppActorHttpBackendClient
 import com.appactor.android.backend.client.toAppActorError
@@ -1011,6 +1012,28 @@ class AppActorHttpBackendClientTests {
             assertEquals("none", result.experiments?.revision)
             assertEquals(false, result.experiments?.hasActive)
         }
+    }
+
+    @Test
+    fun evaluateDecodesStickyActionAndForwardsOptionalExposureToken() = runBlocking {
+        val bodies = mutableListOf<String>()
+        val client = localInterceptedClient(OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().url.encodedPath.endsWith("/evaluate")) {
+                response(chain, 200, """{"data":{"assignments":{"key":{"exposureToken":"proof"}}}}""",
+                    headers = mapOf("x-appactor-experiment-sticky-action" to "  ClEaR "))
+            } else {
+                bodies += chain.request().bodyToString()
+                response(chain, 200, """{"accepted":true}""")
+            }
+        }.build())
+        val response = client.postExperimentsEvaluate("user", null, null)
+        assertEquals(AppActorExperimentStickyAction.Clear, response.experimentStickyAction)
+        val proof = response.body?.data?.assignments?.get("key")?.exposureToken
+        val request = AppActorExperimentExposureRequestDTO("id", "variant", proof)
+        client.postExperimentExposure("user", request)
+        client.postExperimentExposure("user", request.copy(exposureToken = null))
+        assertEquals("""{"experimentId":"id","variantId":"variant","exposureToken":"proof"}""", bodies.first())
+        assertEquals("""{"experimentId":"id","variantId":"variant"}""", bodies.last())
     }
 
     @Test

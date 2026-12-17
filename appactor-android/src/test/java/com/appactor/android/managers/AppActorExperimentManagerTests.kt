@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.appactor.android.backend.client.AppActorBackendClient
 import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
+import com.appactor.android.backend.client.AppActorExperimentStickyAction
 import com.appactor.android.backend.dto.AppActorExperimentAssignmentResponseDTO
 import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
 import com.appactor.android.backend.dto.AppActorExperimentDTO
@@ -21,6 +22,7 @@ import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.cache.AppActorETagManager
 import com.appactor.android.cache.AppActorExperimentCacheStore
 import com.appactor.android.internal.logging.AppActorLogger
+import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorExperimentTarget
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -520,7 +522,7 @@ class AppActorExperimentManagerTests {
         val manager = createManager(mock, dateProviderMillis = { nowMillis })
 
         manager.refreshIfNeededForOfferingOverride("user_ttl_1")
-        assertEquals("off_ttl_1", manager.activeOfferingOverrideId("user_ttl_1"))
+        assertEquals("off_ttl_1", (manager.activeOfferingOverride("user_ttl_1")?.target as AppActorExperimentTarget.Offering).offeringId)
 
         // getAssignment on assignment-mode or shouldReportExposure=false experiments must not report exposure.
         manager.getAssignment("assignment_only_exp", "user_ttl_1")
@@ -552,7 +554,7 @@ class AppActorExperimentManagerTests {
         nowMillis += 5 * 60_000L
         manager.refreshIfNeededForOfferingOverride("user_ttl_1")
         assertEquals(2, evalCount)
-        assertEquals("off_ttl_2", manager.activeOfferingOverrideId("user_ttl_1"))
+        assertEquals("off_ttl_2", (manager.activeOfferingOverride("user_ttl_1")?.target as AppActorExperimentTarget.Offering).offeringId)
     }
 
     @Test
@@ -773,14 +775,57 @@ class AppActorExperimentManagerTests {
     }
 
     @Test
+    fun verifiedEvaluateClearDropsStickyTokenFromMemoryAndDisk() = runBlocking {
+        val store = createCacheStore("sticky-clear")
+        val client = mockClient()
+        val manager = createManager(client, store)
+        manager.adoptStickyToken("u", "old", verified = true)
+        for (verified in listOf(false, true)) {
+            coEvery { client.postExperimentsEvaluate("u", any(), any(), "old") } returns successBatchResponse().copy(
+                signatureVerified = verified,
+                experimentStickyAction = AppActorExperimentStickyAction.Clear,
+            )
+            manager.refresh("u")
+            val expected = if (verified) null else "old"
+            assertEquals(expected, manager.stickyTokenFor("u"))
+            assertEquals(expected, store.loadStickyToken("u"))
+        }
+    }
+
+    @Test
+    fun offlineCacheStopsAtSevenDaysForBatchAndSingleReads() = runBlocking {
+        var now = 1_710_000_000_000L
+        val store = createCacheStore("offline-age")
+        createManager(mockClient(successBatchResponse()), store) { now }.refresh("u")
+        val client = mockClient(throwable = AppActorBackendException.Http(503))
+        val manager = createManager(client, store) { now }
+        now += 7L * 86_400_000
+        assertEquals("variant_b", manager.getAssignment("paywall_copy", "u")?.variantKey)
+        now++
+        assertNull(manager.cachedAssignment("paywall_copy", "u"))
+        val batchError = runCatching { manager.refresh("u") }.exceptionOrNull()
+        assertEquals(503, (batchError as AppActorError.Server).statusCode)
+        val readError = runCatching { manager.getAssignment("paywall_copy", "u") }.exceptionOrNull()
+        assertEquals(503, (readError as AppActorError.Server).statusCode)
+        coEvery { client.postExperimentsEvaluate(any(), any(), any()) } throws UnsupportedOperationException()
+        coEvery { client.postExperimentAssignment(any(), any(), any(), any()) } throws AppActorBackendException.Http(503)
+        val legacyError = runCatching { manager.getAssignment("paywall_copy", "u") }.exceptionOrNull()
+        assertEquals(503, (legacyError as AppActorError.Server).statusCode)
+    }
+
+    @Test
     fun exposureQueueSurvivesRestartAndSigned404IsTerminal() = runBlocking {
-        val sample = sampleAssignmentDto().copy(experiment = AppActorExperimentDTO("id", "key", "explicit", true))
+        val sample = sampleAssignmentDto().copy(
+            experiment = AppActorExperimentDTO("id", "key", "explicit", true),
+            exposureToken = "overflow-token",
+        )
         val client = mockClient(AppActorBackendHttpResponse(
             AppActorExperimentsEvaluateEnvelopeDTO(AppActorExperimentsEvaluateDataDTO(mapOf("key" to sample))), 200,
         ))
-        var calls = 0
+        val tokens = mutableListOf<String?>()
         coEvery { client.postExperimentExposure(any(), any(), any()) } coAnswers {
-            when (++calls) {
+            tokens += arg<AppActorExperimentExposureRequestDTO>(1).exposureToken
+            when (tokens.size) {
                 1 -> AppActorBackendHttpResponse(AppActorExperimentExposureEnvelopeDTO(accepted = false), 202)
                 2 -> AppActorBackendHttpResponse(AppActorExperimentExposureEnvelopeDTO(
                     data = AppActorExperimentExposureDataDTO(false)), 200)
@@ -794,12 +839,16 @@ class AppActorExperimentManagerTests {
         val store = createCacheStore("retry")
         fun cold() = AppActorExperimentManager(client, store, { "1" }, { "TR" },
             backgroundScope = CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined), context = context)
-        cold().getAssignment("key", "u")
+        cold().refresh("u")
+        val assignment = requireNotNull(cold().cachedAssignment("key", "u"))
+        assertEquals("overflow-token", assignment.exposureToken)
+        assertEquals(false, cold().reportExposureIfNeeded("u", assignment))
+        cold().getAssignment("key", "u") // Automatic reads leave queued reports for a retry.
         cold().drainExposures("another")
-        assertEquals(1, calls)
+        assertEquals(1, tokens.size)
         repeat(8) { cold().drainExposures("u") }
         cold().getAssignment("key", "u")
-        assertEquals(7, calls)
+        assertEquals(List(7) { "overflow-token" }, tokens)
     }
 
     @Test
