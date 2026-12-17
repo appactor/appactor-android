@@ -613,13 +613,7 @@ public object AppActor {
         val currentRuntime = requireConfiguredRuntime()
         val appUserId = currentRuntime.identityStore.currentAppUserId
             ?: currentRuntime.identityStore.ensureAppUserId()
-        if (!forceRefresh && currentRuntime.offeringsManager.hasCompatibleDiskCache()) {
-            currentRuntime.scope.launch {
-                currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(appUserId)
-            }
-        } else {
-            currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(appUserId, forceRefresh)
-        }
+        currentRuntime.experimentManager.refreshIfNeededForOfferingOverride(appUserId, forceRefresh)
         return currentRuntime.offeringsManager.getOfferings(forceRefresh = forceRefresh).also {
             persistOfferingsSource(
                 runtimeSessionId = currentRuntime.sessionId,

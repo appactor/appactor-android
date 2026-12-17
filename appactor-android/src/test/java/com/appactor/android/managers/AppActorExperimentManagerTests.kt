@@ -852,6 +852,39 @@ class AppActorExperimentManagerTests {
     }
 
     @Test
+    fun assignmentOnlyClearsPreservePersistedRetriesAndDedupUntilLogout() = runBlocking {
+        val client = mockClient(successBatchResponse())
+        val store = createCacheStore("exposure-clear")
+        val manager = createManager(client, store)
+        val reported = manager.refresh("u").getValue("paywall_copy").copy(
+            exposureMode = "explicit", shouldReportExposure = true,
+        )
+        val queued = reported.copy(variantId = "queued")
+        val accepted = AppActorBackendHttpResponse(AppActorExperimentExposureEnvelopeDTO(accepted = true), 200)
+        coEvery { client.postExperimentExposure(any(), any(), any()) } returns accepted andThenThrows
+            IOException("offline") andThen accepted
+        assertTrue(manager.reportExposureIfNeeded("u", reported))
+        assertEquals(false, manager.reportExposureIfNeeded("u", queued))
+        manager.clearCache("u", clearStickyToken = false)
+        assertNull(manager.cachedAssignment("paywall_copy", "u"))
+        manager.clearCache(null, clearStickyToken = false)
+
+        val restarted = createManager(client, store)
+        restarted.drainExposures("u")
+        assertEquals(false, restarted.reportExposureIfNeeded("u", reported))
+        assertEquals(false, restarted.reportExposureIfNeeded("u", queued))
+        coVerify(exactly = 3) { client.postExperimentExposure("u", any(), any()) }
+
+        coEvery { client.postExperimentExposure(any(), any(), any()) } throws IOException("offline") andThen accepted
+        assertEquals(false, restarted.reportExposureIfNeeded("u", queued.copy(variantId = "another")))
+        restarted.clearCache("u", clearStickyToken = true)
+        val afterLogout = createManager(client, store)
+        afterLogout.drainExposures("u")
+        assertTrue(afterLogout.reportExposureIfNeeded("u", reported))
+        coVerify(exactly = 5) { client.postExperimentExposure("u", any(), any()) }
+    }
+
+    @Test
     fun exposureQueueEvictsOldestExpiresAndClearsOnLogout() = runBlocking {
         var now = 1710000000000L
         val assignments = (1..51).associate { id ->

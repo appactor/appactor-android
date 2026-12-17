@@ -348,7 +348,7 @@ class AppActorConfigureTests {
 
     @Test
     fun `early-return headless drain followed by normal configure purges legacy queue, referrer, and corrupt files before any network call`() = runBlocking {
-        assertEquals("4.0.3", AppActor.sdkVersion)
+        assertEquals("4.0.4", AppActor.sdkVersion)
         val context = ApplicationProvider.getApplicationContext<Context>()
         AppActor.storeAdapterFactory = { FakeStoreAdapter() }
 

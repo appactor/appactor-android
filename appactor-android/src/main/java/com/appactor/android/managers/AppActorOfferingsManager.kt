@@ -81,13 +81,16 @@ internal class AppActorOfferingsManager(
     @Volatile
     private var fallbackDTO: AppActorOfferingsEnvelopeDTO? = null
 
-    suspend fun getOfferings(forceRefresh: Boolean = false): AppActorOfferings {
+    suspend fun getOfferings(
+        forceRefresh: Boolean = false,
+        reportExposure: Boolean = true,
+    ): AppActorOfferings {
         val request = stateMutex.withLock {
             if (!forceRefresh) {
                 suitableInMemoryCacheLocked()?.let { cached ->
                     lastLoadSource = AppActorDiagnosticsDataSource.Cache
                     if (!isMemoryCacheFreshLocked() && inFlight == null) startFetchLocked(false)
-                    return applyOfferingOverride(cached, reportExposure = true)
+                    return applyOfferingOverride(cached, reportExposure)
                 }
                 inFlight?.let { return@withLock it }
                 loadCachedPayloadForImmediateReturnLocked()?.let { disk ->
@@ -99,7 +102,7 @@ internal class AppActorOfferingsManager(
             // A forced caller may join a network refresh, never a disk-only enrichment.
             inFlight?.takeUnless { it === diskEnrichment } ?: startFetchLocked(forceRefresh)
         }
-        return applyOfferingOverride(request.await(), reportExposure = true)
+        return applyOfferingOverride(request.await(), reportExposure)
     }
 
     private fun startDiskEnrichmentLocked(
@@ -202,8 +205,6 @@ internal class AppActorOfferingsManager(
 
     private fun AppActorCachedValue.isFresh(): Boolean =
         !freshnessReset && dateProviderMillis() - cachedAtMillis in -FOREGROUND_TTL_MILLIS until FOREGROUND_TTL_MILLIS
-
-    internal fun hasCompatibleDiskCache(): Boolean = loadCachedPayloadForImmediateReturnLocked() != null
 
     fun cached(): AppActorOfferings? = cachedOfferings?.let { applyOfferingOverride(it, reportExposure = false) }
 

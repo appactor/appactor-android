@@ -20,7 +20,7 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```kotlin
 dependencies {
-    implementation("com.appactor:appactor-android:4.0.3")
+    implementation("com.appactor:appactor-android:4.0.4")
 }
 ```
 

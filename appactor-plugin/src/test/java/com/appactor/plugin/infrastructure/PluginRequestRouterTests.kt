@@ -175,14 +175,18 @@ class PluginRequestRouterTests {
     }
 
     @Test
-    fun `track experiment exposure returns the reported flag`() = runBlocking {
+    fun `track experiment exposure returns the reported flag and propagates cancellation`() = runBlocking {
         mockkObject(AppActor)
         try {
-            coEvery { AppActor.trackExposure("headline") } returnsMany listOf(true, false)
+            val params = """{"experiment_key":"headline"}"""
+            coEvery { AppActor.trackExposure("headline") } returnsMany listOf(true, false) andThenThrows
+                kotlinx.coroutines.CancellationException("cancelled")
             for (reported in listOf(true, false)) {
-                val result = PluginRequestRouter.route("track_experiment_exposure", """{"experiment_key":"headline"}""")
+                val result = PluginRequestRouter.route("track_experiment_exposure", params)
                 assertEquals("""{"success":{"reported":$reported}}""", result.jsonString)
             }
+            val failure = runCatching { PluginRequestRouter.route("track_experiment_exposure", params) }.exceptionOrNull()
+            assertTrue(failure is kotlinx.coroutines.CancellationException)
         } finally {
             unmockkObject(AppActor)
         }

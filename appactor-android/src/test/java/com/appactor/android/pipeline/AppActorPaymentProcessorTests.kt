@@ -37,6 +37,8 @@ import com.appactor.android.models.AppActorBridgeReceiptEvent
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorEnvironment
 import com.appactor.android.models.AppActorError
+import com.appactor.android.models.AppActorExperimentAssignment
+import com.appactor.android.models.AppActorExperimentTarget
 import com.appactor.android.models.AppActorPackage
 import com.appactor.android.models.AppActorPackageType
 import com.appactor.android.models.AppActorProductType
@@ -109,6 +111,35 @@ class AppActorPaymentProcessorTests {
         dependencies.processor.processPurchaseUpdates(purchases, appUserIdOverride = "user_a")
         dependencies.processor.processPurchaseUpdates(purchases, appUserIdOverride = "user_b")
         assertEquals(listOf("user_a", "user_b"), dependencies.postedReceipts.map { it.appUserId })
+    }
+
+    @Test
+    fun `purchase entitlement lookup applies the override without reporting a paywall exposure`() = runBlocking {
+        val reports = mutableListOf<String>()
+        val assignment = mockk<AppActorExperimentAssignment> {
+            every { isHoldout } returns false
+            every { target } returns AppActorExperimentTarget.Offering("off_main_android")
+        }
+        val dependencies = createDependencies(
+            receiptResponse = AppActorBackendHttpResponse(fixtureReceiptResponse("fixtures/backend/google_receipt_ok.json"), 200),
+            offeringOverrideProvider = { assignment },
+            onOfferingOverrideApplied = { reports.add(it) },
+        )
+        val manager = dependencies.offeringsManager
+        assertEquals(listOf("off_main_android"), reports)
+        reports.clear()
+        manager.clearCache()
+        assertTrue(manager.currentProductEntitlements().isEmpty())
+
+        dependencies.processor.processPurchaseUpdates(listOf(planlessMonthlyPurchase()))
+
+        assertEquals(1, dependencies.postedReceipts.size)
+        assertTrue(manager.currentProductEntitlements().isNotEmpty())
+        assertTrue(reports.isEmpty())
+        manager.getOfferings(forceRefresh = false, reportExposure = false)
+        assertTrue(reports.isEmpty())
+        manager.getOfferings()
+        assertEquals(listOf("off_main_android"), reports)
     }
 
     @Test
@@ -3689,6 +3720,8 @@ class AppActorPaymentProcessorTests {
         storefront: AppActorStorefront? = null,
         pipelineEvents: MutableList<AppActorReceiptPipelineEvent>? = null,
         offeringsEnvelope: AppActorOfferingsEnvelopeDTO = fixtureOfferings(),
+        offeringOverrideProvider: (() -> AppActorExperimentAssignment?)? = null,
+        onOfferingOverrideApplied: ((String) -> Unit)? = null,
         directory: File? = null,
         identityStore: AppActorIdentityStore = createMockIdentityStore(),
         postReceiptStarted: CountDownLatch? = null,
@@ -3751,6 +3784,8 @@ class AppActorPaymentProcessorTests {
             ),
             offlineProductCatalogStore = offlineProductCatalogStore,
             storeAdapter = storeAdapter,
+            offeringOverrideProvider = offeringOverrideProvider,
+            onOfferingOverrideApplied = onOfferingOverrideApplied,
         )
         runBlocking { offeringsManager.getOfferings() }
         val customerCacheStore = if (failCustomerWrite) mockk<AppActorCustomerCacheStore> {

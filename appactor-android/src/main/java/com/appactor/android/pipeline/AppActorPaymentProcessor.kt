@@ -829,7 +829,7 @@ internal class AppActorPaymentProcessor(
             return existing
         }
 
-        runCatching { offeringsManager.getOfferings(forceRefresh = false) }
+        runCatching { offeringsManager.getOfferings(forceRefresh = false, reportExposure = false) }
         return offeringsManager.currentProductEntitlements()
     }
 

@@ -323,24 +323,24 @@ internal class AppActorExperimentManager(
             cacheStore.clear(userId)
             if (clearStickyToken) {
                 cacheStore.clearStickyToken(userId)
-            }
-            synchronized(exposureLock) {
-                queuedExposures.values.removeAll { it.user == userId }
-                reportedExposures.removeAll { it.startsWith("$userId|") }
-                inFlightExposures.removeAll { it.startsWith("$userId|") }
-                persistReportedExposuresLocked()
+                synchronized(exposureLock) {
+                    queuedExposures.values.removeAll { it.user == userId }
+                    reportedExposures.removeAll { it.startsWith("$userId|") }
+                    inFlightExposures.removeAll { it.startsWith("$userId|") }
+                    persistReportedExposuresLocked()
+                }
             }
         } ?: run {
             cacheStore.clearAssignments()
             if (clearStickyToken) {
                 cacheStore.clearAllStickyTokens()
-            }
-            synchronized(exposureLock) {
-                queuedExposures.clear()
-                suppressedExposures.clear()
-                reportedExposures.clear()
-                inFlightExposures.clear()
-                exposurePrefs?.edit()?.clear()?.apply()
+                synchronized(exposureLock) {
+                    queuedExposures.clear()
+                    suppressedExposures.clear()
+                    reportedExposures.clear()
+                    inFlightExposures.clear()
+                    exposurePrefs?.edit()?.clear()?.apply()
+                }
             }
         }
     }

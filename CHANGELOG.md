@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.0.4
+
+- Awaited experiment evaluation in `AppActor.offerings()` when experiment cache is missing or stale even if offerings disk cache exists, preventing holdout paywall leaks while preserving fail-open offline fallback.
+- Preserved queued offline experiment exposures and reported deduplication history on same-user `logIn()` (`clearCache(..., clearStickyToken = false)`), wiping them only on user switches, `logOut()`, or `reset()`.
+- Suppressed automatic paywall exposure reporting during internal purchase entitlement lookups (`AppActorPaymentProcessor.ensureProductEntitlements()`).
+
 ## 4.0.3
 
 - Suppressed offerings (`current = null`, `all = emptyMap()`, preserving `productEntitlements` and `verification`) when a user is enrolled in a no-paywall holdout experiment, without emitting exposure reports.
